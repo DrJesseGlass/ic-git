@@ -70,7 +70,9 @@ tools/reproducible-build.sh, tools/check-module-hash.sh
                         prove the deployed wasm is this source (REPRODUCIBLE_BUILD.md)
 tools/e2e-local.sh      end-to-end pass on a throwaway local replica, run
                         before every mainnet upgrade
-tools/verify.mjs        check a served site against its registry record (CLI)
+tools/verify.mjs        check a served site against its registry record (CLI);
+                        tools/verify-test.mjs holds it, offline, to what a
+                        hostile response or RPC can make it run or print
 tools/console-routes-test.mjs
                         the console's routing between the two canisters, offline
 core/verifier.js        the verification core: the loader inlines it and the

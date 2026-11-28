@@ -24,8 +24,10 @@
 //      the attested creation bytecode (advisory: constructors that write
 //      immutables legitimately transform it);
 //   D. (if git is installed) an independent `git clone` of the repo from
-//      the host that served the page contains that commit, and the blob at
-//      <commit>:<path> is byte-identical to what was served.
+//      the host that served the page contains the registry entry's commit,
+//      and the blob at <commit>:<path> is byte-identical to what was
+//      served. The commit git is given is the record's, as git names one
+//      (40 hex digits), never the served header's.
 //   E. (site records) the served entrypoint's own markup references are
 //      enforceable -- a port of the canister's site::unverifiable_subresource.
 //      A matching hash on a page that pulls un-integrity'd code is a FAILED
@@ -118,9 +120,22 @@ const hostOf = (href) => {
 };
 const whose = (id) => (id === opts.canister ? "ic-git" : "the git canister");
 
+// What the tool prints comes in part from the network: a response's
+// headers and address, the RPC's answer, git's output of what a server
+// said. Printed as it is, a control character there (an escape sequence)
+// could rewrite what the terminal shows -- a FAIL repainted as VERIFIED --
+// and a direction override could reorder it. Each is shown as an escape
+// instead.
+const shown = (s) => String(s).replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+  (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+// A commit as git names one. Only a commit in this form is given to git,
+// so nothing the network says can be taken for an option there
+// (`--output=<file>` writes a file).
+const COMMIT = /^[0-9a-f]{40}$/;
+
 let failures = 0;
 const report = (ok, label, detail) => {
-  console.log(`${ok ? "PASS" : "FAIL"}  ${label}${detail ? ` -- ${detail}` : ""}`);
+  console.log(`${ok ? "PASS" : "FAIL"}  ${shown(label)}${detail ? ` -- ${shown(detail)}` : ""}`);
   if (!ok) failures++;
 };
 const summary = () => console.log(failures === 0 ? "\nVERIFIED" : `\nNOT VERIFIED (${failures} failing check${failures === 1 ? "" : "s"})`);
@@ -552,21 +567,33 @@ function encodeGet(repo) {
 }
 
 async function rpc(method, params) {
-  const res = await fetch(opts.rpc, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-  });
-  const body = await res.json();
-  if (body.error) throw new Error(`${method}: ${JSON.stringify(body.error)}`);
-  return body.result;
+  // Its errors, which hold what the RPC answered, are printed: shown.
+  try {
+    const res = await fetch(opts.rpc, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    const body = await res.json();
+    if (body.error) throw new Error(`${method}: ${JSON.stringify(body.error)}`);
+    return body.result;
+  } catch (e) {
+    throw new Error(shown(e.message));
+  }
 }
 
 // Decode get(string) -> (bytes20 commit, bytes32 bundleHash, uint64 updatedAt).
 // An unwritten key returns three zero words rather than reverting, so an
-// all-zero commit is the "no such record" signal.
+// all-zero commit is the "no such record" signal; so is an empty answer
+// (no contract there). Anything but those three words, as hex, is no
+// answer of the registry's, and the tool stops: the commit read from it
+// is given to git (check D).
 function decodeGet(callRet) {
-  const ret = callRet.slice(2);
+  if (typeof callRet !== "string" || !/^0x([0-9a-fA-F]{192})?$/.test(callRet)) {
+    console.error(`registry: ${shown(opts.rpc)} answered eth_call with ${shown(JSON.stringify(callRet)).slice(0, 120)}, which is no record (three ABI words, as hex)`);
+    process.exit(1);
+  }
+  const ret = callRet.slice(2).toLowerCase();
   return {
     commit: ret.slice(0, 40), // bytes20, left-aligned in word 0
     bundleHash: ret.slice(64, 128), // bytes32, word 1
@@ -615,7 +642,7 @@ const gateway = gatewayOf(landed);
 
 // What the canister actually served.
 if (!servedRes.ok) {
-  console.error(`fetch ${servedRes.url || siteUrl}: HTTP ${servedRes.status}${landed !== asked ? ` (${asked} redirected there)` : ""}`);
+  console.error(`fetch ${shown(servedRes.url || siteUrl)}: HTTP ${servedRes.status}${landed !== asked ? ` (${asked} redirected there)` : ""}`);
   process.exit(1);
 }
 const served = Buffer.from(await servedRes.arrayBuffer());
@@ -666,7 +693,7 @@ const servedCommit = servedRes.headers.get("x-ic-git-commit") ?? "";
 // fallback applied by the canister); the git-clone check must use this, not
 // the URL path. Fallback for canisters predating the header.
 const servedPath = servedRes.headers.get("x-ic-git-path") ?? path;
-console.log(`served: by ${whose(landed)} ${landed}, ${served.length} bytes, X-Ic-Git-Commit ${servedCommit}, tree path ${servedPath}`);
+console.log(`served: by ${whose(landed)} ${landed}, ${served.length} bytes, X-Ic-Git-Commit ${shown(servedCommit)}, tree path ${shown(servedPath)}`);
 
 // --- checks ------------------------------------------------------------------
 
@@ -720,7 +747,12 @@ if (opts.contract && !wantsHex) {
 // clone goes where the page came from, not where it was asked for: ic-git
 // redirects a clone after the cut as it redirects the page, and git would
 // follow, but a host that served the bytes must also hold the commit.
+// <commit> is the record's, never the served header's (check A compares
+// those): the header is the network's, and git would take one that starts
+// with "--" for an option. The record's is hex by decodeGet; checked again
+// here, where it matters. <path> follows the colon, in the same argument.
 try {
+  if (!COMMIT.test(registryCommit)) throw new Error(`the record's commit ${shown(registryCommit)} is not one git names`);
   execFileSync("git", ["--version"], { stdio: "ignore" });
   const dir = mkdtempSync(join(tmpdir(), "icgit-verify-"));
   try {
@@ -729,10 +761,13 @@ try {
       ["clone", "--quiet", "--no-checkout", `${gateway}/${repo}.git`, dir],
       { stdio: ["ignore", "ignore", "pipe"] }
     );
+    // Its errors are kept, not passed to the terminal: they name the served
+    // path, and a clone's say what the server said. The failure below
+    // shows its first line.
     const blob = execFileSync(
       "git",
-      ["-C", dir, "show", `${servedCommit}:${servedPath}`],
-      { maxBuffer: 64 * 1024 * 1024 }
+      ["-C", dir, "show", `${registryCommit}:${servedPath}`],
+      { maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }
     );
     report(
       Buffer.compare(blob, served) === 0,

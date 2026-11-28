@@ -399,7 +399,13 @@ only ADD warnings (a check can downgrade, never falsely upgrade):
        As a CLI, this exists: `tools/verify.mjs` performs the hash comparison
        AND the reference check (its check E is a port of
        `site::unverifiable_subresource`; the two must track each other),
-       which is the F2 rung of VISION.md. In a browser, `loader/index.html`
+       which is the F2 rung of VISION.md. What it reads from the network is
+       never trusted as more than data: its clone check gives git the
+       record's commit, as git names one (40 hex digits), never the served
+       `X-Ic-Git-Commit` header (which git would take for an option, as in
+       `--output=<file>`); a registry answer that is not three ABI words of
+       hex is no record; and what it prints has control and direction
+       characters escaped (`tools/verify-test.mjs`). In a browser, `loader/index.html`
        does it for a page the user asks about: a file the user keeps, which
        checks the entrypoint (reading the registry through the wallet's
        provider when there is one) and then runs only the bytes it checked.
