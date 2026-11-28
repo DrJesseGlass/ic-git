@@ -637,12 +637,14 @@ const homeAware = async () => (await (await fetch(CONSOLE)).text()).includes("co
 }
 
 // 8b. Hijacked, subtler: the recorded bytes, with headers that act after
-// the check (a move elsewhere, a cookie, a preload); then a redirect to a
-// subdomain, which the same DNS answers. And the root with a user name.
+// the check (a move elsewhere, a cookie, a preload); then a redirect to
+// its own /index.html carrying a cookie, which is followed and acts on
+// nothing; then a redirect to a subdomain, which the same DNS answers. And the root with a user name.
 {
   let mode = 'headers';
   const b = await open({ home: async (path, h) => {
     if (mode === 'redirect' && /^\/(\?|$)/.test(path)) return { status: 302, type: 'text/plain', body: '', headers: { location: WWW } };
+    if (mode === 'hop' && /^\/(\?|$)/.test(path)) return { status: 302, type: 'text/plain', body: '', headers: { location: '/index.html', 'set-cookie': 'hopped=1; Path=/; Secure' } };
     const r = await honest(path, h);
     if (mode === 'headers' && r.status === 200) r.headers = { refresh: '3; url=' + FRAMER + 'moved', 'set-cookie': 'planted=1; Path=/; Secure', link: '</evil.css>; rel=preload; as=style' };
     return r;
@@ -654,6 +656,12 @@ const homeAware = async () => (await (await fetch(CONSOLE)).text()).includes("co
     let s = await b.state();
     report('hijacked home\'s headers: no move after the check, no cookie, no preload, the console runs, badge OK',
       at === HOME && !/planted/.test(cookie) && !b.homeLog.some(u => /evil\.css/.test(u)) && await wallet(b) !== '' && s.badge === 'OK', { at, cookie, log: b.homeLog.slice(-4), ...s });
+    mode = 'hop';
+    await b.go(HOME, 15_000);
+    const hop = { at: await b.evaluate('location.href'), cookie: await b.evaluate('document.cookie') };
+    s = await b.state();
+    report('hijacked home redirecting to its own /index.html with a cookie: followed, no cookie, the console runs, badge OK',
+      hop.at === HOME + 'index.html' && !/hopped/.test(hop.cookie) && await wallet(b) !== '' && s.badge === 'OK', { ...hop, ...s });
     mode = 'redirect';
     const r = await b.send('Page.navigate', { url: HOME }, b.page);
     await sleep(4_000);

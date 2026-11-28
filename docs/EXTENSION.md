@@ -49,7 +49,10 @@ either, so it is held to less than a page on the git canister's host:
   `Speculation-Rules` (fetches), `Set-Cookie`, `Clear-Site-Data`, `NEL`,
   `Report-To`, `Reporting-Endpoints` and `Content-Disposition` -- and
   the policy and type are the extension's. The rest (caching, say) stay.
-  The page's own requests at the domain (the console reads its
+  A redirect the extension lets through (one that stays on the domain,
+  or on a canister's host) loses them too, since a cookie or
+  `Clear-Site-Data` on it would act before the page it leads to is
+  checked. The page's own requests at the domain (the console reads its
   provenance there) are answered by the domain as well, and lose the
   same headers; what they answer is the domain's (Next).
 - A service worker at the domain would answer the tab's navigation
@@ -383,7 +386,8 @@ decoded as other text.
   at the root, at another path and (Chrome) typed as XML -- never shown
   or run; the recorded bytes with headers that act after the check (a
   `Refresh` elsewhere, a cookie, a preload) -- none of them acts; a
-  redirect to `www.` -- stopped; a failed check -- no "open anyway", and
+  redirect to its own `/index.html` with a cookie -- followed, and the
+  cookie never set; a redirect to `www.` -- stopped; a failed check -- no "open anyway", and
   one from the git canister's host does not carry over (Firefox presses
   the button where the stop page draws it); and a service worker
   registered before the extension was installed (and, in Chrome, after,

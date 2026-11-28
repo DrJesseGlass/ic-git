@@ -540,12 +540,14 @@ const EVIL = '<!doctype html><html><head><title>ic-git</title><script>window.__p
 }
 
 // 10b. Hijacked, subtler: the recorded bytes, with headers that act after
-// the check (a move elsewhere, a cookie, a preload); then a redirect to a
-// subdomain, which the same DNS answers.
+// the check (a move elsewhere, a cookie, a preload); then a redirect to
+// its own /index.html carrying a cookie, which is followed and acts on
+// nothing; then a redirect to a subdomain, which the same DNS answers.
 {
   let mode = 'headers';
   const b = await open({ home: async (path, h) => {
     if (mode === 'redirect' && /^\/(\?|$)/.test(path)) return { status: 302, type: 'text/plain', body: '', headers: { location: WWW } };
+    if (mode === 'hop' && /^\/(\?|$)/.test(path)) return { status: 302, type: 'text/plain', body: '', headers: { location: '/index.html', 'set-cookie': 'hopped=1; Path=/; Secure' } };
     const r = await honest(path, h);
     if (mode === 'headers' && r.status === 200) r.headers = { refresh: '3; url=https://example.com/moved', 'set-cookie': 'planted=1; Path=/; Secure', link: '</evil.css>; rel=preload; as=style' };
     return r;
@@ -558,6 +560,12 @@ const EVIL = '<!doctype html><html><head><title>ic-git</title><script>window.__p
     const asked = b.log.filter(r => /evil\.css/.test(r.path)).map(r => r.path);
     report('hijacked home\'s headers: no move after the check, no cookie, no preload, the page loads',
       at === HOME && !/planted/.test(cookie) && asked.length === 0 && !s.overlay && /a git remote on the Internet Computer/.test(s.text), { at, cookie, asked, ...s });
+    mode = 'hop';
+    await b.go(HOME, 15_000);
+    const hop = { at: await b.evaluate('location.href'), cookie: await b.evaluate('document.cookie') };
+    s = await b.state();
+    report('hijacked home redirecting to its own /index.html with a cookie: followed, no cookie, the page loads',
+      hop.at === HOME + 'index.html' && !/hopped/.test(hop.cookie) && !s.overlay && /a git remote on the Internet Computer/.test(s.text), { ...hop, ...s });
     mode = 'redirect';
     const got = await b.nav(HOME);
     const to = await b.evaluate('location.href');

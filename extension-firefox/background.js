@@ -61,6 +61,7 @@ const BLOCK = "script-src 'none'; object-src 'none'; frame-src 'none'; base-uri 
 // report-to, reporting-endpoints), or saves the body as a file of the
 // origin (content-disposition). Chrome's static rules strip the same.
 const STRIP = ['refresh', 'link', 'speculation-rules', 'set-cookie', 'clear-site-data', 'nel', 'report-to', 'reporting-endpoints', 'content-disposition'];
+const keep = headers => headers.filter(h => !STRIP.includes(h.name.toLowerCase()));
 const BARE = '<!doctype html><html><head><meta charset="utf-8"><title>ic-git verifier</title></head><body></body></html>';
 const REFRESH = '<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0"><title>ic-git verifier</title></head><body></body></html>';
 const FILTER = { urls: [...HOSTS.map(h => originOf(h) + '/site/*'), ...DOMAINS.map(d => domainOrigin(d) + '/*')], types: ['main_frame'] };
@@ -328,13 +329,16 @@ browser.webRequest.onHeadersReceived.addListener(async d => {
     // this extension runs.
     const from = domainAt(d.url);
     if (from && to !== 'https://' + from) { badge(d.tabId, 'movedAway', { repo: (siteOf(d.url) || {}).repo || '' }); return { cancel: true }; }
-    return {};
+    // One let through loses the headers that act (STRIP) too: a cookie or
+    // Clear-Site-Data on it would act before the page it leads to is
+    // checked.
+    return { responseHeaders: keep(d.responseHeaders) };
   }
   const at = siteOf(d.url);
   let policy = BLOCK;
   if (at !== null) {
     const { host, repo } = at;
-    if (!at.domain && await allowed(d.tabId, keyOf(host, repo))) { applied.set(d.requestId, null); return {}; }
+    if (!at.domain && await allowed(d.tabId, keyOf(host, repo))) { applied.set(d.requestId, null); return { responseHeaders: keep(d.responseHeaders) }; }
     let site = (await load())[keyOf(host, repo)];
     if (!site || site.status !== 'verified' || Date.now() - site.checkedAt > REFRESH_MINUTES * 60_000) {
       badge(d.tabId, 'checking', { repo });
@@ -343,7 +347,7 @@ browser.webRequest.onHeadersReceived.addListener(async d => {
     if (site.status === 'verified') policy = site.policy;
   }
   applied.set(d.requestId, policy);
-  const headers = d.responseHeaders.filter(h => !['content-security-policy', 'content-type', ...STRIP].includes(h.name.toLowerCase()));
+  const headers = keep(d.responseHeaders).filter(h => !['content-security-policy', 'content-type'].includes(h.name.toLowerCase()));
   headers.push({ name: 'Content-Security-Policy', value: policy });
   // What the tab gets is HTML (decide): the recorded page, which check E
   // read as UTF-8 HTML, or a document of ours. Typed as the response
@@ -358,7 +362,7 @@ browser.webRequest.onHeadersReceived.addListener(async d => {
 // or moves the tab.
 browser.webRequest.onHeadersReceived.addListener(d => {
   if (d.type === 'main_frame') return {};
-  return { responseHeaders: d.responseHeaders.filter(h => !STRIP.includes(h.name.toLowerCase())) };
+  return { responseHeaders: keep(d.responseHeaders) };
 }, DOMAIN_FILTER, ['blocking', 'responseHeaders']);
 
 // --- the body: held until it is known to be the recorded page ---

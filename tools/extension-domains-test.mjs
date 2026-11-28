@@ -154,8 +154,15 @@ const TYPES = ['main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font
   const listed = /const STRIP = (\[[^\]]*\]);/.exec(ff);
   assert.ok(listed, 'extension-firefox/background.js STRIP not found');
   assert.deepEqual([...JSON.parse(listed[1].replace(/'/g, '"'))].sort(), [...STRIP].sort(), 'Firefox strips another list');
-  assert.match(ff, /\['content-security-policy', 'content-type', \.\.\.STRIP\]\.includes\(h\.name\.toLowerCase\(\)\)/, 'Firefox pages keep the headers');
-  assert.match(ff, /responseHeaders: d\.responseHeaders\.filter\(h => !STRIP\.includes\(h\.name\.toLowerCase\(\)\)\) \};\n\}, DOMAIN_FILTER, \['blocking', 'responseHeaders'\]\);/, 'Firefox: no strip on a domain\'s other responses');
+  assert.match(ff, /\nconst keep = headers => headers\.filter\(h => !STRIP\.includes\(h\.name\.toLowerCase\(\)\)\);\n/, 'Firefox: keep() is not the strip');
+  // Every answer of the page listener (FILTER) that lets a response
+  // through strips: a redirect let through, an allowed page, a page.
+  const pages = ff.slice(ff.indexOf('browser.webRequest.onHeadersReceived.addListener(async d => {'), ff.indexOf("}, FILTER, ['blocking', 'responseHeaders']);"));
+  assert.ok(pages.length > 0, 'Firefox: the page listener');
+  const answers = pages.match(/return \{[^;]*\};/g) || [];
+  for (const r of answers) assert.ok(/^return \{ cancel: true \};$/.test(r) || /keep\(d\.responseHeaders\)|responseHeaders: headers/.test(r), 'Firefox: the page listener answers ' + r + ' unstripped');
+  assert.match(pages, /const headers = keep\(d\.responseHeaders\)/, 'Firefox pages keep the headers');
+  assert.match(ff, /return \{ responseHeaders: keep\(d\.responseHeaders\) \};\n\}, DOMAIN_FILTER, \['blocking', 'responseHeaders'\]\);/, 'Firefox: no strip on a domain\'s other responses');
   console.log('PASS  both packages strip ' + STRIP.join(', ') + ' from every covered page and every response at each domain');
 }
 
