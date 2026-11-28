@@ -400,12 +400,22 @@ only ADD warnings (a check can downgrade, never falsely upgrade):
        AND the reference check (its check E is a port of
        `site::unverifiable_subresource`; the two must track each other),
        which is the F2 rung of VISION.md. What it reads from the network is
-       never trusted as more than data: its clone check gives git the
-       record's commit, as git names one (40 hex digits), never the served
-       `X-Ic-Git-Commit` header (which git would take for an option, as in
-       `--output=<file>`); a registry answer that is not three ABI words of
-       hex is no record; and what it prints has control and direction
-       characters escaped (`tools/verify-test.mjs`). In a browser, `loader/index.html`
+       never trusted as more than data (`tools/verify-test.mjs`):
+       - its clone check gives git the record's commit, never the served
+         `X-Ic-Git-Commit` header, which git would take for an option, as
+         in `--output=<file>`. The commit is 40 hex digits, and the clone
+         must name exactly that object for it: in a SHA-256 repository
+         those digits name a ref instead;
+       - the served `X-Ic-Git-Path` must be a plain path, and it is looked
+         up as a path in the commit's tree. `git show <commit>:<path>`
+         would parse it as a revision, where `..` makes a range and `*` a
+         pathspec, and print some other object;
+       - git runs with no credential helper and no prompt, so a host that
+         answers 401 gets nothing the user has stored, and the tool never
+         waits on the terminal;
+       - a registry answer that is not three ABI words of hex, filled as a
+         bytes20 and a uint64 fill them, is no record;
+       - what it prints has control and direction characters escaped. In a browser, `loader/index.html`
        does it for a page the user asks about: a file the user keeps, which
        checks the entrypoint (reading the registry through the wallet's
        provider when there is one) and then runs only the bytes it checked.

@@ -27,7 +27,8 @@
 //      the host that served the page contains the registry entry's commit,
 //      and the blob at <commit>:<path> is byte-identical to what was
 //      served. The commit git is given is the record's, as git names one
-//      (40 hex digits), never the served header's.
+//      (40 hex digits, in a SHA-1 repository), never the served header's;
+//      the path is looked up as a path, never parsed as a revision.
 //   E. (site records) the served entrypoint's own markup references are
 //      enforceable -- a port of the canister's site::unverifiable_subresource.
 //      A matching hash on a page that pulls un-integrity'd code is a FAILED
@@ -132,6 +133,20 @@ const shown = (s) => String(s).replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2
 // so nothing the network says can be taken for an option there
 // (`--output=<file>` writes a file).
 const COMMIT = /^[0-9a-f]{40}$/;
+// A path in a tree as the canister names one: segments, none empty, none
+// `.` or `..`, and no NUL. The served X-Ic-Git-Path is the network's; any
+// other form is no file's.
+const plainPath = (p) => p !== "" && !p.includes("\0") && p.split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");
+// git as the tool runs it: no credential helper and no prompt, so a host
+// that answers 401 gets nothing the user stored or would type, and the
+// tool never waits on /dev/tty; and its output kept, never passed to the
+// terminal (it names the served path, and a clone's says what the server
+// said). A failure shows its first line, escaped.
+const git = (argv, max = 64 * 1024 * 1024) => execFileSync("git", ["-c", "credential.helper=", "-c", "core.askPass=", ...argv], {
+  env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "" },
+  stdio: ["ignore", "pipe", "pipe"],
+  maxBuffer: max,
+});
 
 let failures = 0;
 const report = (ok, label, detail) => {
@@ -578,7 +593,7 @@ async function rpc(method, params) {
     if (body.error) throw new Error(`${method}: ${JSON.stringify(body.error)}`);
     return body.result;
   } catch (e) {
-    throw new Error(shown(e.message));
+    throw new Error(shown(e.cause && e.cause.message ? `${e.message}: ${e.cause.message}` : e.message));
   }
 }
 
@@ -594,6 +609,12 @@ function decodeGet(callRet) {
     process.exit(1);
   }
   const ret = callRet.slice(2).toLowerCase();
+  // A bytes20 is left-aligned in its word and a uint64 right-aligned: the
+  // rest of each is zero in any answer the registry gives.
+  if (ret && (!/^0{24}$/.test(ret.slice(40, 64)) || !/^0{48}$/.test(ret.slice(128, 176)))) {
+    console.error(`registry: ${shown(opts.rpc)} answered eth_call with words a bytes20 and a uint64 do not fill, which is no record`);
+    process.exit(1);
+  }
   return {
     commit: ret.slice(0, 40), // bytes20, left-aligned in word 0
     bundleHash: ret.slice(64, 128), // bytes32, word 1
@@ -686,13 +707,18 @@ const { commit: registryCommit, bundleHash: registryBundleHash, updatedAt } = re
 console.log(`registry: key "${recordKey}" (${kind} record)`);
 console.log(`registry: commit ${registryCommit}`);
 console.log(`registry: bundleHash ${registryBundleHash}`);
-console.log(`registry: updatedAt ${new Date(updatedAt * 1000).toISOString()}`);
+const when = new Date(updatedAt * 1000);
+console.log(`registry: updatedAt ${Number.isNaN(when.getTime()) ? `${updatedAt} (no date)` : when.toISOString()}`);
 
 const servedCommit = servedRes.headers.get("x-ic-git-commit") ?? "";
 // Where the served bytes live in the commit tree (site root + index.html
 // fallback applied by the canister); the git-clone check must use this, not
-// the URL path. Fallback for canisters predating the header.
-const servedPath = servedRes.headers.get("x-ic-git-path") ?? path;
+// the URL path. Fallback for canisters predating the header. The canister
+// writes it as UTF-8, which fetch reads byte for byte as Latin-1: read back
+// as UTF-8, it is the path as git names it.
+const servedPath = servedRes.headers.has("x-ic-git-path")
+  ? Buffer.from(servedRes.headers.get("x-ic-git-path"), "latin1").toString("utf8")
+  : path;
 console.log(`served: by ${whose(landed)} ${landed}, ${served.length} bytes, X-Ic-Git-Commit ${shown(servedCommit)}, tree path ${shown(servedPath)}`);
 
 // --- checks ------------------------------------------------------------------
@@ -733,7 +759,9 @@ report(
 if (opts.contract && !wantsHex) {
   report(false, "C: --contract needs a deploy record", `resolved the ${kind} record; pass --record deploy`);
 } else if (opts.contract) {
-  const code = (await rpc("eth_getCode", [opts.contract, "latest"])).slice(2).toLowerCase();
+  const got = await rpc("eth_getCode", [opts.contract, "latest"]);
+  // Hex bytes, or no code: anything else is no answer, and none.
+  const code = typeof got === "string" && /^0x([0-9a-fA-F]{2})*$/.test(got) ? got.slice(2).toLowerCase() : "";
   const creation = hashed.toString("hex").toLowerCase();
   report(
     code.length > 0 && creation.endsWith(code),
@@ -747,28 +775,32 @@ if (opts.contract && !wantsHex) {
 // clone goes where the page came from, not where it was asked for: ic-git
 // redirects a clone after the cut as it redirects the page, and git would
 // follow, but a host that served the bytes must also hold the commit.
-// <commit> is the record's, never the served header's (check A compares
-// those): the header is the network's, and git would take one that starts
-// with "--" for an option. The record's is hex by decodeGet; checked again
-// here, where it matters. <path> follows the colon, in the same argument.
+// What the network chose is given to git as no more than data:
+//   - <commit> is the record's, never the served header's (check A compares
+//     those): git would take a header that starts with "--" for an option.
+//     It is 40 hex digits (decodeGet, and again here), and the clone must
+//     name exactly that object for it: in a SHA-256 repository 40 hex
+//     digits are no object's name, and git would take a ref so named.
+//   - <path> is the served X-Ic-Git-Path, a plain path or refused, looked
+//     up as a path in the commit's tree (ls-tree, literal pathspecs), the
+//     one entry of that exact name and a blob: `git show <commit>:<path>`
+//     would parse it as a revision, where `..` makes a range and `*` a
+//     pathspec, and print some other object.
 try {
   if (!COMMIT.test(registryCommit)) throw new Error(`the record's commit ${shown(registryCommit)} is not one git names`);
-  execFileSync("git", ["--version"], { stdio: "ignore" });
+  if (!plainPath(servedPath)) throw new Error(`the served path ${shown(JSON.stringify(servedPath))} is no plain path in a tree`);
+  git(["--version"]);
   const dir = mkdtempSync(join(tmpdir(), "icgit-verify-"));
   try {
-    execFileSync(
-      "git",
-      ["clone", "--quiet", "--no-checkout", `${gateway}/${repo}.git`, dir],
-      { stdio: ["ignore", "ignore", "pipe"] }
-    );
-    // Its errors are kept, not passed to the terminal: they name the served
-    // path, and a clone's say what the server said. The failure below
-    // shows its first line.
-    const blob = execFileSync(
-      "git",
-      ["-C", dir, "show", `${registryCommit}:${servedPath}`],
-      { maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }
-    );
+    git(["clone", "--quiet", "--no-checkout", `${gateway}/${repo}.git`, dir]);
+    const named = git(["-C", dir, "rev-parse", "--verify", "--quiet", `${registryCommit}^{commit}`]).toString().trim();
+    if (named !== registryCommit) throw new Error(`the clone names ${shown(named)} for the record's commit, not that commit`);
+    const entries = git(["--literal-pathspecs", "-C", dir, "ls-tree", "-z", "--full-tree", registryCommit, "--", servedPath])
+      .toString("utf8").split("\0").filter(Boolean)
+      .map((e) => /^([0-7]+) ([a-z]+) ([0-9a-f]{40})\t([\s\S]*)$/.exec(e))
+      .filter((m) => m && m[4] === servedPath);
+    if (entries.length !== 1 || entries[0][2] !== "blob") throw new Error(`the record's commit holds no file at ${shown(servedPath)}`);
+    const blob = git(["-C", dir, "cat-file", "blob", entries[0][3]]);
     report(
       Buffer.compare(blob, served) === 0,
       "D: git clone reproduces the served bytes at the attested commit"
@@ -782,8 +814,10 @@ try {
 
 // E. A matching hash proves the entrypoint, not the page. Only meaningful for
 // a site record -- a deploy record's artifact is bytecode, not a page.
+// Its name is the served path's: one that is no plain path names nothing,
+// and the page is not read as anything.
 if (kind === "site") {
-  const reason = unverifiableSubresource(servedPath, served);
+  const reason = plainPath(servedPath) ? unverifiableSubresource(servedPath, served) : `the served path ${JSON.stringify(servedPath)} is no plain path in a tree, so what the page is cannot be read from it`;
   report(
     reason === null,
     "E: entrypoint references are enforceable (self-contained or SRI-pinned)",
