@@ -35,6 +35,54 @@ canister"), and `verified.json` records it under `git_canister`.
 | 2026-11-16 | `5c5c88e` | `v0.3.10` | `1e9ce2a185f3fa8366bfec8cd5146aa2daf5e9657ce7874c4492bfa4a02d8e57` (gz, the authority build) | MATCH, 2026-11-16 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 43906147760](https://github.com/DrJesseGlass/ic-git/actions/runs/43906147760), identical hash; installed by governor proposal 8 at the cut, after proposal 7's combined build `b6868caa...d45b` (unrecorded on chain, an hour) |
 | 2026-11-16 | `ef7722f` | `v0.3.11` | `f90c5c03faf3877b7bf73329a0ab3f207bfbf9aecbef6bed94c103c5e2127225` (gz) | MATCH, 2026-11-16 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 43924565432](https://github.com/DrJesseGlass/ic-git/actions/runs/43924565432), identical hash; installed by governor proposal 9 |
 | 2026-11-22 | `cd03f5c` | `v0.3.16` | `f41c5716eb2d9a7547deb4c31b81e21b72cb6e319313e5bbd302ba097ed119b7` (gz) | MATCH, 2026-11-22 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 45063265055](https://github.com/DrJesseGlass/ic-git/actions/runs/45063265055), identical hash; installed by governor proposal 10 |
+| 2026-11-29 | `26ecced` | `v0.3.17` | `d88726c337f08e50691fe55dc3961a0053349790c0ccd125faaab15a5346480c` (gz) | MATCH, 2026-11-29 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46302078459](https://github.com/DrJesseGlass/ic-git/actions/runs/46302078459), identical hash; installed by governor proposal 11 |
+
+## v0.3.17, both canisters -- 2026-11-29
+
+Tenants' gas balances (docs/EVM_GAS.md) and the canister fixes of the
+2026-11-23 audit. A tenant holds a gas balance in the chain's ck asset
+and pays its EVM transactions from it, and ic-git's float is sized in
+transactions, checked before a tenant's send and refilled from what
+tenants paid (#197 to #200, #204). The refill cannot be held off, and
+post_upgrade makes no call (#202). A push never takes a gated site back
+(#205), a bare site URL redirects and no site loads in a frame (#206),
+and a push is taken in only on its payer's cover, its pack's read is
+metered and paid for, and a push refused once taken in pays (#210).
+The pages and the extensions of #203, #207 and #208 and the tool of
+#209 are in this source, not in either module.
+
+The pinned container built `26ecced`, the merge of #210, to
+`d88726c3...480c` (gz; raw `528d4eb5...971c`) for the authority and
+`97851473...00cb` (gz; raw `01a325dd...21a7`) for the git canister,
+with the combined build, the rollback artifact, at `e1e16051...f164`;
+CI built the tag on a GitHub Actions x86_64 runner
+([run 46302078459](https://github.com/DrJesseGlass/ic-git/actions/runs/46302078459))
+and agreed byte for byte on every module. The git canister went first,
+since the new authority writes each payer's cover to it with
+`set_cover`, which an older git canister does not have: git governor
+proposal 8, one chunk, one approval, and the authority, still v0.3.16,
+published `ic-git#git` (commit `26ecced`, this module hash) in Sepolia
+tx `0x03636db6...6cb1`, block 12238840. Until the authority followed,
+its push policies named no payer, so pushes were taken as before, their
+reads stopped at 30B instructions. Then governor proposal 11, two
+chunks, one approval, and the new authority published `ic-git#canister`
+in Sepolia tx `0x3d3823f4...5bf5`, block 12238945, about 21 minutes
+later. The e2e passed on `26ecced` on its first run, combined 436/0
+(with the upgrade from v0.3.16) and split 337/0.
+
+Right after, `get_mirrors_pending` on the authority was empty, so the
+git canister had taken every mirror write, the first covers with them,
+and `tools/check-module-hash.sh` found both module hashes above on
+chain, each canister's governor as its only controller, and cycles at
+973.6 G (umobs) and 959.8 G (git canister). The operator's
+`gas_float_refresh` then read ic-git's EOA (`0x6Ad88e00...848a`) at
+0.4376 Sepolia ETH, against a target of 0.1 ETH and a floor of 0.05
+(1,000 and 500 transactions at 100,000 gas and the 1 gwei fee cap, no
+receipt measured yet), and the watch's float check passed: the floor
+held, no open holds, the margin covered. The console and loader of
+#207 are not live by this: the pages the canister serves come from the
+repos it holds, so they arrive with a push of this repository there and
+new site records.
 
 ## v0.3.16, both canisters -- 2026-11-22
 
@@ -331,6 +379,7 @@ sites are read from and keeps v0.3.8.
 | 2026-11-18 | `34f7fd9` | `v0.3.14` | `c110f3c0d0a188cde060856dc91680e1c40c8f6b34160458de7d41f27e87a775` (gz) | MATCH, 2026-11-18 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 44207996732](https://github.com/DrJesseGlass/ic-git/actions/runs/44207996732), identical hash; installed by git governor proposal 5 |
 | 2026-11-18 | `2f0e0f0` | `v0.3.15` | `60cef0fb28beff3b69ca838529e1a8e604c80016ebe07eb2324856e53bbf8c93` (gz) | MATCH, 2026-11-18 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 44225760148](https://github.com/DrJesseGlass/ic-git/actions/runs/44225760148), identical hash; installed by git governor proposal 6 |
 | 2026-11-22 | `cd03f5c` | `v0.3.16` | `e78d773634fec54c727690611ede2c4a3b263dfdd908b284858dcafa3634b211` (gz) | MATCH, 2026-11-22 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 45063265055](https://github.com/DrJesseGlass/ic-git/actions/runs/45063265055), identical hash; installed by git governor proposal 7 |
+| 2026-11-29 | `26ecced` | `v0.3.17` | `97851473ca6062fb088382d44b1d45f0e88f03db9ca49f88754675c2568000cb` (gz) | MATCH, 2026-11-29 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46302078459](https://github.com/DrJesseGlass/ic-git/actions/runs/46302078459), identical hash; installed by git governor proposal 8 |
 
 The pinned container built `28288c9`, the merge of #135, to
 `d5b5bba7...49a7` (gz; raw `f25d202c...98fd`) for the git canister;

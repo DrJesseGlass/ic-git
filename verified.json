@@ -120,6 +120,10 @@
         {
           "date": "2026-11-22",
           "what": "proposal 7 installed v0.3.16 (cd03f5c, e78d7736...b211; the fixes of the 2026-11-18 tenant review, #161 to #190) and published ic-git#git (tx 0x4a9ead21...a908, block 12191894)"
+        },
+        {
+          "date": "2026-11-29",
+          "what": "proposal 8 installed v0.3.17 (26ecced, 97851473...00cb; pushes paid for on their payer's cover with a metered read, #210, a gated site served forward only, #205, and the bare site URL's redirect, #206) and published ic-git#git (tx 0x03636db6...6cb1, block 12238840)"
         }
       ],
       "policy": {
@@ -396,6 +400,44 @@
           "note": "git governor proposal 7 (1,004.8 G cycles read first), staged in one chunk, one approval executed it; the new code had the authority publish ic-git#git (commit cd03f5c, this module hash) in Sepolia tx 0x4a9ead212bb27bf186e6eda9a435cded7ed34e18bc39a534e0790688caeda908, block 12191894. Installed before the authority, whose new code calls the git canister's standings (#171, #174). cycle_balance read 997.6 G after both installs. The console change of #189 is in this commit's source and came to the page the canister serves with a push the same day: main at 99ed643 into the ic-git repo held there (a fast-forward from c9b2009) and ic-git#site republished in Sepolia tx 0x2172842e034fc5263fc2499845c990ef864a270b0524f0a2eb76be7f70e4ce33, block 12192042; tools/verify.mjs verifies the page at 99ed643. The e2e passed on cd03f5c with no failure, combined 371/0 and split 265/0, on a second run: the first lost calls without an error and then met a clock jump from the host sleeping mid-run (ingress_expiry refused), and the split pass stopped while starting the network"
         },
         "wasm_sha256": "cb1bc118932a3d65ca791184cc2e95b96b66024534b87968d54a8f157f15818a"
+      },
+      {
+        "commit": "26eccedb7eb21ad56df001bf3d37124a28d72105",
+        "tag": "v0.3.17",
+        "module_hash": "97851473ca6062fb088382d44b1d45f0e88f03db9ca49f88754675c2568000cb",
+        "recipe": {
+          "dockerfile": "Dockerfile.build",
+          "platform": "linux/amd64",
+          "rustc": "1.94.1",
+          "dfx": "0.31.0",
+          "base_image": "rust:1.94.1-slim-bookworm",
+          "base_image_digest": "sha256:cf9dd0ec73e75f827fe59123fff9dc65af1a1c8363c3c31ee8d7f8ad0b6a5fb2",
+          "artifact": "git_canister.wasm.gz (gzip -9 -n of the raw module; the on-chain hash is of the compressed bytes)"
+        },
+        "builders": [
+          {
+            "who": "deployer (DrJesseGlass)",
+            "lineage": "pinned-container",
+            "host": "macOS arm64 (colima), linux/amd64 image under emulation",
+            "date": "2026-11-29",
+            "check": "built at 26ecced, the merge of #210: authority d88726c3...480c (raw 528d4eb5...971c), git canister 97851473...00cb (raw 01a325dd...21a7), combined e1e16051...f164 (raw 691617b3...ae0a, the rollback artifact, not installed)"
+          },
+          {
+            "who": "GitHub Actions (independent runner)",
+            "lineage": "pinned-container",
+            "host": "ubuntu-24.04 x86_64 native, workflow reproducible-build.yml (tag push trigger)",
+            "run": "https://github.com/DrJesseGlass/ic-git/actions/runs/46302078459",
+            "date": "2026-11-29",
+            "check": "identical hashes for every module"
+          }
+        ],
+        "deployed": {
+          "date": "2026-11-29",
+          "on_chain_match": "match",
+          "checked_by": "dfx canister info after the install: Module hash 0x97851473...00cb, Controllers 3hps4-taaaa-aaaab-ahela-cai",
+          "note": "git governor proposal 8 (967.7 G cycles read before), staged in one chunk, one approval executed it; the new code had the authority, still v0.3.16, publish ic-git#git (commit 26ecced, this module hash) in Sepolia tx 0x03636db6b2907f22d1d73a7705482c43162a8926bf0e517a8a485ca0857a6cb1, block 12238840. Installed before the authority: a git canister from before it has no set_cover, so the new authority's covers would wait on it. Until the authority followed, about 21 minutes later, its push policies named no payer, and pushes were taken as before, their reads stopped at 30B instructions. cycle_balance read 959.8 G after both installs. What this module brings: a push is taken in only on its payer's cover, its pack's read is metered and paid for, and a push refused once taken in pays (#210); a push never takes a gated site back (#205); a bare site URL redirects and no site loads in a frame (#206). The console and loader of #207 are in this source and not in the pages served, which come from the repos held here. The e2e passed on 26ecced with no failure on its first run, combined 436/0 (with the upgrade from v0.3.16) and split 337/0"
+        },
+        "wasm_sha256": "01a325dd098f52dafa53abf24a1249a5fadbf7efb3528415b75c3b5c3bdc21a7"
       }
     ]
   },
@@ -1050,6 +1092,44 @@
         "note": "governor proposal 10 (1,148.5 G cycles read first), staged in two chunks, one approval executed it; the new code published ic-git#canister (commit cd03f5c, this module hash) in Sepolia tx 0xcd52f74d6f8e6cc9885496aaeefc9ddbb6ba2afeef592299930c164a74dfd6e6, block 12191908. It went in after the git canister's proposal 7, since it calls the git canister's standings (#171, #174). cycle_balance read 1,119.0 G after both installs. The first release of the authority since v0.3.11: it carries the fixes of the 2026-11-18 tenant review, #161 to #190. The e2e passed on cd03f5c with no failure, combined 371/0 and split 265/0, on a second run: the first lost calls without an error and then met a clock jump from the host sleeping mid-run (ingress_expiry refused), and the split pass stopped while starting the network"
       },
       "wasm_sha256": "9cfafce132aacdb9eb66de759a50b123e04963d15afa4b8c21f48fa03261d9ea"
+    },
+    {
+      "commit": "26eccedb7eb21ad56df001bf3d37124a28d72105",
+      "tag": "v0.3.17",
+      "module_hash": "d88726c337f08e50691fe55dc3961a0053349790c0ccd125faaab15a5346480c",
+      "recipe": {
+        "dockerfile": "Dockerfile.build",
+        "platform": "linux/amd64",
+        "rustc": "1.94.1",
+        "dfx": "0.31.0",
+        "base_image": "rust:1.94.1-slim-bookworm",
+        "base_image_digest": "sha256:cf9dd0ec73e75f827fe59123fff9dc65af1a1c8363c3c31ee8d7f8ad0b6a5fb2",
+        "artifact": "authority_canister.wasm.gz (gzip -9 -n of the raw module; the on-chain hash is of the compressed bytes)"
+      },
+      "builders": [
+        {
+          "who": "deployer (DrJesseGlass)",
+          "lineage": "pinned-container",
+          "host": "macOS arm64 (colima), linux/amd64 image under emulation",
+          "date": "2026-11-29",
+          "check": "built at 26ecced, the merge of #210: authority d88726c3...480c (raw 528d4eb5...971c), git canister 97851473...00cb (raw 01a325dd...21a7), combined e1e16051...f164 (raw 691617b3...ae0a, the rollback artifact, not installed)"
+        },
+        {
+          "who": "GitHub Actions (independent runner)",
+          "lineage": "pinned-container",
+          "host": "ubuntu-24.04 x86_64 native, workflow reproducible-build.yml (tag push trigger)",
+          "run": "https://github.com/DrJesseGlass/ic-git/actions/runs/46302078459",
+          "date": "2026-11-29",
+          "check": "identical hashes for every module"
+        }
+      ],
+      "deployed": {
+        "date": "2026-11-29",
+        "on_chain_match": "match",
+        "checked_by": "dfx canister info after the install: Module hash 0xd88726c3...480c, Controllers 7kkwl-baaaa-aaaab-ag6rq-cai",
+        "note": "governor proposal 11 (1,017.8 G cycles read before), staged in two chunks, one approval executed it; the new code published ic-git#canister (commit 26ecced, this module hash) in Sepolia tx 0x3d3823f46db5fb25ed322a62926ee3ccd49e71b6e4c25b5ab986442f7f905bf5, block 12238945. It went in after the git canister's proposal 8, whose set_cover its covers need. Right after, get_mirrors_pending was empty: the git canister had taken every mirror write, the first covers with them. cycle_balance read 973.6 G after both installs. The operator's gas_float_refresh then read the EOA 0x6Ad88e005f96B18e8B1C76A9Da85Fa8efA2C848a at 437576830586429805 wei on Sepolia, against a target of 0.1 ETH, a floor of 0.05 ETH and a margin of 0.001 ETH (1,000, 500 and 10 transactions at 100,000 gas and the 1 gwei fee cap, no receipt measured yet), and tools/check-module-hash.sh's float check passed. The first release of the authority since v0.3.16: tenants hold a gas balance in the chain's ck asset and pay their EVM transactions from it, and the EOA's float is sized, checked and refilled (#197 to #200, #204); the refill cannot be held off and post_upgrade makes no call (#202); a push is charged for its read and its payer's cover is written to the git canister (#210). The e2e passed on 26ecced with no failure on its first run, combined 436/0 (with the upgrade from v0.3.16) and split 337/0"
+      },
+      "wasm_sha256": "528d4eb5154882e086c82971bb75f1db27baf893f1f1c86aaae1b8416b87971c"
     }
   ]
 }
