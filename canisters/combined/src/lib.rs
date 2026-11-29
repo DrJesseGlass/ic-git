@@ -585,13 +585,23 @@ fn commit() {}
 
 /// Charge a push refused after it was taken in: for its request's bytes,
 /// and the read of its pack if it was read, up to what its payer's
-/// balance holds (`PushCharge::refused`). The hold is settled with what
-/// was charged: nothing, when the authority did not answer (a lost answer
-/// may have charged it, and the next cover counts it). The push is
-/// refused either way.
+/// balance holds (`PushCharge::refused`). The push is refused either way.
+///
+/// The hold is raised to that charge before the authority is asked, as a
+/// push read in full is held at its charge: while the answer is awaited
+/// other pushes run, and a read the cover paid for, held at its request's
+/// fee alone, would leave them the cover to read on again. It is settled
+/// with what was charged, nothing when the authority refused; with no
+/// answer it is kept until it lapses (Hold::keep), as the push's own
+/// charge's is, since the charge may have been made, and the next cover
+/// counts it if it was.
 async fn charge_request(repo: &str, charged: Charged, hold: mirror::Hold) {
-    let answer = to_authority::charge_push(repo, charged, true, hold.payer()).await;
-    hold.settle(matches!(answer, Ok(Ok(()))).then_some(charged));
+    hold.raise(charged);
+    match to_authority::charge_push(repo, charged, true, hold.payer()).await {
+        Ok(Ok(())) => hold.settle(Some(charged)),
+        Ok(Err(_)) => hold.settle(None),
+        Err(_) => hold.keep(),
+    }
 }
 
 // --- candid admin API (milestone 1; guard = is_admin, see is_operator) ------

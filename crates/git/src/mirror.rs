@@ -137,7 +137,7 @@ fn cover_key(payer: &Principal) -> String {
 
 /// Longer than any push's calls to the authority can wait (two calls of a
 /// bounded wait each, five minutes at most).
-const HOLD_NS: u64 = 20 * 60 * 1_000_000_000;
+pub const HOLD_NS: u64 = 20 * 60 * 1_000_000_000;
 
 /// A payer's cover as this side holds it: the authority's last write, what
 /// this side saw charged in all (counted as `Cover::charged` is), and the

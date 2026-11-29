@@ -191,13 +191,19 @@ fn account(p: &Principal) -> Account {
 
 /// Save an account, and mark its cover on the git side when the balance
 /// moved it (mirrors::mark_cover): the cover is the balance rounded to its
-/// top four bits (`Cover::rounded`), which a debit or a deposit moves
-/// only by an eighth of the balance or so. A push's charge need not move
-/// it: the git side counts what it saw charged off the cover itself.
+/// top four bits (`Cover::rounded`), which a debit moves only by an
+/// eighth of the balance or so. A push's charge need not move it: the git
+/// side counts what it saw charged off the cover itself. Any credit (a
+/// deposit, a refund) marks it too: one that only puts back what pushes
+/// spent, within one rounding, would otherwise leave the git side holding
+/// the cover spent though the balance is not, and refusing every push
+/// until the rounded balance next moved. A credit is a deposit of at
+/// least MIN_DEPOSIT, or a refund of a charge: either pays for the write
+/// many times over.
 fn save_account(p: &Principal, a: &Account) {
     let was = account(p).balance;
     crate::records::account_set(&p.to_text(), a);
-    if Cover::rounded(was) != Cover::rounded(a.balance) {
+    if Cover::rounded(was) != Cover::rounded(a.balance) || a.balance > was {
         crate::mirrors::mark_cover(p);
     }
 }
@@ -3431,6 +3437,43 @@ mod tests {
         assert_eq!(git.retries.borrow()[writes..], [ask.clone(), ask]);
         add_member("t-retry", &alice, false, w, Role::Voter).unwrap();
         assert_eq!(git.retries.borrow().last(), Some(&None));
+        crate::to_git::set_test_side(None);
+    }
+
+    /// A credit writes a payer's cover again though the rounded balance
+    /// did not move: the git side counts the charges it saw off the cover
+    /// it holds, and a deposit that only put back what pushes spent would
+    /// otherwise leave that cover spent, every push refused, though the
+    /// balance is not.
+    #[test]
+    fn a_credit_writes_the_cover_again() {
+        use crate::mirrors;
+        let git = Rc::new(Flaky::new());
+        crate::to_git::set_test_side(Some(git.clone()));
+        let alice = p(51);
+        let pr = pricing();
+        credit(&alice, 10_000_000_000);
+        create_repo("t-refill", &alice, false).unwrap();
+        assert!(mirrors::covers_pending().is_empty());
+        let named = PushCharge { bytes: 10, read: 0, payer: Some(alice), refused: false };
+        charge("t-refill", named).unwrap();
+        assert!(mirrors::covers_pending().is_empty(), "a charge of a little moves no cover");
+        // A deposit of what the push spent leaves the rounded balance where
+        // it was, and writes the cover all the same, with the charges counted
+        // so far: the git side then holds none of them against it.
+        let fee = pr.push_base + 10 * pr.push_per_byte;
+        let rounded = Cover::rounded(balance(&alice));
+        credit(&alice, fee);
+        assert_eq!(Cover::rounded(balance(&alice)), rounded);
+        assert_eq!(mirrors::covers_pending(), vec![alice]);
+        assert!(run(mirrors::flush_cover(&alice)));
+        assert!(mirrors::covers_pending().is_empty());
+        assert_eq!(cover_of(&alice).charged, pushes_charged(&alice));
+        // A refund is a credit too.
+        debit(&alice, 1_000, "a little").unwrap();
+        assert!(mirrors::covers_pending().is_empty());
+        refund(&alice, 1_000);
+        assert_eq!(mirrors::covers_pending(), vec![alice]);
         crate::to_git::set_test_side(None);
     }
 

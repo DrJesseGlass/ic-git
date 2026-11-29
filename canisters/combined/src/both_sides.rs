@@ -562,6 +562,38 @@ mod push {
         tenancy::set_pricing(pr);
     }
 
+    /// A push stopped while its pack is read holds its read's charge while
+    /// that charge is asked for, not its request's fee: other pushes run
+    /// meanwhile, and would read again on the cover it spent. With no
+    /// answer, the hold is kept until it lapses.
+    #[test]
+    fn a_push_stopped_while_read_holds_its_read_s_charge() {
+        sides();
+        set_test_now(T0);
+        let pr = tenancy::pricing();
+        tenancy::set_pricing(tenancy::Pricing { push_base: 1_000, push_per_byte: 1, ..pr.clone() });
+        let owner = Principal::from_slice(&[28; 8]);
+        tenancy::credit(&owner, pr.create_repo + 10_000_000);
+        tenancy::create_repo("push-held", &owner, false).unwrap();
+        tokens::mint("push-held", "tok-held", owner, None, None).unwrap();
+        tenancy::debit(&owner, tenancy::balance(&owner) - 1_000_000, "test").unwrap();
+        run(crate::mirrors::flush_all());
+        let (base, pack) = crate::pack::small_pack_large_store_for_tests();
+        let req = request("push-held", "tok-held", "refs/tags/held", &base, &pack);
+        assert!(req.body.len() < 100_000, "the request's own fee is a tenth of the cover at most");
+        let authority = Rc::new(Flaky::default());
+        to_authority::set_test_side(Some(authority.clone()));
+        authority.fail.set(Some(Failure::Lost("gone".into())));
+        let report = String::from_utf8(run(crate::http_request_update(req)).body).unwrap();
+        assert!(report.contains("insufficient balance for push") && report.contains("its read has cost"), "{report}");
+        let e = mirror::payable("push-held", 0).unwrap_err();
+        assert!(e.contains("insufficient balance for push"), "the read's charge is held: {e}");
+        set_test_now(T0 + mirror::HOLD_NS);
+        assert_eq!(mirror::payable("push-held", 0), Ok(()), "until the hold lapses");
+        to_authority::set_test_side(None);
+        tenancy::set_pricing(pr);
+    }
+
     #[test]
     fn a_push_waits_for_the_charge_and_checks_its_writer_again() {
         sides();

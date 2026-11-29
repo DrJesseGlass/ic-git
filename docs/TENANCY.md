@@ -180,9 +180,13 @@ the gateway's own error page. While a push is being charged its fee is
 held against the cover, so a second push is not paid from it too; a
 hold nothing settles (its message trapped after the charge) lapses
 after 20 minutes. The authority writes a cover again when the rounded
-balance moves (a debit or a deposit of under an eighth of it moves it
-seldom), at a price change, and when an operator is added or removed,
-whose repos pay nothing; a deposit is seen a moment after it lands.
+balance moves (a debit of under an eighth of it moves it seldom), at
+every deposit or refund, at a price change, and when an operator is
+added or removed, whose repos pay nothing; a deposit is seen a moment
+after it lands. (A deposit that only put back what pushes had spent,
+within one rounding, wrote no cover until 2026-11: the git side, which
+counts the charges it saw off the cover it holds, went on holding the
+cover spent, and refused every push though the balance was there.)
 
 Reading a pack is paid for too. The read is the canister's work: every
 object inflated, every delta built, hashed and deflated, which on a
@@ -263,7 +267,9 @@ policy again, and both covers. Left over: a debit at the authority
 answer was lost (the authority stopped for an upgrade answers none) is
 not seen until the next cover, and refuses its push uncharged, its fee
 held for 20 minutes, so a payer has no more pushes read meanwhile than
-the cover pays for; a charge never delivered (the authority stopped)
+the cover pays for (a push refused once read is held the same way, at
+what its read is charged, from before the authority is asked); a
+charge never delivered (the authority stopped)
 leaves that read unpaid; and pushes sent together all pass the filter
 before the first one's hold is seen: the filter cannot write, so it
 sees the cover as it was, and a hold is seen once its push reaches its
