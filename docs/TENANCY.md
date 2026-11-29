@@ -126,7 +126,7 @@ margin:
 | Charge | Default | When |
 |---|---|---|
 | create_repo | 1B cycles | on creation; also what "positive balance" means |
-| push | 100M + 5K per byte the push stores, or its read's cost if more (below) | after the pack is read and before it is stored (refused as `[remote rejected]`, with the reason); a push the owner's balance does not cover is not taken in at all (below) |
+| push | 100M + 5K per byte the push stores, or its read's and checks' cost if more (below) | after the pack is read and the push checked, and before it is stored (refused as `[remote rejected]`, with the reason); a push the owner's balance does not cover is not taken in at all (below) |
 | site domains | 100M (the push base) | each `set_site_domains` by the owner that the git side takes; refunded when it refuses |
 | storage rent | 5K per byte-year of what the repo's pushes stored | hourly timer, pro rata |
 | EVM action | 50B | each deploy or registry publish (a t-ECDSA signature plus RPC outcalls) |
@@ -191,16 +191,28 @@ object. A few hundred bytes of delta on a stored base ask for an
 object of 64 MiB, and building one took the whole 40 billion
 instructions a message has, about 40 billion cycles: the message
 trapped, which undid its charge, so the canister paid for all of it and
-the pusher for nothing, as often as they liked. Now the read checks its
-instructions at every entry of the pack (an empty one inflates nothing,
-and a pack of a few hundred thousand of them is work all the same) and
-every 64 KiB of work, and stops at 30 billion (`the pack takes more
-than ... instructions to read, ...; push it in parts`). At each check
-it stops once what the push would be charged is more than the cover has
-left; an object being deflated counts what it has come to so far. The
-work since the last check may take the charge past the cover by that
-much: the authority then finds the fee more than the balance, and the
-push is refused and charged what the balance holds. A push is charged the
+the pusher for nothing, as often as they liked. The push's checks are
+the canister's work too: the walk of the repo's history that its
+connectivity check stops at, the walk of what the push brings, and the
+fast-forward walks, which until 2026-11 ran after the charge, unmetered,
+at every push that set a ref, so a push charged for a few hundred bytes
+walked the whole repo. Now both run before the charge, metered as one:
+checked at every entry of the pack (an empty one inflates nothing, and
+a pack of a few hundred thousand of them is work all the same), every
+object a walk reads, and every step of work, 64 KiB made or 4 KiB of
+zlib read (a stream can be padded with deflate blocks that hold
+nothing, which cost thousands of instructions a byte and make nothing).
+They stop at 30 billion (`the push takes more than ... instructions to
+read and check, ...; push it in parts`), and at each check once what
+the push would be charged is more than the cover has left; an object
+being deflated counts what it has come to so far. The work since the
+last check may take the charge past the cover by that much: the
+authority then finds the fee more than the balance, and the push is
+refused and charged what the balance holds. A zlib stream longer than
+any deflate of its content need be is stored deflated afresh, so that
+no later read pays for its padding again, and the walks that run after
+a push is charged (the approval walk of a votes-gated site) read a
+commit's tree and parent lines, not its message. A push is charged the
 push base and the larger of its bytes' price and its read's cost, at a
 cycle an instruction (the price on a subnet of 13 nodes; a larger one
 charges the canister more for each). A pack of ordinary files and
@@ -228,10 +240,12 @@ ended by a change of writers, or expired, stays on record for 10
 minutes, longer than any push taken in on it can wait to run, and a
 repo may have had at most 60 tokens in any 10 minutes; a push on a
 token never the repo's, or ended longer ago, was not taken in, and is
-refused for nothing. So is a call from another canister refused before
-its pack is read: it came through no filter, cost this canister no
-ingress, and charging for it would let anyone who once held a token
-charge the repo by calling. A push refused while the git side is
+refused for nothing. So is a call from another canister refused because
+its token no longer authorizes, or because the cover no longer pays for
+it: it came through no filter, cost this canister no ingress, and
+charging for it would let anyone who once held a token charge the repo
+by calling. (On a token that authorizes, such a call is charged as any
+writer's push is: its token's holder may push.) A push refused while the git side is
 frozen for its move is charged nothing: the pusher could not know, and
 the filter and the advertisement refuse it too. Nor is one at a site's
 own domain, which the filter now refuses: until 2026-11 it took one in
@@ -249,15 +263,32 @@ policy again, and both covers. Left over: a debit at the authority
 answer was lost (the authority stopped for an upgrade answers none) is
 not seen until the next cover, and refuses its push uncharged, its fee
 held for 20 minutes, so a payer has no more pushes read meanwhile than
-the cover pays for; and pushes sent together all pass the filter
-before the first one's hold: the filter cannot write, so it sees the
-cover as it was. Those the cover no longer pays for when they run are
-refused unread and charged as refused, what the balance holds up to
-each one's fee, so a burst costs its payer the cover, and the canister
-pays for the messages past it: as many as the subnet takes in before
-the first push is run. The pushes of an exempt repo (an operator's)
-are charged nothing, their reads included: its writers are the
-operators' to choose.
+the cover pays for; a charge never delivered (the authority stopped)
+leaves that read unpaid; and pushes sent together all pass the filter
+before the first one's hold is seen: the filter cannot write, so it
+sees the cover as it was, and a hold is seen once its push reaches its
+charge, after its read. Those the cover no longer pays for when they
+run are refused unread and charged as refused, what the balance holds
+up to each one's fee, so a burst costs its payer the cover, and the
+canister pays for the messages past it: as many as the subnet takes in
+meanwhile, a few thousand small ones a round, for a round or two, or
+longer while a long message holds the canister (a push's read runs for
+up to 15 rounds). Each costs the canister its ingress (1.2 million
+cycles and 2,000 a byte, on 13 nodes) and its refusal, some millions of
+cycles, while a fee is 100 million and 5,000 a byte: it is a payer with
+little more than one fee in the balance whose burst costs the canister
+many times what it pays, up to some tens of billions of cycles a burst.
+A margin the filter asks above the fee (some tens of billions of
+cycles) would have the balance pay for that, at the price of a push
+needing that much more in the balance; it is not in place. A push
+refused after its repo is handed on, before the git side hears of the
+new owner (moments), is charged to the new owner, though the old
+owner's cover bounded its read. A push is charged the larger of its
+bytes' price and its read, not both: one whose read costs about what
+its bytes do costs the canister its ingress on top, so its payer pays
+five sevenths of what the canister spends at the least. The pushes of
+an exempt repo (an operator's) are charged nothing, their reads
+included: its writers are the operators' to choose.
 
 A branch moves forward only: a push that is not a fast-forward of the
 ref it names is refused (`non-fast-forward`; `--force` does not change

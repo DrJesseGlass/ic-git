@@ -116,6 +116,40 @@ fn reachable(
     stop: &BTreeSet<Oid>,
     strict: bool,
 ) -> Result<Vec<(Oid, ObjectType)>, String> {
+    reachable_in(Objects::STORE, roots, stop, strict, &mut |_| Ok(())).and_then(|walked| walked)
+}
+
+/// What a push's checks read objects from (receive::prepare): the pack it
+/// brings, before anything of it is stored, and then the store.
+#[derive(Clone, Copy)]
+pub struct Objects<'a>(pub Option<&'a Prepared>);
+
+impl Objects<'static> {
+    /// The store alone.
+    pub const STORE: Objects<'static> = Objects(None);
+}
+
+impl Objects<'_> {
+    /// The value `oid` has in the pack, or else in the store.
+    pub fn get(&self, oid: &Oid) -> Option<store::StoredObject> {
+        match self.0.and_then(|p| p.value_of(oid)) {
+            Some(value) => Some(store::StoredObject::of(value.to_vec())),
+            None => store::get_object_stored(oid),
+        }
+    }
+}
+
+/// `reachable` in `objects`, metered: each object's value and what is
+/// inflated of it are work. `Err` when `work` stops the walk (or a stored
+/// value does not inflate); `Ok(Err)` for what the walk found missing or
+/// unreadable.
+fn reachable_in(
+    objects: Objects,
+    roots: &[Oid],
+    stop: &BTreeSet<Oid>,
+    strict: bool,
+    work: &mut store::Work,
+) -> Result<Result<Vec<(Oid, ObjectType)>, String>, String> {
     let mut visited: BTreeSet<Oid> = BTreeSet::new();
     let mut out = Vec::new();
     let mut queue: VecDeque<Oid> = roots.iter().copied().collect();
@@ -123,23 +157,28 @@ fn reachable(
         if visited.contains(&oid) || stop.contains(&oid) {
             continue;
         }
-        let Some(stored) = store::get_object_stored(&oid) else {
+        let Some(stored) = objects.get(&oid) else {
             if strict {
-                return Err(format!("missing object {}", store::oid_hex(&oid)));
+                return Ok(Err(format!("missing object {}", store::oid_hex(&oid))));
             }
             continue;
         };
+        work(stored.zlib().len())?;
         visited.insert(oid);
         out.push((oid, stored.object_type));
         if stored.object_type != ObjectType::Blob {
-            for child in children(stored.object_type, &stored.content())? {
+            let kids = match children(stored.object_type, &stored.content_metered(work)?) {
+                Ok(kids) => kids,
+                Err(e) => return Ok(Err(e)),
+            };
+            for child in kids {
                 if !visited.contains(&child) {
                     queue.push_back(child);
                 }
             }
         }
     }
-    Ok(out)
+    Ok(Ok(out))
 }
 
 /// Objects to pack: everything reachable from `wants` minus everything
@@ -154,11 +193,13 @@ pub fn closure(wants: &[Oid], haves: &[Oid]) -> Result<Vec<(Oid, ObjectType)>, S
 }
 
 /// The commits and tags within reach of `tips`, and the tips themselves:
-/// the history a push's connectivity check may stop at (`connected`). No
-/// tree and no blob is read. Whatever a ref reaches was whole when the
-/// ref was set, so reaching one of these is reaching objects that are all
-/// there. A tip the store does not hold is skipped.
-pub fn history(tips: &[Oid]) -> BTreeSet<Oid> {
+/// the history a push's connectivity check may stop at (`connected_in`).
+/// No tree and no blob is read. Whatever a ref reaches was whole when the
+/// ref was set, and nothing is ever taken out of the store, so reaching
+/// one of these is reaching objects that are all there. A tip the store
+/// does not hold is skipped. Metered as `reachable_in` is: this is a walk
+/// of the repo's whole history, at every push that sets a ref.
+pub fn history_in(objects: Objects, tips: &[Oid], work: &mut store::Work) -> Result<BTreeSet<Oid>, String> {
     let mut seen: BTreeSet<Oid> = BTreeSet::new();
     let mut queue: Vec<Oid> = tips.to_vec();
     while let Some(oid) = queue.pop() {
@@ -167,31 +208,46 @@ pub fn history(tips: &[Oid]) -> BTreeSet<Oid> {
         }
         // The type is read off the stored value: a tree or a blob a ref
         // or a tag names is not inflated to learn it is neither.
-        let Some(stored) = store::get_object_stored(&oid) else {
+        let Some(stored) = objects.get(&oid) else {
             seen.remove(&oid);
             continue;
         };
+        work(stored.zlib().len())?;
         match stored.object_type {
             ObjectType::Commit => {
-                if let Ok(refs) = object::commit_refs(&stored.content()) {
+                if let Ok(refs) = object::commit_refs(&stored.content_metered(work)?) {
                     queue.extend(refs.parents);
                 }
             }
-            ObjectType::Tag => queue.extend(object::tag_target(&stored.content()).ok()),
+            ObjectType::Tag => queue.extend(object::tag_target(&stored.content_metered(work)?).ok()),
             ObjectType::Tree | ObjectType::Blob => {}
         }
     }
-    seen
+    Ok(seen)
 }
 
-/// Is everything `new` reaches in the store? The walk stops at `known`,
+/// Is everything `new` reaches in `objects`? The walk stops at `known`,
 /// objects already shown to be whole, and on success adds what it
 /// visited to them: a push's commands share one `known`, so each walks
-/// only what the ones before it did not.
-pub fn connected(new: &Oid, known: &mut BTreeSet<Oid>) -> Result<(), String> {
-    let visited = reachable(&[*new], known, true)?;
+/// only what the ones before it did not. `Err` and `Ok(Err)` as for
+/// `reachable_in`.
+pub fn connected_in(objects: Objects, new: &Oid, known: &mut BTreeSet<Oid>, work: &mut store::Work) -> Result<Result<(), String>, String> {
+    let visited = match reachable_in(objects, &[*new], known, true, work)? {
+        Ok(visited) => visited,
+        Err(e) => return Ok(Err(e)),
+    };
     known.extend(visited.into_iter().map(|(oid, _)| oid));
-    Ok(())
+    Ok(Ok(()))
+}
+
+#[cfg(test)]
+fn history(tips: &[Oid]) -> BTreeSet<Oid> {
+    history_in(Objects::STORE, tips, &mut |_| Ok(())).unwrap()
+}
+
+#[cfg(test)]
+fn connected(new: &Oid, known: &mut BTreeSet<Oid>) -> Result<(), String> {
+    connected_in(Objects::STORE, new, known, &mut |_| Ok(())).and_then(|c| c)
 }
 
 // --- pack format ------------------------------------------------------------
@@ -274,18 +330,20 @@ pub const MAX_OBJECT: u64 = 64 << 20;
 /// the heap `prepare` holds and the work one push can ask for.
 pub const MAX_PACK_INFLATED: u64 = 256 << 20;
 
-/// The most instructions reading one pack may take. A message has 40
-/// billion (an update's limit), and one that runs past them traps: every
-/// change is undone, the charge with it, and the canister has paid for
-/// every instruction. Measured on a local replica (2026-11): a delta's
-/// object costs about 800 cycles a byte to build, hash and deflate, so
-/// one of 64 MiB, which a few hundred bytes of delta on a stored base ask
-/// for, took the whole 40 billion and trapped, uncharged. The read stops
-/// here instead, asked at every entry and every chunk of work
-/// (store::WORK_CHUNK), with room left for the message's work to its
-/// charge: in the git canister the rest of the push runs after the
-/// authority's answer, in a message of its own, and in the one-canister
-/// build after a call to itself that commits the charge.
+/// The most instructions reading one push's pack and checking its
+/// commands (receive::prepare) may take. A message has 40 billion (an
+/// update's limit), and one that runs past them traps: every change is
+/// undone, the charge with it, and the canister has paid for every
+/// instruction. Measured on a local replica (2026-11): a delta's object
+/// costs about 800 cycles a byte to build, hash and deflate, so one of 64
+/// MiB, which a few hundred bytes of delta on a stored base ask for, took
+/// the whole 40 billion and trapped, uncharged. The read stops here
+/// instead, asked at every entry, every object its checks walk, and
+/// every step of work (store::WORK_CHUNK made, or 4 KiB of zlib read),
+/// with room left for the message's work to its charge: in the git
+/// canister the rest of the push runs after the authority's answer, in a
+/// message of its own, and in the one-canister build after a call to
+/// itself that commits the charge.
 pub const MAX_READ_INSTRUCTIONS: u64 = 30_000_000_000;
 
 /// How far a pack's read has come, as `prepare_metered` reports it to its
@@ -316,28 +374,34 @@ fn counter() -> u64 {
     WORKED.with(|w| w.get())
 }
 
-/// A pack's read as it goes: asked at each chunk of work whether it may
-/// go on (`MAX_READ_INSTRUCTIONS`, then the caller's check).
-struct Meter<'a> {
+/// A push's read and checks as they go (receive::prepare): asked at each
+/// step of work whether they may go on (`MAX_READ_INSTRUCTIONS`, then the
+/// caller's check).
+pub struct Meter<'a> {
     start: u64,
     check: &'a mut dyn FnMut(Progress) -> Result<(), String>,
 }
 
-impl Meter<'_> {
-    fn instructions(&self) -> u64 {
+impl<'a> Meter<'a> {
+    pub fn new(check: &'a mut dyn FnMut(Progress) -> Result<(), String>) -> Meter<'a> {
+        Meter { start: counter(), check }
+    }
+
+    /// The instructions taken since the meter was made.
+    pub fn instructions(&self) -> u64 {
         counter().saturating_sub(self.start)
     }
 
     /// At `bytes` of work (just done, or about to be), with what the pack
     /// stores so far.
-    fn work(&mut self, bytes: usize, stored_bytes: u64) -> Result<(), String> {
+    pub fn work(&mut self, bytes: usize, stored_bytes: u64) -> Result<(), String> {
         #[cfg(not(target_arch = "wasm32"))]
         WORKED.with(|w| w.set(w.get() + bytes as u64));
         #[cfg(target_arch = "wasm32")]
         let _ = bytes;
         let instructions = self.instructions();
         if instructions > MAX_READ_INSTRUCTIONS {
-            return Err(format!("the pack takes more than {MAX_READ_INSTRUCTIONS} instructions to read, more than one message holds; push it in parts"));
+            return Err(format!("the push takes more than {MAX_READ_INSTRUCTIONS} instructions to read and check, more than one message holds; push it in parts"));
         }
         let progress = Progress { stored_bytes, instructions };
         (self.check)(progress)
@@ -439,9 +503,11 @@ fn inflate_entry(data: &[u8], pos: usize, size: u64, work: &mut store::Work) -> 
         return Err(format!("pack entry of {size} bytes; the most is {MAX_OBJECT}"));
     }
     let zlib = data.get(pos..).ok_or("truncated pack entry")?;
-    let (out, consumed) = store::inflate_metered(zlib, size, work).map_err(|e| match e.starts_with("more than") {
-        true => "entry size mismatch".to_string(),
-        false => format!("pack {e}"),
+    // A refusal of the meter's, or of its check, is said as it is.
+    let (out, consumed) = store::inflate_metered(zlib, size, work).map_err(|e| match e {
+        e if e.starts_with("more than") => "entry size mismatch".to_string(),
+        e if e.starts_with("zlib") => format!("pack {e}"),
+        e => e,
     })?;
     if out.len() as u64 != size {
         return Err("entry size mismatch".into());
@@ -458,11 +524,18 @@ pub struct Prepared {
     /// In pack order. The value is `None` for an object the store or an
     /// earlier entry already has.
     objects: Vec<(Oid, Option<Vec<u8>>)>,
+    /// Oid -> index in `objects` of the entry whose value is held.
+    held: std::collections::BTreeMap<Oid, usize>,
     stored_bytes: u64,
     instructions: u64,
 }
 
 impl Prepared {
+    /// The value this pack would store for `oid`: one the store has not.
+    fn value_of(&self, oid: &Oid) -> Option<&[u8]> {
+        self.held.get(oid).and_then(|i| self.objects[*i].1.as_deref())
+    }
+
     /// The bytes storing this pack adds: the stored values of its objects
     /// that the store does not have.
     pub fn stored_bytes(&self) -> u64 {
@@ -506,11 +579,12 @@ pub fn prepare(data: &[u8]) -> Result<Prepared, String> {
 /// with how far the read has come. A refusal comes with the instructions
 /// the read took.
 pub fn prepare_metered(data: &[u8], check: &mut dyn FnMut(Progress) -> Result<(), String>) -> Result<Prepared, (String, u64)> {
-    let mut meter = Meter { start: counter(), check };
-    read_pack(data, &mut meter).map_err(|e| (e, meter.instructions()))
+    let mut meter = Meter::new(check);
+    read(data, &mut meter).map_err(|e| (e, meter.instructions()))
 }
 
-fn read_pack(data: &[u8], meter: &mut Meter) -> Result<Prepared, String> {
+/// Read a pack under `meter` (`prepare_metered`).
+pub fn read(data: &[u8], meter: &mut Meter) -> Result<Prepared, String> {
     if data.len() < 32 || &data[..4] != b"PACK" {
         return Err("bad pack header".into());
     }
@@ -554,11 +628,16 @@ fn read_pack(data: &[u8], meter: &mut Meter) -> Result<Prepared, String> {
         let (object_type, content, zlib) = match type_code {
             1..=4 => {
                 let (content, consumed) = inflate_entry(data, pos, size, &mut work)?;
-                // The wire zlib stream is exactly what the store persists;
-                // reuse it instead of re-deflating the content.
+                // The wire zlib stream is what the store keeps, as it is,
+                // unless it is longer than any deflate of the content need
+                // be (store::zlib_bound): blocks that hold nothing cost
+                // inflating them thousands of instructions a byte, and every
+                // later read of the object (a push's checks, a fetch) would
+                // pay that again. Such a stream is deflated here afresh.
                 let zlib = data.get(pos..pos + consumed).ok_or("truncated pack entry")?;
                 pos += consumed;
-                (ObjectType::from_pack_code(type_code).unwrap(), content, Some(zlib))
+                let zlib = (consumed <= store::zlib_bound(content.len())).then_some(zlib);
+                (ObjectType::from_pack_code(type_code).unwrap(), content, zlib)
             }
             OFS_DELTA | REF_DELTA => {
                 let base_oid = if type_code == OFS_DELTA {
@@ -613,6 +692,7 @@ fn read_pack(data: &[u8], meter: &mut Meter) -> Result<Prepared, String> {
     drop(work);
     Ok(Prepared {
         objects,
+        held,
         stored_bytes: stored_bytes.get(),
         instructions: meter.instructions(),
     })
@@ -805,6 +885,68 @@ mod tests {
         assert_eq!(e, "enough");
         assert!(spent > 1_000_000 && spent <= 1_000_000 + store::WORK_CHUNK as u64, "{spent}: past the line by a chunk at most");
         assert!(made > 400_000);
+    }
+
+    /// A zlib stream of `content` behind `blocks` empty stored blocks: the
+    /// padding a stream can carry, which inflating costs and makes nothing
+    /// of.
+    fn padded_zlib(content: &[u8], blocks: usize) -> Vec<u8> {
+        let mut z = vec![0x78, 0x01];
+        for _ in 0..blocks {
+            z.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+        }
+        let len = content.len() as u16;
+        z.push(0x01);
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&(!len).to_le_bytes());
+        z.extend_from_slice(content);
+        let (mut a, mut b) = (1u32, 0u32);
+        for byte in content {
+            a = (a + *byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        z
+    }
+
+    /// A pack of one entry of `code` and `size`, its zlib stream `zlib`.
+    fn pack_of_stream(code: u8, size: u64, zlib: &[u8]) -> Vec<u8> {
+        let mut pack = b"PACK".to_vec();
+        pack.extend_from_slice(&2u32.to_be_bytes());
+        pack.extend_from_slice(&1u32.to_be_bytes());
+        push_entry_header(&mut pack, code, size);
+        pack.extend_from_slice(zlib);
+        let digest: [u8; 20] = Sha1::digest(&pack).into();
+        pack.extend_from_slice(&digest);
+        pack
+    }
+
+    /// A stream padded with blocks that hold nothing is read a step of
+    /// input at a time, each step asked about, though it makes nothing;
+    /// and it is stored deflated afresh, so no later read pays for the
+    /// padding again. A stream of the length a deflate makes is stored as
+    /// it came.
+    #[test]
+    fn a_padded_stream_is_read_in_steps_and_stored_afresh() {
+        let content = b"padded, and then some";
+        let zlib = padded_zlib(content, 20_000);
+        let mut steps = Vec::new();
+        let (made, used) = store::inflate_metered(&zlib, content.len() as u64, &mut |n| {
+            steps.push(n);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((made.as_slice(), used), (&content[..], zlib.len()));
+        assert!(steps.len() > zlib.len() / (4 << 10) && steps.iter().all(|n| *n <= 4 << 10), "{} steps", steps.len());
+        let prepared = prepare(&pack_of_stream(ObjectType::Blob as u8, content.len() as u64, &zlib)).unwrap();
+        let value = prepared.objects[0].1.clone().unwrap();
+        assert!(value.len() - 5 <= store::zlib_bound(content.len()), "{}", value.len());
+        assert_eq!(store::parse_stored(&value), (ObjectType::Blob, content.to_vec()));
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, b"as it came").unwrap();
+        let honest = enc.finish().unwrap();
+        let prepared = prepare(&pack_of_stream(ObjectType::Blob as u8, 10, &honest)).unwrap();
+        assert_eq!(&prepared.objects[0].1.as_ref().unwrap()[5..], honest.as_slice());
     }
 
     /// An empty entry inflates nothing, and is asked about all the same:

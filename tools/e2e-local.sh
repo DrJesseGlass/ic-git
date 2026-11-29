@@ -557,7 +557,7 @@ NOPACK="curl -s -u 'ic:$CTOK' --data-binary '@$WORK/nopack.bin' 'http://$HOST/e2
 ic "$TEN" set_require_signed_push '("e2e-app", false)' >/dev/null
 expect "unsigned pushes again, for a pack read in full" "$(waited 20 "$NOPACK" 'unpack ok')" 'unpack ok'
 BAL=$(ten_balance)
-expect "a pack whose read would outrun the message is stopped, not trapped" "$(curl -s -m 300 -u "ic:$CTOK" --data-binary @"$WORK/bomb.bin" "http://$HOST/e2e-app.git/git-receive-pack" | tr -d '\0' | tr '\n' ' ' | head -c 300)" 'unpack the pack takes more than [0-9]+ instructions to read.*push it in parts'
+expect "a pack whose read would outrun the message is stopped, not trapped" "$(curl -s -m 300 -u "ic:$CTOK" --data-binary @"$WORK/bomb.bin" "http://$HOST/e2e-app.git/git-receive-pack" | tr -d '\0' | tr '\n' ' ' | head -c 300)" 'unpack the push takes more than [0-9]+ instructions to read and check.*push it in parts'
 expect "  ...and charged for its read, not its bytes" "$(PAID=$((BAL - $(ten_balance))); [ "$PAID" -gt 20000000000 ] && [ "$PAID" -lt 40000000000 ] && echo "paid $PAID")" '^paid '
 refuse "  ...and nothing of it is stored" "$(git ls-remote "http://$HOST/e2e-app.git" 2>&1)" 'refs/heads/(bomb|probe)'
 ic "$TEN" set_require_signed_push '("e2e-app", true)' >/dev/null

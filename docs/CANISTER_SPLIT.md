@@ -575,10 +575,14 @@ The steps in one canister:
      request's bytes and its read, up to what the balance holds; a
      push the freeze refuses, or on a token that was never the repo's
      or ended more than 10 minutes ago, is charged nothing (the filter
-     takes neither in), and so is a canister's call refused before its
-     pack is read (it came through no filter). The read is metered and
-     stops where the cover, or the message, runs out (docs/TENANCY.md,
-     "Reading a pack is paid for too"). The one-canister build, whose
+     takes neither in), and so is a canister's call refused because its
+     token no longer authorizes, or at its hold (it came through no
+     filter). The read, and each command's checks against the pack and
+     the store (connectivity, fast-forward), run before the charge,
+     metered, and stop where the cover, or the message, runs out
+     (docs/TENANCY.md, "Reading a pack is paid for too"); after the
+     charge the objects are stored and the commands that passed applied,
+     each ref matched against its old value again. The one-canister build, whose
      `charge_push` is no call, calls itself after the charge, so what
      follows runs in a message of its own there too; a call it could
      not make refuses the push, charged. A git canister from before

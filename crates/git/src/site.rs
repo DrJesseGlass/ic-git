@@ -2011,13 +2011,13 @@ mod tests {
     }
 
     /// Moves the deploy branch from `old` to `new` as a push does, through
-    /// receive::handle (objects already stored); true when it was taken.
+    /// receive::apply (objects already stored); true when it was taken.
     fn receive_push(repo: &str, old: store::Oid, new: store::Oid) -> bool {
         let branch = store::head_target(repo).unwrap();
         let line = format!("{} {} {branch}\0 report-status\n", store::oid_hex(&old), store::oid_hex(&new));
         let mut body = crate::smart_http::pkt_line(line.as_bytes());
         body.extend_from_slice(crate::smart_http::FLUSH_PKT);
-        let out = crate::receive::handle(repo, crate::receive::parse_request(&body).unwrap(), None);
+        let out = crate::receive::apply(repo, crate::receive::parse_request(&body).unwrap(), &body);
         String::from_utf8_lossy(&out.report).contains(&format!("ok {branch}"))
     }
 

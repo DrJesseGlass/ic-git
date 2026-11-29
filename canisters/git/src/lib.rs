@@ -498,9 +498,11 @@ async fn http_request_update(req: HttpRequest) -> HttpResponse {
             }
             // Whether the push came through the filter, which took it in on
             // its payer's cover, and cost this canister its ingress. A
-            // canister's call did not: refused before its pack is read, it
-            // is charged nothing, or anyone who once held a token could
-            // charge its repo by calling.
+            // canister's call did not: refused because its token no longer
+            // authorizes, or at its hold, it is charged nothing, or anyone
+            // who once held a token could charge its repo by calling. (On a
+            // token that authorizes, its refusals are charged as any
+            // writer's push is: its token's holder may push.)
             let taken_in = taken_in();
             // Refusals are a 200 report-status naming each ref
             // (receive::refuse): git drops the body of a non-200 reply and
@@ -569,18 +571,20 @@ async fn http_request_update(req: HttpRequest) -> HttpResponse {
                 charge_request(&repo, Charged { bytes: body_len, read: 0 }, hold).await;
                 return git_response(200, RESULT, receive::refuse(&request, &e));
             }
-            // The pack is read before it is charged, and stored after: its
+            // The pack is read, and each command checked against it and the
+            // store, before the push is charged, and stored after: its
             // deltas are resolved here, so the charge is for what it will
-            // store, or for the reading when that cost more (Cover::charge).
-            // The read goes on only as far as its payer's cover pays for
-            // what it would then be charged (Hold::check), and never past
-            // what one message holds (pack::MAX_READ_INSTRUCTIONS): a read
-            // that ran out of instructions would trap, undoing its charge,
-            // and this canister would have paid for all of it. A pack
-            // refused while it is read, or that cannot be read, is charged
-            // for its bytes and its read: reading it was the work.
+            // store, or for the reading and checking when that cost more
+            // (Cover::charge). The work goes on only as far as its payer's
+            // cover pays for what it would then be charged (Hold::check),
+            // and never past what one message holds
+            // (pack::MAX_READ_INSTRUCTIONS): work that ran out of
+            // instructions would trap, undoing its charge, and this
+            // canister would have paid for all of it. A push refused while
+            // it is read, or whose pack cannot be read, is charged for its
+            // bytes and its read: reading it was the work.
             let mut check = |p: pack::Progress| hold.check(body_len, p.stored_bytes, p.instructions);
-            let prepared = match receive::prepare(parsed, &req.body, &mut check) {
+            let checked = match receive::prepare(&repo, parsed, &req.body, &mut check) {
                 Ok(p) => p,
                 Err((report, instructions)) => {
                     let read = receive::read_cycles(instructions);
@@ -588,9 +592,9 @@ async fn http_request_update(req: HttpRequest) -> HttpResponse {
                     return git_response(200, RESULT, report);
                 }
             };
-            let read = receive::read_cycles(prepared.as_ref().map_or(0, pack::Prepared::instructions));
+            let read = receive::read_cycles(checked.instructions());
             let charged = Charged {
-                bytes: receive::billed_bytes(&req.body, &prepared),
+                bytes: receive::billed_bytes(&req.body, &checked),
                 read,
             };
             // Held at what it is to be charged while the authority is asked.
@@ -637,7 +641,7 @@ async fn http_request_update(req: HttpRequest) -> HttpResponse {
             }
             let tip_before = store::head_target(&repo).and_then(|b| store::get_ref(&repo, &b));
             let Ok(request) = request else { unreachable!("an unparseable request was refused above") };
-            let outcome = receive::handle(&repo, request, prepared);
+            let outcome = receive::handle(&repo, request, checked);
             // A votes-gated repo's feed tells of a tip nobody approved: the
             // authority hears of the push through the outbox. Only a gated
             // repo's (the approved-set mirror says which), since the feed

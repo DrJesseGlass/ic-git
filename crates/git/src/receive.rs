@@ -1,11 +1,14 @@
 //! receive-pack: push command parsing, validation, and report-status
 //! (milestone 3). Pack decoding lives in pack.rs next to the encoder.
 //!
-//! Flow: parse "old-oid new-oid refname" commands, ingest the trailing
-//! packfile, then per command check old-value match, connectivity (every
-//! object reachable from the new tip exists), and fast-forward, applying
-//! the ones that pass. The reply is a report-status body; auth happens in
-//! lib.rs before this module is reached.
+//! Flow: parse "old-oid new-oid refname" commands, read the trailing
+//! packfile and check each command against it and the store: old-value
+//! match, connectivity (every object reachable from the new tip exists),
+//! and fast-forward (`prepare`, metered: before the push is charged, so
+//! the charge is for all of it). Then, once it is charged, store the
+//! pack's objects and apply the commands that passed, the old value
+//! matched again (`handle`). The reply is a report-status body; auth
+//! happens in lib.rs before this module is reached.
 //!
 //! A signed push (signed_push.rs) sends a push certificate instead of the
 //! plain command list, and its commands are the `<old> <new> <ref>` lines
@@ -113,104 +116,143 @@ pub const ANCESTRY_WALK: usize = 100_000;
 /// charged as that, was a thousand walks of the whole repo.
 struct Walk<'a> {
     repo: &'a str,
+    /// Where the objects are read: the push's pack, then the store.
+    objects: pack::Objects<'a>,
     /// Objects known to be whole: the history the repo's refs reach, read
     /// at the first command that needs it (a push of deletes never
     /// does), and what this push's commands have walked since.
     known: Option<BTreeSet<Oid>>,
     /// What is left of `ANCESTRY_WALK`.
     ancestry: usize,
+    /// The refs as the push's commands checked so far would leave them:
+    /// a command is checked against what the ones before it do (a delete
+    /// and a create of one ref, in one push).
+    refs: std::collections::BTreeMap<String, Option<Oid>>,
 }
 
 impl<'a> Walk<'a> {
-    fn new(repo: &'a str) -> Self {
-        Walk { repo, known: None, ancestry: ANCESTRY_WALK }
+    fn new(repo: &'a str, objects: pack::Objects<'a>) -> Self {
+        Walk { repo, objects, known: None, ancestry: ANCESTRY_WALK, refs: Default::default() }
     }
 
-    /// Is everything `new` reaches in the store?
-    fn connected(&mut self, new: &Oid) -> Result<(), String> {
-        let repo = self.repo;
-        let known = self.known.get_or_insert_with(|| {
-            let tips: Vec<Oid> = store::list_refs(repo).into_iter().map(|(_, o)| o).collect();
-            pack::history(&tips)
-        });
-        pack::connected(new, known)
+    /// `refname` as the commands checked so far would leave it.
+    fn current(&self, refname: &str) -> Option<Oid> {
+        match self.refs.get(refname) {
+            Some(value) => *value,
+            None => store::get_ref(self.repo, refname),
+        }
+    }
+
+    /// Is everything `new` reaches there? `Err` when `work` stops the
+    /// walk (pack::connected_in).
+    fn connected(&mut self, new: &Oid, work: &mut store::Work) -> Result<Result<(), String>, String> {
+        if self.known.is_none() {
+            let tips: Vec<Oid> = store::list_refs(self.repo).into_iter().map(|(_, o)| o).collect();
+            self.known = Some(pack::history_in(self.objects, &tips, work)?);
+        }
+        let known = self.known.as_mut().expect("read above");
+        pack::connected_in(self.objects, new, known, work)
     }
 
     /// Is `old` an ancestor of `new`? Parents only, nearest first, so the
     /// tip a fast-forward builds on is met within the commits it adds;
     /// non-commit objects end their branch of the walk. `None` when the
-    /// push's walks ran out before it was found.
-    fn is_ancestor(&mut self, old: &Oid, new: &Oid) -> Option<bool> {
+    /// push's walks ran out before it was found; `Err` when `work` stops
+    /// it.
+    fn is_ancestor(&mut self, old: &Oid, new: &Oid, work: &mut store::Work) -> Result<Option<bool>, String> {
         let mut visited: BTreeSet<Oid> = BTreeSet::new();
         let mut queue: std::collections::VecDeque<Oid> = [*new].into();
         while let Some(oid) = queue.pop_front() {
             if oid == *old {
-                return Some(true);
+                return Ok(Some(true));
             }
             if !visited.insert(oid) {
                 continue;
             }
             if self.ancestry == 0 {
-                return None;
+                return Ok(None);
             }
             self.ancestry -= 1;
+            work(0)?;
             // The type is read off the stored value, so a blob a ref is
             // moved to is not inflated to learn it is no commit.
-            if let Some(stored) = store::get_object_stored(&oid).filter(|s| s.object_type == ObjectType::Commit) {
-                if let Ok(refs) = object::commit_refs(&stored.content()) {
+            if let Some(stored) = self.objects.get(&oid).filter(|s| s.object_type == ObjectType::Commit) {
+                if let Ok(refs) = object::commit_refs(&stored.content_metered(work)?) {
                     queue.extend(refs.parents);
                 }
             }
         }
-        Some(false)
+        Ok(Some(false))
     }
 }
 
-fn check_command(walk: &mut Walk, cmd: &Command) -> Result<(), String> {
-    let repo = walk.repo;
-    let current = store::get_ref(repo, &cmd.refname);
+/// What of a command is checked again when it is applied, the push being
+/// charged by then: the ref, `current`, still holds the old value the
+/// command names (another push may have moved it while the authority
+/// answered), and the deploy branch, which a push does not delete.
+fn still_applies(repo: &str, cmd: &Command, current: Option<Oid>) -> Result<(), String> {
     if current != cmd.old {
         return Err("ref changed since advertisement".into());
     }
-    let Some(new) = cmd.new else {
-        // A delete. The deploy branch is not deleted by a push: the
-        // fast-forward rule below holds a ref only while it exists, so a
-        // delete and a create, in one push or two, put any history on
-        // it. On the branch the site and the deploys follow that is the
-        // rule undone; on any other it is how a branch is rewritten
-        // here, and the old-value match is the whole check.
-        if jobs::deploy_branch(repo).as_deref() == Some(cmd.refname.as_str()) {
-            return Err("the deploy branch is not deleted by a push: its history only moves forward".into());
-        }
-        return Ok(());
-    };
+    // A delete. The deploy branch is not deleted by a push: the
+    // fast-forward rule below holds a ref only while it exists, so a
+    // delete and a create, in one push or two, put any history on it. On
+    // the branch the site and the deploys follow that is the rule undone;
+    // on any other it is how a branch is rewritten here, and the
+    // old-value match is the whole check.
+    if cmd.new.is_none() && jobs::deploy_branch(repo).as_deref() == Some(cmd.refname.as_str()) {
+        return Err("the deploy branch is not deleted by a push: its history only moves forward".into());
+    }
+    Ok(())
+}
+
+/// A command's verdict, before the push is charged: `Ok(Err)` names why
+/// it is refused, and `Err` is `work` stopping the walk, which refuses
+/// the whole push. A verdict holds when the command is applied, if its
+/// ref has not moved since (`still_applies`): what it found in the store
+/// stays there, since nothing is ever taken out of it.
+fn check_command(walk: &mut Walk, cmd: &Command, work: &mut store::Work) -> Result<Result<(), String>, String> {
+    let verdict = check_one(walk, cmd, work)?;
+    if verdict.is_ok() {
+        walk.refs.insert(cmd.refname.clone(), cmd.new);
+    }
+    Ok(verdict)
+}
+
+fn check_one(walk: &mut Walk, cmd: &Command, work: &mut store::Work) -> Result<Result<(), String>, String> {
+    if let Err(e) = still_applies(walk.repo, cmd, walk.current(&cmd.refname)) {
+        return Ok(Err(e));
+    }
+    let Some(new) = cmd.new else { return Ok(Ok(())) };
     // Connectivity: everything reachable from the new tip must exist now;
     // the history the refs reach bounds the walk to what this push
     // introduced.
-    walk.connected(&new).map_err(|e| format!("missing objects: {e}"))?;
+    if let Err(e) = walk.connected(&new, work)? {
+        return Ok(Err(format!("missing objects: {e}")));
+    }
     // Branch tips must be commits (git refuses e.g. `push <blob>:refs/heads/x`;
     // an advertised head that isn't a commit breaks clone/fetch clients).
     if cmd.refname.starts_with("refs/heads/") {
-        let tip = store::get_object_stored(&new).expect("connectivity checked");
+        let tip = walk.objects.get(&new).expect("connectivity checked");
         if tip.object_type != ObjectType::Commit {
-            return Err(format!(
+            return Ok(Err(format!(
                 "branch tip must be a commit, not a {}",
                 tip.object_type.as_str()
-            ));
+            )));
         }
     }
     if let Some(old) = cmd.old {
-        match walk.is_ancestor(&old, &new) {
+        match walk.is_ancestor(&old, &new, work)? {
             Some(true) => {}
-            Some(false) => return Err("non-fast-forward".into()),
+            Some(false) => return Ok(Err("non-fast-forward".into())),
             None => {
-                return Err(format!(
+                return Ok(Err(format!(
                     "not found to be a fast-forward within the {ANCESTRY_WALK} commits a push's checks may walk; if it is one, push fewer refs or fewer commits at once"
-                ))
+                )))
             }
         }
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 /// Result of a receive-pack request: the report-status body to return, plus
@@ -250,28 +292,69 @@ pub fn refuse(request: &Result<Request, String>, reason: &str) -> Vec<u8> {
 /// pack is the report-status that says so: `unpack <why>`, and `ng` for
 /// every command.
 ///
-/// `check` is asked before each chunk of the read's work whether it may go
-/// on (pack::prepare_metered); a refusal, like a pack that cannot be read,
-/// is the report git shows, with the instructions the read took.
-pub fn prepare(request: &Request, body: &[u8], check: &mut dyn FnMut(pack::Progress) -> Result<(), String>) -> Result<Option<pack::Prepared>, (Vec<u8>, u64)> {
-    let pack_bytes = body.get(request.pack_start..).unwrap_or(&[]);
-    if pack_bytes.is_empty() {
-        return Ok(None);
-    }
-    pack::prepare_metered(pack_bytes, check).map(Some).map_err(|(e, instructions)| {
+/// Each command is checked here too, against the pack and the store
+/// (`check_command`): the walks of the repo's history and of what the
+/// push brings are work the push is charged for, as the read is. Until
+/// 2026-11 they ran after the charge, unmetered, at every push that set a
+/// ref: a push charged for a few hundred bytes walked the whole history,
+/// and a writer who had stored a few commits behind a megabyte of empty
+/// deflate blocks made every later push cost the canister billions of
+/// instructions, or trap.
+///
+/// `check` is asked before each step of the work whether it may go on
+/// (pack::Meter); a refusal, like a pack that cannot be read, is the
+/// report git shows, with the instructions the work took.
+pub fn prepare(repo: &str, request: &Request, body: &[u8], check: &mut dyn FnMut(pack::Progress) -> Result<(), String>) -> Result<Checked, (Vec<u8>, u64)> {
+    let mut meter = pack::Meter::new(check);
+    read_and_check(repo, request, body, &mut meter).map_err(|e| {
         let mut report = pkt_line(format!("unpack {}\n", e.replace('\n', " ")).as_bytes());
         for cmd in &request.commands {
             report.extend_from_slice(&pkt_line(format!("ng {} unpacker error\n", cmd.refname).as_bytes()));
         }
         report.extend_from_slice(FLUSH_PKT);
-        (report, instructions)
+        (report, meter.instructions())
     })
+}
+
+fn read_and_check(repo: &str, request: &Request, body: &[u8], meter: &mut pack::Meter) -> Result<Checked, String> {
+    let pack_bytes = body.get(request.pack_start..).unwrap_or(&[]);
+    let pack = match pack_bytes.is_empty() {
+        true => None,
+        false => Some(pack::read(pack_bytes, meter)?),
+    };
+    let stored_bytes = pack.as_ref().map_or(0, pack::Prepared::stored_bytes);
+    let verdicts = {
+        let mut work = |n: usize| meter.work(n, stored_bytes);
+        let mut walk = Walk::new(repo, pack::Objects(pack.as_ref()));
+        request
+            .commands
+            .iter()
+            .map(|cmd| check_command(&mut walk, cmd, &mut work))
+            .collect::<Result<Vec<_>, String>>()?
+    };
+    Ok(Checked { pack, verdicts, instructions: meter.instructions() })
+}
+
+/// A push read and checked (`prepare`), to be charged and then applied
+/// (`handle`): its pack's objects, each command's verdict, and the
+/// instructions the two took.
+pub struct Checked {
+    pack: Option<pack::Prepared>,
+    verdicts: Vec<Result<(), String>>,
+    instructions: u64,
+}
+
+impl Checked {
+    /// What reading and checking the push took, in instructions.
+    pub fn instructions(&self) -> u64 {
+        self.instructions
+    }
 }
 
 /// The bytes a push is charged for and its repo's rent counts: what its
 /// pack adds to the store, and never less than the request's own bytes.
-pub fn billed_bytes(body: &[u8], prepared: &Option<pack::Prepared>) -> u64 {
-    (body.len() as u64).max(prepared.as_ref().map_or(0, pack::Prepared::stored_bytes))
+pub fn billed_bytes(body: &[u8], checked: &Checked) -> u64 {
+    (body.len() as u64).max(checked.pack.as_ref().map_or(0, pack::Prepared::stored_bytes))
 }
 
 /// What reading a push's pack cost, in cycles (`Cover::charge`).
@@ -280,14 +363,17 @@ pub fn read_cycles(instructions: u64) -> u64 {
 }
 
 /// Handle an authenticated receive-pack request, already parsed by
-/// `parse_request`, with its pack already read by `prepare`: store the
-/// pack's objects and apply the commands.
-pub fn handle(repo: &str, request: Request, prepared: Option<pack::Prepared>) -> Outcome {
+/// `parse_request`, read and checked by `prepare`: store the pack's
+/// objects and apply the commands that passed, if their refs have not
+/// moved since (`still_applies`). Nothing here walks the repo: what this
+/// does is in proportion to what the push stores and the refs it names.
+pub fn handle(repo: &str, request: Request, checked: Checked) -> Outcome {
     let mut report = Vec::new();
     let mut deploy_commit = None;
     let commands = request.commands;
-    if let Some(prepared) = prepared {
-        prepared.store();
+    let Checked { pack, verdicts, .. } = checked;
+    if let Some(pack) = pack {
+        pack.store();
     }
 
     // Hoisted out of the command loop: both are loop-invariant stable reads.
@@ -295,15 +381,14 @@ pub fn handle(repo: &str, request: Request, prepared: Option<pack::Prepared>) ->
     let deploy_configured = jobs::any_config(repo);
 
     report.extend_from_slice(&pkt_line(b"unpack ok\n"));
-    let mut walk = Walk::new(repo);
-    for cmd in &commands {
+    for (cmd, verdict) in commands.iter().zip(verdicts) {
         // A ref the store will not take is that command's refusal, not a
         // trap: by here the push is charged, and a trap would keep the
         // charge and tell the pusher nothing. (The store refuses a name
         // outside refs/, which `parse_command` has refused already, and
         // any write once this side is frozen for its move, which can
         // begin while the charge is awaited.)
-        let applied = check_command(&mut walk, cmd).and_then(|()| match cmd.new {
+        let applied = still_applies(repo, cmd, store::get_ref(repo, &cmd.refname)).and(verdict).and_then(|()| match cmd.new {
             Some(new) => store::set_ref(repo, &cmd.refname, new).map(|()| Some(new)),
             None => {
                 store::delete_ref(repo, &cmd.refname);
@@ -334,6 +419,15 @@ pub fn handle(repo: &str, request: Request, prepared: Option<pack::Prepared>) ->
     }
     report.extend_from_slice(FLUSH_PKT);
     Outcome { report, deploy_commit }
+}
+
+/// Read, check and apply a push nobody is charged for (tests).
+#[cfg(any(test, feature = "testing"))]
+pub fn apply(repo: &str, request: Request, body: &[u8]) -> Outcome {
+    match prepare(repo, &request, body, &mut |_| Ok(())) {
+        Ok(checked) => handle(repo, request, checked),
+        Err((report, _)) => Outcome { report, deploy_commit: None },
+    }
 }
 
 #[cfg(test)]
@@ -367,10 +461,10 @@ mod tests {
         assert!(signed_push::check("unsigned", Some(KEY), Some(cert), true, T + 5).is_err());
         assert!(signed_push::check("signed", Some(KEY), Some(cert), true, T + 601).is_err());
 
-        let prepared = prepare(&request, &body, &mut |_| Ok(())).unwrap();
-        assert!(prepared.is_some());
-        assert_eq!(billed_bytes(&body, &prepared), body.len() as u64, "a pack of whole objects stores less than it sends");
-        let outcome = handle("signed", request, prepared);
+        let checked = prepare("signed", &request, &body, &mut |_| Ok(())).unwrap();
+        assert!(checked.pack.is_some());
+        assert_eq!(billed_bytes(&body, &checked), body.len() as u64, "a pack of whole objects stores less than it sends");
+        let outcome = handle("signed", request, checked);
         let report = String::from_utf8_lossy(&outcome.report);
         assert!(report.contains("unpack ok") && report.contains("ok refs/heads/main"), "{report}");
         assert_eq!(
@@ -439,7 +533,7 @@ mod tests {
             Command { old: None, new: Some(tip), refname: "HEAD".into() },
             Command { old: None, new: Some(tip), refname: "refs/tags/v1".into() },
         ];
-        let out = handle("ref-outside", Request { commands, cert: None, pack_start: 0 }, None);
+        let out = apply("ref-outside", Request { commands, cert: None, pack_start: 0 }, &[]);
         let report = String::from_utf8(out.report).unwrap();
         assert!(report.contains("ng HEAD refname must start with refs/"), "{report}");
         assert!(report.contains("ok refs/tags/v1"), "{report}");
@@ -465,7 +559,7 @@ mod tests {
         };
         let cmd = |old: Option<Oid>, new: Option<Oid>, name: &str| Command { old, new, refname: name.into() };
         let push = |commands: Vec<Command>| {
-            String::from_utf8(handle("ff-rule", Request { commands, cert: None, pack_start: 0 }, None).report).unwrap()
+            String::from_utf8(apply("ff-rule", Request { commands, cert: None, pack_start: 0 }, &[]).report).unwrap()
         };
         // The rule itself.
         let report = push(vec![cmd(Some(c2), Some(other), &branch)]);
@@ -516,36 +610,98 @@ mod tests {
         store::set_ref("one-walk", &branch, line[5]).unwrap();
         let cmd = |old: Option<Oid>, new: Oid, name: &str| Command { old, new: Some(new), refname: name.into() };
 
-        let mut walk = Walk::new("one-walk");
+        let mut free = |_: usize| Ok::<(), String>(());
+        let mut walk = Walk::new("one-walk", pack::Objects::STORE);
         assert!(walk.known.is_none(), "nothing is read before a command needs it");
         // A fast-forward, and a second ref on top of what the first brought.
-        check_command(&mut walk, &cmd(Some(line[5]), line[8], &branch)).unwrap();
+        check_command(&mut walk, &cmd(Some(line[5]), line[8], &branch), &mut free).unwrap().unwrap();
         let known = walk.known.clone().unwrap();
         assert!(line[..=8].iter().all(|c| known.contains(c)) && !known.contains(&line[9]));
-        check_command(&mut walk, &cmd(None, line[11], "refs/heads/next")).unwrap();
+        check_command(&mut walk, &cmd(None, line[11], "refs/heads/next"), &mut free).unwrap().unwrap();
         assert!(walk.known.as_ref().unwrap().contains(&line[11]));
         // A commit whose tree the store does not hold is missing objects,
         // whatever is known beside it, and adds nothing to what is known.
         let absent = Oid::try_from([7u8; 20].as_slice()).unwrap();
         let broken = commit("broken", &absent, Some(&line[11]));
-        let e = check_command(&mut walk, &cmd(None, broken, "refs/heads/broken")).unwrap_err();
+        let e = check_command(&mut walk, &cmd(None, broken, "refs/heads/broken"), &mut free).unwrap().unwrap_err();
         assert!(e.contains("missing objects"), "{e}");
         assert!(!walk.known.as_ref().unwrap().contains(&broken));
 
         // The fast-forward checks: the tip a push builds on is met first,
         // so it costs the commits the push adds.
         let before = walk.ancestry;
-        assert_eq!(walk.is_ancestor(&line[8], &line[11]), Some(true));
+        assert_eq!(walk.is_ancestor(&line[8], &line[11], &mut free), Ok(Some(true)));
         assert_eq!(before - walk.ancestry, 3);
         // One that is none walks to the root, and the next finds nothing
         // left to walk with.
         let other = commit("other", &tree, None);
         walk.ancestry = 12;
-        assert_eq!(walk.is_ancestor(&other, &line[11]), Some(false));
+        assert_eq!(walk.is_ancestor(&other, &line[11], &mut free), Ok(Some(false)));
         assert_eq!(walk.ancestry, 0);
-        let e = check_command(&mut walk, &cmd(Some(line[5]), line[11], &branch)).unwrap_err();
+        // (The branch as the first command leaves it: a command is checked
+        // against what the ones before it in the push do.)
+        let e = check_command(&mut walk, &cmd(Some(line[8]), line[11], &branch), &mut free).unwrap().unwrap_err();
         assert!(e.contains("not found to be a fast-forward within"), "{e}");
-        assert_eq!(walk.is_ancestor(&line[11], &line[11]), Some(true), "the tip itself costs nothing");
+        assert_eq!(walk.is_ancestor(&line[11], &line[11], &mut free), Ok(Some(true)), "the tip itself costs nothing");
+    }
+
+    /// A push's checks are work it is charged for, with its read: a push
+    /// of a new ref at a repo's tip walks the repo's history, metered, and
+    /// one stopped part way is refused whole, with what it took.
+    #[test]
+    fn a_push_s_checks_are_metered_with_its_read() {
+        store::create_repo("metered").unwrap();
+        let branch = store::head_target("metered").unwrap();
+        let tree = store::put_object(ObjectType::Tree, b"");
+        let (mut tip, mut history) = (None::<Oid>, 0u64);
+        for i in 0..300 {
+            let parent = tip.map_or(String::new(), |p| format!("parent {}\n", store::oid_hex(&p)));
+            let commit = format!("tree {}\n{parent}\nmetered {i} {}\n", store::oid_hex(&tree), "x".repeat(200));
+            history += commit.len() as u64;
+            tip = Some(store::put_object(ObjectType::Commit, commit.as_bytes()));
+        }
+        let tip = tip.unwrap();
+        store::set_ref("metered", &branch, tip).unwrap();
+        let mut body = pkt_line(format!("{ZERO_OID} {} refs/heads/copy\0 report-status\n", store::oid_hex(&tip)).as_bytes());
+        body.extend_from_slice(FLUSH_PKT);
+        let request = parse_request(&body).unwrap();
+        let checked = prepare("metered", &request, &body, &mut |_| Ok(())).unwrap();
+        assert!(checked.instructions() >= history, "{} of {history}", checked.instructions());
+        let (report, spent) = prepare("metered", &request, &body, &mut |p| match p.instructions > history / 2 {
+            true => Err("enough".into()),
+            false => Ok(()),
+        })
+        .err()
+        .unwrap();
+        let report = String::from_utf8(report).unwrap();
+        assert!(report.contains("unpack enough") && report.contains("ng refs/heads/copy"), "{report}");
+        assert!(spent > history / 2 && spent < history, "{spent}");
+        let outcome = handle("metered", request, checked);
+        assert!(String::from_utf8_lossy(&outcome.report).contains("ok refs/heads/copy"));
+    }
+
+    /// A command's verdict, reached before the push is charged, is applied
+    /// only while its ref holds what it did: another push may move it
+    /// while the authority answers.
+    #[test]
+    fn a_verdict_holds_only_while_its_ref_has_not_moved() {
+        store::create_repo("moved").unwrap();
+        let branch = store::head_target("moved").unwrap();
+        let tree = store::put_object(ObjectType::Tree, b"");
+        let commit = |n: &str, parent: &Oid| {
+            store::put_object(ObjectType::Commit, format!("tree {}\nparent {}\n\n{n}\n", store::oid_hex(&tree), store::oid_hex(parent)).as_bytes())
+        };
+        let root = store::put_object(ObjectType::Commit, format!("tree {}\n\nroot\n", store::oid_hex(&tree)).as_bytes());
+        let (ours, theirs) = (commit("ours", &root), commit("theirs", &root));
+        store::set_ref("moved", &branch, root).unwrap();
+        let mut body = pkt_line(format!("{} {} {branch}\0 report-status\n", store::oid_hex(&root), store::oid_hex(&ours)).as_bytes());
+        body.extend_from_slice(FLUSH_PKT);
+        let request = parse_request(&body).unwrap();
+        let checked = prepare("moved", &request, &body, &mut |_| Ok(())).unwrap();
+        store::set_ref("moved", &branch, theirs).unwrap();
+        let report = String::from_utf8(handle("moved", request, checked).report).unwrap();
+        assert!(report.contains(&format!("ng {branch} ref changed since advertisement")), "{report}");
+        assert_eq!(store::get_ref("moved", &branch), Some(theirs));
     }
 
     /// A repo with a submodule is pushed and fetched as git does it: the
@@ -572,7 +728,7 @@ mod tests {
         let vendor = tree_of(&[("160000", "lib", &elsewhere)]);
         let root = tree_of(&[("100644", ".gitmodules", &modules), ("160000", "top", &elsewhere), ("40000", "vendor", &vendor)]);
         let tip = commit_of(&root);
-        check_command(&mut Walk::new("super"), &cmd(tip, "refs/heads/main")).unwrap();
+        check_command(&mut Walk::new("super", pack::Objects::STORE), &cmd(tip, "refs/heads/main"), &mut |_| Ok(())).unwrap().unwrap();
         let packed: Vec<Oid> = pack::closure(&[tip], &[]).unwrap().into_iter().map(|(oid, _)| oid).collect();
         assert_eq!(BTreeSet::from_iter(packed), BTreeSet::from([tip, root, vendor, modules]));
 
@@ -582,7 +738,7 @@ mod tests {
         let theirs = store::commit_file_for_tests("lib", "lib.rs", b"pub fn f() {}", None);
         let root = tree_of(&[("160000", "lib", &theirs)]);
         let tip = commit_of(&root);
-        check_command(&mut Walk::new("super"), &cmd(tip, "refs/heads/pinned")).unwrap();
+        check_command(&mut Walk::new("super", pack::Objects::STORE), &cmd(tip, "refs/heads/pinned"), &mut |_| Ok(())).unwrap().unwrap();
         let packed: Vec<Oid> = pack::closure(&[tip], &[]).unwrap().into_iter().map(|(oid, _)| oid).collect();
         assert_eq!(BTreeSet::from_iter(packed), BTreeSet::from([tip, root]));
 
@@ -590,7 +746,7 @@ mod tests {
         // directory, and an entry whose mode only looks like one.
         for mode in ["100644", "40000", "0160000", "16000"] {
             let root = tree_of(&[(mode, "x", &elsewhere), ("160000", "lib", &elsewhere)]);
-            let e = check_command(&mut Walk::new("super"), &cmd(commit_of(&root), "refs/heads/broken")).unwrap_err();
+            let e = check_command(&mut Walk::new("super", pack::Objects::STORE), &cmd(commit_of(&root), "refs/heads/broken"), &mut |_| Ok(())).unwrap().unwrap_err();
             assert!(e.contains("missing objects"), "{mode}: {e}");
         }
     }
@@ -604,7 +760,7 @@ mod tests {
             new: Some(blob),
             refname: "refs/heads/main".to_string(),
         };
-        let err = check_command(&mut Walk::new("tip-check"), &cmd).unwrap_err();
+        let err = check_command(&mut Walk::new("tip-check", pack::Objects::STORE), &cmd, &mut |_| Ok(())).unwrap().unwrap_err();
         assert!(err.contains("must be a commit"), "{err}");
 
         // Non-branch refs may point at any object type.
@@ -612,6 +768,6 @@ mod tests {
             refname: "refs/tags/raw".to_string(),
             ..cmd
         };
-        assert!(check_command(&mut Walk::new("tip-check"), &cmd).is_ok());
+        assert!(check_command(&mut Walk::new("tip-check", pack::Objects::STORE), &cmd, &mut |_| Ok(())).unwrap().is_ok());
     }
 }

@@ -143,10 +143,24 @@ pub fn put_object_zlib(object_type: ObjectType, content: &[u8], zlib: &[u8]) -> 
 // stops wherever its payer's cover, or the message, runs out
 // (pack::prepare_metered), and never traps for want of instructions.
 
-/// The most bytes of work between two calls of a metered form's `work`.
-/// Small, since a read is checked against its payer's cover allowing for
-/// this much more work before it asks again (mirror::Hold::check).
+/// The most bytes of work between two calls of a metered form's `work`:
+/// a read may go past its payer's cover by the work since its last check
+/// (mirror::Hold::check), so a step is small.
 pub const WORK_CHUNK: usize = 64 << 10;
+
+/// The most input one step of an inflate reads. A zlib stream can make
+/// work of its input with no output to show for it (deflate blocks that
+/// hold nothing cost thousands of instructions a byte), so a step is
+/// bounded by what it reads as well as by what it makes.
+const INFLATE_STEP_IN: usize = 4 << 10;
+
+/// The longest a zlib stream of `len` bytes of content need be: zlib's
+/// own `compressBound`, which no deflate of it passes (a block it could
+/// not shorten is stored as it is). A longer one carries blocks that hold
+/// nothing, and inflating it costs more than its content is worth.
+pub fn zlib_bound(len: usize) -> usize {
+    len + (len >> 12) + (len >> 14) + (len >> 25) + 13
+}
 
 /// What a metered form reports its work to.
 pub type Work<'a> = dyn FnMut(usize) -> Result<(), String> + 'a;
@@ -190,8 +204,10 @@ thread_local! {
 
 /// The content of a zlib stream at the start of `zlib`, of no more than
 /// `most` bytes inflated, and how many bytes of `zlib` it took; metered by
-/// what it inflates, `work` called after each chunk, an empty stream's
-/// included. `Err` past `most`.
+/// what it reads and what it makes, `work` called after each step (at
+/// most `INFLATE_STEP_IN` read, `WORK_CHUNK` made), an empty stream's
+/// included. `Err` past `most`; a zlib error starts "zlib:", and any
+/// other is `work`'s own.
 pub fn inflate_metered(zlib: &[u8], most: u64, work: &mut Work) -> Result<(Vec<u8>, usize), String> {
     INFLATER.with(|cell| match cell.try_borrow_mut() {
         Ok(mut d) => {
@@ -207,19 +223,20 @@ fn inflate_with(d: &mut flate2::Decompress, zlib: &[u8], most: u64, work: &mut W
     let mut buf = vec![0u8; WORK_CHUNK.min(most.saturating_add(1).min(usize::MAX as u64) as usize)];
     loop {
         let (taken, made) = (d.total_in(), d.total_out());
-        let input = zlib.get(taken as usize..).unwrap_or_default();
+        let rest = zlib.get(taken as usize..).unwrap_or_default();
+        let input = &rest[..rest.len().min(INFLATE_STEP_IN)];
         let status = d
             .decompress(input, &mut buf, flate2::FlushDecompress::None)
             .map_err(|e| format!("zlib: {e}"))?;
-        let n = (d.total_out() - made) as usize;
+        let (n, read) = ((d.total_out() - made) as usize, (d.total_in() - taken) as usize);
         if out.len() as u64 + n as u64 > most {
             return Err(format!("more than {most} bytes inflated"));
         }
-        work(n)?;
+        work(n.max(read))?;
         out.extend_from_slice(&buf[..n]);
         match status {
             flate2::Status::StreamEnd => break,
-            _ if n == 0 && d.total_in() == taken => return Err("zlib: the stream ends early".to_string()),
+            _ if n == 0 && read == 0 => return Err("zlib: the stream ends early".to_string()),
             _ => {}
         }
     }
@@ -293,6 +310,38 @@ pub struct StoredObject {
 }
 
 impl StoredObject {
+    /// A value made by `stored_value` (or `stored_value_zlib`), not yet
+    /// stored: a pack's object as a push's checks read it.
+    pub fn of(value: Vec<u8>) -> StoredObject {
+        stored_object(value)
+    }
+
+    /// `content`, metered (`inflate_metered`).
+    pub fn content_metered(&self, work: &mut Work) -> Result<Vec<u8>, String> {
+        inflate_metered(self.zlib(), self.size as u64, work).map(|(content, _)| content)
+    }
+
+    /// The parents a commit names, read off the start of its content and
+    /// no further: git writes the tree line first and the parent lines
+    /// after it, so a walk of a commit's history inflates some fifty bytes
+    /// a parent, not the commit's message, which may be megabytes (a
+    /// letter repeated deflates to a few kilobytes of store). `None` for
+    /// one whose first line names no tree.
+    pub fn parents(&self) -> Option<Vec<Oid>> {
+        let mut content = ZlibDecoder::new(self.zlib());
+        let mut tree = [0u8; 46];
+        content.read_exact(&mut tree).ok()?;
+        if !tree.starts_with(b"tree ") || tree[45] != b'\n' {
+            return None;
+        }
+        let mut parents = Vec::new();
+        let mut line = [0u8; 48];
+        while content.read_exact(&mut line).is_ok() && line.starts_with(b"parent ") && line[47] == b'\n' {
+            parents.push(parse_oid(std::str::from_utf8(&line[7..47]).ok()?).ok()?);
+        }
+        Some(parents)
+    }
+
     /// The raw zlib(content) stream, pack-entry compatible.
     pub fn zlib(&self) -> &[u8] {
         &self.value[5..]
@@ -644,6 +693,25 @@ pub fn commit_file_for_tests(repo: &str, path: &str, bytes: &[u8], parent: Optio
 
 #[cfg(test)]
 mod tests {
+    /// A commit's parents are read off its first lines, the same as a
+    /// whole read of it finds them, however long its message.
+    #[test]
+    fn a_commit_s_parents_are_read_off_its_first_lines() {
+        let tree = put_object(ObjectType::Tree, b"");
+        let hex = oid_hex(&tree);
+        let root = put_object(ObjectType::Commit, format!("tree {hex}\nauthor a <a> 1 +0000\n\nroot\n").as_bytes());
+        let one = put_object(ObjectType::Commit, format!("tree {hex}\nparent {}\n\none\n", oid_hex(&root)).as_bytes());
+        let message = "a".repeat(8 << 20);
+        let merge = format!("tree {hex}\nparent {}\nparent {}\ncommitter c <c> 2 +0000\n\n{message}\n", oid_hex(&root), oid_hex(&one));
+        let merge = put_object(ObjectType::Commit, merge.as_bytes());
+        for c in [root, one, merge] {
+            let stored = get_object_stored(&c).unwrap();
+            assert_eq!(stored.parents(), Some(crate::object::commit_refs(&stored.content()).unwrap().parents));
+        }
+        assert_eq!(get_object_stored(&merge).unwrap().parents(), Some(vec![root, one]));
+        assert_eq!(get_object_stored(&tree).unwrap().parents(), None, "no tree line");
+    }
+
     use super::*;
     use ic_git_types::labels::MAX_LABEL;
 

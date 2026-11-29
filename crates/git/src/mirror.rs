@@ -186,6 +186,13 @@ pub fn set_cover(payer: &Principal, seq: u64, cover: Cover) -> bool {
     let held = match held(payer) {
         Some(h) if h.seq >= seq => return false,
         Some(h) => {
+            // The charges this side has seen, the authority's count taken
+            // when it is ahead (a charge whose answer was lost). That counts
+            // a charge once if its answer arrives before the next cover, as
+            // the authority writes covers from a timer after it answers; a
+            // cover that overtook an answer would count that one twice, and
+            // leave the cover short by its fee (refusing early, never
+            // paying for more) until the prices next change.
             let prices = |c: &Cover| (c.push_base, c.push_per_byte);
             let seen = if prices(&h.cover) == prices(&cover) { h.seen.max(cover.charged) } else { cover.charged };
             Held { seq, cover, seen, ..h }
