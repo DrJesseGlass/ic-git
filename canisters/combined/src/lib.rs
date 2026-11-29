@@ -11,6 +11,7 @@ use ic_git_common::httpjson::git_response;
 use ic_git_common::{clock, httpjson, ingress, kv};
 // The git side (crates/git), likewise.
 use ic_git_git::{api, certify, jobs, mirror, outbox, pack, receive, signed_push, site, smart_http, store, to_authority, tokens, transfer};
+use ic_git_git::mirror::Charged;
 // The authority (crates/authority), likewise.
 use ic_git_authority::{api_authority, apps, configs, deploy, evm, feed, fleet, for_git, gas, icp, ledger, mirrors, names, provenance, refill, sol, tenancy, to_git};
 use ic_git_types::authority_side::Event;
@@ -51,6 +52,9 @@ fn init() {
     refill::arm_timer();
     arm_push_cert_seed();
     feed::arm_governor_timer();
+    // A new canister has no mirror to bring up to covers: none is marked
+    // at its first upgrade (mirrors::mark_covers_once).
+    mirrors::mark_covers_once();
     certify::rebuild(certify::IN_UPGRADE);
 }
 
@@ -74,6 +78,9 @@ fn post_upgrade() {
     refill::arm_timer();
     arm_push_cert_seed();
     feed::arm_governor_timer();
+    // The first upgrade to a build with covers marks every payer's, and
+    // every push policy, which now names its payer (mirrors.rs).
+    mirrors::mark_covers_once();
     // What the sides have not yet told each other (phase 3, step 8): the
     // mirrors marked before the upgrade, and the git side's outbox. Both
     // survive in stable memory; their timers do not.
@@ -189,6 +196,30 @@ fn route(req: &HttpRequest) -> Route {
 /// token has not expired, and its minter may still write to the repo: the
 /// repo, and the SSH key a push must be signed with if the token is bound.
 fn push_grant(headers: &[(String, String)]) -> Option<tokens::Grant> {
+    let token = presented_token(headers)?;
+    tokens::authorize_if(&token, |repo, minter| mirror::may_write(repo, minter, is_operator(minter)).is_ok())
+}
+
+/// Whether this message came through the ingress filter
+/// (ic_git_common::ingress::taken_in). Natively (tests), as a test says.
+#[cfg(target_arch = "wasm32")]
+fn taken_in() -> bool {
+    ingress::taken_in(&caller())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// Natively (tests): whether the push in hand came from a canister.
+    pub(crate) static FROM_CANISTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn taken_in() -> bool {
+    !FROM_CANISTER.with(|c| c.get())
+}
+
+/// The push token a Basic-auth header carries, whatever it authorizes.
+fn presented_token(headers: &[(String, String)]) -> Option<String> {
     let value = http::get_header(headers, "authorization")?;
     let b64 = value.strip_prefix("Basic ")?;
     let decoded = base64::engine::general_purpose::STANDARD
@@ -196,8 +227,7 @@ fn push_grant(headers: &[(String, String)]) -> Option<tokens::Grant> {
         .ok()?;
     let creds = String::from_utf8(decoded).ok()?;
     // Username is ignored; the password slot carries the token.
-    let token = creds.split_once(':').map(|(_, p)| p).unwrap_or(&creds);
-    tokens::authorize_if(token, |repo, minter| mirror::may_write(repo, minter, is_operator(minter)).is_ok())
+    Some(creds.split_once(':').map(|(_, p)| p).unwrap_or(&creds).to_string())
 }
 
 fn push_authorized(repo: &str, headers: &[(String, String)]) -> Option<tokens::Grant> {
@@ -239,11 +269,21 @@ fn routed(req: &HttpRequest) -> HttpResponse {
             Some(_) if service == Service::ReceivePack && push_authorized(&repo, &req.headers).is_none() => {
                 unauthorized()
             }
-            Some(head) => git_response(
-                200,
-                &format!("application/x-{}-advertisement", service.name()),
-                smart_http::advertisement(&repo, service, &head),
-            ),
+            Some(head) => {
+                // A repo nobody will pay a push to, or a git side frozen
+                // for its move, said where git shows it ("remote: ..."):
+                // the push would not be taken in.
+                if service == Service::ReceivePack {
+                    if let Err(e) = transfer::check_unfrozen().and_then(|()| mirror::payable(&repo, 0)) {
+                        return git_response(403, "text/plain", format!("{e}\n").into_bytes());
+                    }
+                }
+                git_response(
+                    200,
+                    &format!("application/x-{}-advertisement", service.name()),
+                    smart_http::advertisement(&repo, service, &head),
+                )
+            }
         },
         // Mutating: hand off to http_request_update via the gateway.
         Route::Rpc {
@@ -320,57 +360,146 @@ async fn http_request_update(req: HttpRequest) -> HttpResponse {
             if !store::repo_exists(&repo) {
                 return git_response(404, "text/plain", b"no such repo\n".to_vec());
             }
-            let Some(grant) = push_authorized(&repo, &req.headers) else {
+            // A token that was never this repo's, or long since stopped
+            // authorizing, carried no push the filter took in: refused, and
+            // nothing charged (tokens::lately_of).
+            if !presented_token(&req.headers).is_some_and(|t| tokens::lately_of(&t, &repo)) {
                 return unauthorized();
-            };
+            }
+            // Whether the push came through the filter, which took it in on
+            // its payer's cover, and cost this canister its ingress. A
+            // canister's call did not: refused before its pack is read, it
+            // is charged nothing, or anyone who once held a token could
+            // charge its repo by calling.
+            let taken_in = taken_in();
             // Refusals are a 200 report-status naming each ref
             // (receive::refuse): git drops the body of a non-200 reply and
             // shows only the status code.
             const RESULT: &str = "application/x-git-receive-pack-result";
-            // Key-bound tokens and repos that require them (signed_push.rs):
-            // the certificate is checked before the push is charged or its
-            // pack is read.
             let request = receive::parse_request(&req.body);
-            // An unparseable request is refused as it is, uncharged: judging
-            // it as "unsigned" would tell a bound token's pusher to sign a
-            // push that may already be signed.
-            let parsed = match &request {
-                Ok(r) => r,
-                Err(e) => return git_response(200, RESULT, receive::refuse(&request, e)),
-            };
             // Frozen for the move (transfer.rs): refused before anything
-            // is charged, naming the cut.
+            // is charged, naming the cut. The pusher could not know, and
+            // the filter refuses it too.
             if let Err(e) = transfer::check_unfrozen() {
                 return git_response(200, RESULT, receive::refuse(&request, &e));
             }
-            // The clock the advertisement's nonce was issued by.
+            // Paid for, as far as this side has heard (mirror::hold): the
+            // ingress filter asked the same, and this holds the fee against
+            // the payer's cover while the authority is asked, so another
+            // push meanwhile is not paid from it too. Refused here, its
+            // pack is never read. Taken in, it was on a cover other pushes
+            // have spent since (sent together, all of them passing the
+            // filter on the cover as it was): it is charged as refused,
+            // what the balance holds up to its fee, so a burst costs its
+            // payer the cover and not one small push.
+            let body_len = req.body.len() as u64;
+            let hold = match mirror::hold(&repo, body_len) {
+                Ok(hold) => hold,
+                Err(e) => {
+                    if taken_in {
+                        charge_request(&repo, Charged { bytes: body_len, read: 0 }, mirror::hold_refused(&repo, body_len)).await;
+                    }
+                    return git_response(200, RESULT, receive::refuse(&request, &e));
+                }
+            };
+            // From here a push refused is charged for its request's bytes,
+            // which its payer's cover was found to pay for: this canister
+            // paid to take the message in, and the filter took it on that
+            // cover (since 2026-11; until then a push refused before the
+            // charge cost its payer nothing, and a writer could send 2 MiB
+            // of it as often as they liked).
+            //
+            // A token that authorized when the filter took the push in, and
+            // no longer does (revoked, expired, its minter no longer a
+            // writer), is one of these: its holder could otherwise send a
+            // burst of pushes, revoke the token, and repeat with another.
+            let Some(grant) = push_authorized(&repo, &req.headers) else {
+                match taken_in {
+                    true => charge_request(&repo, Charged { bytes: body_len, read: 0 }, hold).await,
+                    false => hold.settle(None),
+                }
+                return unauthorized();
+            };
+            // An unparseable request is refused as it is: judging it as
+            // "unsigned" would tell a bound token's pusher to sign a push
+            // that may already be signed.
+            let parsed = match &request {
+                Ok(r) => r,
+                Err(e) => {
+                    charge_request(&repo, Charged { bytes: body_len, read: 0 }, hold).await;
+                    return git_response(200, RESULT, receive::refuse(&request, e));
+                }
+            };
+            // Key-bound tokens and repos that require them (signed_push.rs):
+            // the certificate is checked before the pack is read. The clock
+            // is the one the advertisement's nonce was issued by.
             let now_s = crate::clock::now_ns() / 1_000_000_000;
             let required = mirror::requires_signed_push(&repo);
             if let Err(e) = signed_push::check(&repo, grant.key.as_deref(), parsed.cert.as_ref(), required, now_s) {
+                charge_request(&repo, Charged { bytes: body_len, read: 0 }, hold).await;
                 return git_response(200, RESULT, receive::refuse(&request, &e));
             }
             // The pack is read before it is charged, and stored after: its
             // deltas are resolved here, so the charge is for what it will
-            // store. A pack that cannot be read is charged for its bytes,
-            // as a refused pack always was: reading it was the work.
-            let prepared = match receive::prepare(parsed, &req.body) {
+            // store, or for the reading when that cost more (Cover::charge).
+            // The read goes on only as far as its payer's cover pays for
+            // what it would then be charged (Hold::check), and never past
+            // what one message holds (pack::MAX_READ_INSTRUCTIONS): a read
+            // that ran out of instructions would trap, undoing its charge,
+            // and this canister would have paid for all of it. A pack
+            // refused while it is read, or that cannot be read, is charged
+            // for its bytes and its read: reading it was the work.
+            let mut check = |p: pack::Progress| hold.check(body_len, p.stored_bytes, p.instructions);
+            let prepared = match receive::prepare(parsed, &req.body, &mut check) {
                 Ok(p) => p,
-                Err(report) => {
-                    let _ = to_authority::charge_push(&repo, req.body.len() as u64).await;
+                Err((report, instructions)) => {
+                    let read = receive::read_cycles(instructions);
+                    charge_request(&repo, Charged { bytes: body_len, read }, hold).await;
                     return git_response(200, RESULT, report);
                 }
             };
+            let read = receive::read_cycles(prepared.as_ref().map_or(0, pack::Prepared::instructions));
+            let charged = Charged {
+                bytes: receive::billed_bytes(&req.body, &prepared),
+                read,
+            };
+            // Held at what it is to be charged while the authority is asked.
+            hold.raise(charged);
             // Tenancy: the owner pays for the push before anything is
             // stored. The authority is asked and waited for. A charge it
             // did not answer refuses the push, and the pusher tries again:
-            // a lost answer may have charged this one (section 4).
-            match to_authority::charge_push(&repo, receive::billed_bytes(&req.body, &prepared)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return git_response(200, RESULT, receive::refuse(&request, &e)),
+            // a lost answer may have charged this one (section 4), and the
+            // cover the authority writes next counts it.
+            match to_authority::charge_push(&repo, charged, false, hold.payer()).await {
+                Ok(Ok(())) => hold.settle(Some(charged)),
+                Ok(Err(e)) => {
+                    // Refused (what this side last heard of the balance
+                    // was more than it holds, or the repo fell behind on
+                    // rent): the pack was read all the same, and is
+                    // charged as an unreadable pack is, for its request's
+                    // bytes and its read, up to what the balance holds.
+                    charge_request(&repo, Charged { bytes: body_len, read }, hold).await;
+                    return git_response(200, RESULT, receive::refuse(&request, &e));
+                }
                 Err(f) => {
+                    // It may have been charged: the fee stays held until the
+                    // hold lapses (Hold::keep), and the next cover counts
+                    // the charge if it was made.
+                    hold.keep();
                     let e = format!("the push could not be charged ({f}); push again");
                     return git_response(200, RESULT, receive::refuse(&request, &e));
                 }
+            }
+            // Here the charge is no call (both sides are this canister), so
+            // nothing has yet ended the message, and a trap from here on,
+            // in work the read left no room for, would undo the charge
+            // with the rest. A call to itself commits the charge, and the
+            // push goes on in a message of its own, as in the git canister.
+            // A call that could not be made committed nothing: the push
+            // stops here, charged.
+            if let Err(e) = commit_so_far().await {
+                let e = format!("the push was charged, and could not go on ({e}); push again");
+                return git_response(200, RESULT, receive::refuse(&request, &e));
             }
             // An operator may have frozen the git side while the authority
             // answered: the push must not move the store being exported.
@@ -422,6 +551,41 @@ async fn http_request_update(req: HttpRequest) -> HttpResponse {
         }
         _ => git_response(404, "text/plain", b"not found\n".to_vec()),
     }
+}
+
+/// Commit what the message has done so far: awaiting a call that went out
+/// ends its first part, and the call (`commit`) does nothing, so its
+/// answer, a reject included, does not matter. `Err` for a call that
+/// never went out (the cycles to make it, or the queue to put it in, were
+/// short), which committed nothing. Natively (tests) there is nothing to
+/// commit.
+async fn commit_so_far() -> Result<(), String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use ic_cdk::call::{Call, CallFailed};
+        match Call::bounded_wait(ic_cdk::api::canister_self(), "commit").await {
+            Ok(_) | Err(CallFailed::CallRejected(_)) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    Ok(())
+}
+
+/// Nothing, for `commit_so_far`: the filter takes no ingress of it (it
+/// has no rule), so only this canister's own call comes here.
+#[ic_cdk::update(hidden = true)]
+fn commit() {}
+
+/// Charge a push refused after it was taken in: for its request's bytes,
+/// and the read of its pack if it was read, up to what its payer's
+/// balance holds (`PushCharge::refused`). The hold is settled with what
+/// was charged: nothing, when the authority did not answer (a lost answer
+/// may have charged it, and the next cover counts it). The push is
+/// refused either way.
+async fn charge_request(repo: &str, charged: Charged, hold: mirror::Hold) {
+    let answer = to_authority::charge_push(repo, charged, true, hold.payer()).await;
+    hold.settle(matches!(answer, Ok(Ok(()))).then_some(charged));
 }
 
 // --- candid admin API (milestone 1; guard = is_admin, see is_operator) ------
@@ -620,22 +784,29 @@ fn ingress_standing(method: &str, rule: ingress::Rule, who: &candid::Principal, 
 
 /// A push as the filter reads it, its pack unread: taken when
 /// `http_request_update` would get as far as the token, since without one
-/// it answers 404 or 401 and changes nothing. A token that stopped
-/// authorizing since the advertisement is refused here, and the gateway
-/// answers with an error page of its own in place of the 401.
+/// it answers 404 or 401 and changes nothing, when the git side is not
+/// frozen, since it refuses one then uncharged, and when its payer's
+/// cover pays for its bytes (mirror::payable), since a push nobody pays
+/// for would cost this canister the message and the pack's read. A token
+/// that stopped authorizing since the advertisement, or a push larger
+/// than the cover, is refused here, and the gateway answers with an
+/// error page of its own in place of the canister's answer.
 fn push_at_ingress(arg: &[u8]) -> Result<(), String> {
-    let mut req = ingress::http_request_less_body(arg)?;
-    // By the path alone. `route` asks first whether the Host is a site's
-    // domain, a walk of every site config for a host that looks like one,
-    // and the filter's budget is a small part of an update's: a push at a
-    // site's domain is taken here and refused there, by its token's
-    // holder alone.
-    let headers = std::mem::take(&mut req.headers);
+    let (req, body_len) = ingress::http_request_less_body(arg)?;
+    // Routed as `http_request_update` routes it, by its Host too: a push at
+    // a site's domain is refused there before anything is charged, so it
+    // is not taken in here (until 2026-11 it was, and its token's holder
+    // could send 2 MiB of it for nothing, as often as they liked). Only a
+    // Host that could be a domain walks the site configs (site::
+    // repo_for_host), and a filter that runs out of instructions refuses
+    // the message, which is this answer anyway.
     match route(&req) {
         Route::Rpc {
             service: Service::ReceivePack,
             repo,
-        } if push_authorized(&repo, &headers).is_some() => Ok(()),
+        } if push_authorized(&repo, &req.headers).is_some() => transfer::check_unfrozen()
+            .and_then(|()| mirror::payable(&repo, body_len))
+            .map_err(|e| format!("http_request_update: {e}")),
         Route::Rpc {
             service: Service::ReceivePack,
             ..
@@ -649,7 +820,10 @@ fn authorize(principal: candid::Principal) -> Result<(), String> {
     if principal == candid::Principal::anonymous() {
         return Err("refusing to authorize the anonymous principal".to_string());
     }
-    auth::add_principal(principal)
+    auth::add_principal(principal)?;
+    // Their repos pay nothing from now on (tenancy::operator_changed).
+    tenancy::operator_changed(&principal);
+    Ok(())
 }
 
 /// Refuses to empty the list: an allowlist with no members would leave the
@@ -663,7 +837,9 @@ fn deauthorize(principal: candid::Principal) -> Result<(), String> {
     if current.len() == 1 {
         return Err("refusing to remove the last authorized principal".to_string());
     }
-    auth::remove_principal(principal).map(|_| ())
+    auth::remove_principal(principal)?;
+    tenancy::operator_changed(&principal);
+    Ok(())
 }
 
 /// Public, like the controller list is: who may operate this canister is part
@@ -1120,6 +1296,8 @@ fn get_pricing() -> tenancy::Pricing {
 fn set_pricing(p: tenancy::Pricing) -> Result<(), String> {
     tenancy::check_pricing(&p)?;
     tenancy::set_pricing(p);
+    // What every payer covers is priced in it (mirrors::mark_cover).
+    mirrors::mark_all_covers();
     Ok(())
 }
 

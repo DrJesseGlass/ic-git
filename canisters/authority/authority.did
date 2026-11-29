@@ -332,7 +332,7 @@ type EvmDeployConfig = record {
 
 // The git canister's messages (ic_git_types::wire), taken from its
 // principal alone: a push to charge, a job in chunks, and what happened.
-type ChargePush = record { repo : text; bytes : nat64 };
+type ChargePush = record { repo : text; bytes : nat64; read : opt nat64; payer : opt principal; refused : opt bool };
 type StageJob = record {
   seq : nat64;
   repo : text;

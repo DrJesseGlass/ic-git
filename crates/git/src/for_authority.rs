@@ -15,7 +15,7 @@
 
 use crate::{mirror, store};
 use candid::Principal;
-use ic_git_types::git_side::{Attested, DeployConfigs, GitSide, PushPolicy, RecordKind, Release, Retry, Standing};
+use ic_git_types::git_side::{Attested, Cover, DeployConfigs, GitSide, PushPolicy, RecordKind, Release, Retry, Standing};
 use ic_git_types::oid::Oid;
 use ic_git_types::side::{ready, Fut, Reply};
 use ic_git_types::wire::{pieces, Staged, MAX_CHUNK};
@@ -111,6 +111,11 @@ impl GitSide for Git {
 
     fn set_push_policy<'a>(&'a self, repo: &'a str, seq: u64, policy: PushPolicy) -> Fut<'a, Reply<()>> {
         mirror::set_push_policy(repo, seq, policy, self.is_operator);
+        ready(Ok(()))
+    }
+
+    fn set_cover<'a>(&'a self, payer: Principal, seq: u64, cover: Cover) -> Fut<'a, Reply<()>> {
+        mirror::set_cover(&payer, seq, cover);
         ready(Ok(()))
     }
 

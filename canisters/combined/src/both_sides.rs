@@ -235,7 +235,7 @@ mod push {
     use crate::{for_git, smart_http, to_authority};
     use base64::Engine;
     use ic_dev_kit_rs::http::{HttpRequest, HttpResponse};
-    use ic_git_types::authority_side::{AuthoritySide, Event, Published};
+    use ic_git_types::authority_side::{AuthoritySide, Event, Published, PushCharge};
     use ic_git_types::deploy::Job;
     use ic_git_types::side::{ready, Failure, Fut, Reply};
     use std::cell::Cell;
@@ -250,11 +250,11 @@ mod push {
     }
 
     impl AuthoritySide for Flaky {
-        fn charge_push<'a>(&'a self, repo: &'a str, bytes: u64) -> Fut<'a, Reply<Result<(), String>>> {
+        fn charge_push<'a>(&'a self, repo: &'a str, charge: PushCharge) -> Fut<'a, Reply<Result<(), String>>> {
             if let Some(f) = self.fail.take() {
                 return ready(Err(f));
             }
-            let reply = for_git::Authority.charge_push(repo, bytes);
+            let reply = for_git::Authority.charge_push(repo, charge);
             if self.drop_writers.take() {
                 // While the charge was in flight the writers changed, and
                 // the authority's mirror write landed before the answer.
@@ -279,17 +279,287 @@ mod push {
     /// A push creating `refname` at `oid`, with no pack (the object is
     /// there already), through the canister's receive-pack endpoint.
     fn push(repo: &str, token: &str, refname: &str, oid: &store::Oid) -> HttpResponse {
+        run(crate::http_request_update(request(repo, token, refname, oid, &[])))
+    }
+
+    /// The request of such a push, `pack` after its commands.
+    fn request(repo: &str, token: &str, refname: &str, oid: &store::Oid, pack: &[u8]) -> HttpRequest {
         let mut body = smart_http::pkt_line(
             format!("{} {} {refname}\0 report-status\n", smart_http::ZERO_OID, store::oid_hex(oid)).as_bytes(),
         );
         body.extend_from_slice(smart_http::FLUSH_PKT);
-        let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("ic:{token}")));
-        run(crate::http_request_update(HttpRequest {
+        body.extend_from_slice(pack);
+        HttpRequest {
             method: "POST".into(),
             url: format!("/{repo}.git/git-receive-pack"),
-            headers: vec![("authorization".into(), auth)],
+            headers: vec![("authorization".into(), basic(token))],
             body,
-        }))
+        }
+    }
+
+    fn basic(token: &str) -> String {
+        format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("ic:{token}")))
+    }
+
+    /// A push its payer's balance does not cover is refused at ingress, and
+    /// by the canister before its pack is read: uncharged, when it reached
+    /// the canister without the filter (a canister's call; one the filter
+    /// took in is charged as refused, a_push_refused_at_its_hold_...). The
+    /// advertisement says why, where git shows it. A deposit lifts it once
+    /// the git side has heard of it.
+    #[test]
+    fn a_push_nobody_will_pay_for_is_not_taken_in() {
+        sides();
+        set_test_now(T0);
+        let owner = Principal::from_slice(&[22; 8]);
+        let pr = tenancy::pricing();
+        // Left with a push's base fee, which pays for no byte of it.
+        tenancy::credit(&owner, pr.create_repo + pr.push_base);
+        tenancy::create_repo("push-short", &owner, false).unwrap();
+        tokens::mint("push-short", "tok-short", owner, None, None).unwrap();
+        let blob = store::put_object(store::ObjectType::Blob, b"short");
+        let before = tenancy::balance(&owner);
+        assert_eq!(before, pr.push_base);
+
+        let req = request("push-short", "tok-short", "refs/tags/one", &blob, &[]);
+        let e = crate::push_at_ingress(&candid::encode_one(&req).unwrap()).unwrap_err();
+        assert!(e.contains("insufficient balance for push") && e.contains(&owner.to_text()), "{e}");
+        crate::FROM_CANISTER.with(|c| c.set(true));
+        let report = String::from_utf8(push("push-short", "tok-short", "refs/tags/one", &blob).body).unwrap();
+        crate::FROM_CANISTER.with(|c| c.set(false));
+        assert!(report.contains("insufficient balance for push"), "{report}");
+        assert!(store::get_ref("push-short", "refs/tags/one").is_none());
+        assert_eq!(tenancy::balance(&owner), before, "nothing charged");
+        let ad = crate::routed(&HttpRequest {
+            method: "GET".into(),
+            url: "/push-short.git/info/refs?service=git-receive-pack".into(),
+            headers: vec![("authorization".into(), basic("tok-short"))],
+            body: Vec::new(),
+        });
+        assert_eq!(ad.status_code, 403);
+        assert!(String::from_utf8_lossy(&ad.body).contains("insufficient balance for push"));
+
+        // A deposit: the git side takes the push once the cover is written.
+        tenancy::credit(&owner, 1_000_000_000);
+        assert!(crate::mirrors::covers_pending().contains(&owner));
+        assert!(crate::push_at_ingress(&candid::encode_one(&req).unwrap()).is_err(), "not yet heard");
+        run(crate::mirrors::flush_all());
+        assert_eq!(crate::push_at_ingress(&candid::encode_one(&req).unwrap()), Ok(()));
+        let report = String::from_utf8(push("push-short", "tok-short", "refs/tags/one", &blob).body).unwrap();
+        assert!(report.contains("ok refs/tags/one"), "{report}");
+        assert_eq!(tenancy::balance(&owner), before + 1_000_000_000 - pr.push_base - pr.push_per_byte * req.body.len() as u64);
+        // The charge marked the cover, and the git side counted it spent
+        // meanwhile: what it holds is never more than the balance.
+        assert!(crate::mirrors::covers_pending().contains(&owner));
+        run(crate::mirrors::flush_all());
+        assert!(crate::mirrors::covers_pending().is_empty());
+    }
+
+    /// A push refused once it is taken in is charged for its request's
+    /// bytes, which the cover paid for: one that is no request, one
+    /// refused for its signature, one whose pack cannot be read. Until
+    /// 2026-11 the first two cost nothing, and a writer could send 2 MiB
+    /// of them as often as they liked.
+    #[test]
+    fn a_push_refused_once_taken_in_is_charged_for_its_bytes() {
+        sides();
+        set_test_now(T0);
+        let owner = Principal::from_slice(&[24; 8]);
+        let pr = tenancy::pricing();
+        tenancy::credit(&owner, 10_000_000_000);
+        tenancy::create_repo("push-refused", &owner, false).unwrap();
+        tokens::mint("push-refused", "tok-refused", owner, None, None).unwrap();
+        let blob = store::put_object(store::ObjectType::Blob, b"refused");
+        let fee = |len: usize| pr.push_base + pr.push_per_byte * len as u64;
+        let sent = |body: Vec<u8>| {
+            let len = body.len();
+            let before = tenancy::balance(&owner);
+            let report = String::from_utf8(run(crate::http_request_update(HttpRequest { body, ..request("push-refused", "tok-refused", "refs/tags/x", &blob, &[]) })).body).unwrap();
+            (report, before - tenancy::balance(&owner), len)
+        };
+        let (report, paid, len) = sent(b"xxxx not a request".to_vec());
+        assert!(report.contains("unpack"), "{report}");
+        assert_eq!(paid, fee(len));
+        let (report, paid, len) = sent(request("push-refused", "tok-refused", "refs/tags/x", &blob, b"PACK junk").body);
+        assert!(report.contains("unpack"), "{report}");
+        assert_eq!(paid, fee(len));
+        run(crate::tenancy::set_require_signed_push("push-refused", &owner, false, true)).unwrap();
+        let (report, paid, len) = sent(request("push-refused", "tok-refused", "refs/tags/x", &blob, &[]).body);
+        assert!(report.contains("requires signed pushes"), "{report}");
+        assert_eq!(paid, fee(len));
+        assert!(store::get_ref("push-refused", "refs/tags/x").is_none());
+    }
+
+    /// A push taken in on a token that has since stopped authorizing
+    /// (revoked, here) is refused and charged for its bytes: its holder
+    /// could otherwise send a burst of pushes, revoke the token, and
+    /// repeat with another. One on a token never the repo's, or long gone,
+    /// is refused for nothing: the filter took none in. While frozen, the
+    /// filter takes no push in.
+    #[test]
+    fn a_push_on_a_token_revoked_since_it_was_taken_in_is_charged() {
+        sides();
+        set_test_now(T0);
+        let owner = Principal::from_slice(&[25; 8]);
+        let pr = tenancy::pricing();
+        tenancy::credit(&owner, 10_000_000_000);
+        tenancy::create_repo("push-revoked", &owner, false).unwrap();
+        tokens::mint("push-revoked", "tok-gone", owner, None, None).unwrap();
+        let blob = store::put_object(store::ObjectType::Blob, b"revoked");
+        let req = |token: &str| request("push-revoked", token, "refs/tags/x", &blob, &[]);
+        assert_eq!(crate::push_at_ingress(&candid::encode_one(&req("tok-gone")).unwrap()), Ok(()));
+        assert!(tokens::revoke("tok-gone"));
+        let sent = |token: &str| {
+            let r = req(token);
+            let len = r.body.len() as u64;
+            let before = tenancy::balance(&owner);
+            let status = run(crate::http_request_update(r)).status_code;
+            (status, before - tenancy::balance(&owner), len)
+        };
+        // A canister's call came through no filter: refused for nothing.
+        crate::FROM_CANISTER.with(|c| c.set(true));
+        let from_canister = sent("tok-gone");
+        crate::FROM_CANISTER.with(|c| c.set(false));
+        assert_eq!((from_canister.0, from_canister.1), (401, 0));
+        assert_eq!(mirror::payable("push-revoked", 0), Ok(()), "and holds nothing");
+        let (status, paid, len) = sent("tok-gone");
+        assert_eq!((status, paid), (401, pr.push_base + pr.push_per_byte * len));
+        assert_eq!(sent("tok-never").1, 0, "never the repo's token");
+        set_test_now(T0 + tokens::LATELY_NS);
+        assert_eq!(sent("tok-gone").1, 0, "long gone");
+        tokens::mint("push-revoked", "tok-live", owner, None, None).unwrap();
+        crate::transfer::freeze().unwrap();
+        let refused = crate::push_at_ingress(&candid::encode_one(&req("tok-live")).unwrap());
+        crate::transfer::unfreeze().unwrap();
+        assert!(refused.as_ref().is_err_and(|e| e.contains("frozen")), "{refused:?}");
+        assert_eq!(crate::push_at_ingress(&candid::encode_one(&req("tok-live")).unwrap()), Ok(()));
+    }
+
+    /// Pushes sent together all pass the filter on the cover as it was; one
+    /// refused at the hold, the cover being spent by another meanwhile, is
+    /// charged as refused, what the balance holds up to its fee. A
+    /// canister's call, which came through no filter, is not.
+    #[test]
+    fn a_push_refused_at_its_hold_once_taken_in_is_charged() {
+        sides();
+        set_test_now(T0);
+        let owner = Principal::from_slice(&[27; 8]);
+        let pr = tenancy::pricing();
+        tenancy::credit(&owner, 10_000_000_000);
+        tenancy::create_repo("push-burst", &owner, false).unwrap();
+        tokens::mint("push-burst", "tok-burst", owner, None, None).unwrap();
+        let blob = store::put_object(store::ObjectType::Blob, b"burst");
+        let req = || request("push-burst", "tok-burst", "refs/tags/x", &blob, &[]);
+        assert_eq!(crate::push_at_ingress(&candid::encode_one(&req()).unwrap()), Ok(()));
+        // Another push holds all but a little of the cover meanwhile.
+        let left = tenancy::cover_of(&owner).cycles;
+        std::mem::forget(mirror::hold("push-burst", (left - pr.push_base) / pr.push_per_byte - 10).unwrap());
+        let sent = |from_canister: bool| {
+            crate::FROM_CANISTER.with(|c| c.set(from_canister));
+            let before = tenancy::balance(&owner);
+            let report = String::from_utf8(run(crate::http_request_update(req())).body).unwrap();
+            crate::FROM_CANISTER.with(|c| c.set(false));
+            (report, before - tenancy::balance(&owner))
+        };
+        let (report, paid) = sent(true);
+        assert!(report.contains("insufficient balance for push"), "{report}");
+        assert_eq!(paid, 0, "a canister's call");
+        let len = req().body.len() as u64;
+        let (report, paid) = sent(false);
+        assert!(report.contains("insufficient balance for push"), "{report}");
+        assert_eq!(paid, pr.push_base + pr.push_per_byte * len);
+        assert!(store::get_ref("push-burst", "refs/tags/x").is_none());
+    }
+
+    /// A push the authority refuses for want of its fee, the git side
+    /// having heard of more than the balance holds (a debit its cover has
+    /// not caught up with), is refused and charged what the balance holds,
+    /// up to its request's fee: it was taken in and read.
+    #[test]
+    fn a_push_its_payer_cannot_pay_after_all_pays_what_is_left() {
+        sides();
+        set_test_now(T0);
+        let owner = Principal::from_slice(&[26; 8]);
+        let pr = tenancy::pricing();
+        tenancy::credit(&owner, pr.create_repo + 10_000_000_000);
+        tenancy::create_repo("push-short", &owner, false).unwrap();
+        tokens::mint("push-short", "tok-short", owner, None, None).unwrap();
+        let heard = tenancy::cover_of(&owner);
+        tenancy::debit(&owner, tenancy::balance(&owner) - 1_000, "spent elsewhere").unwrap();
+        assert!(mirror::set_cover(&owner, u64::MAX, heard), "the git side still holds what it heard");
+        let blob = store::put_object(store::ObjectType::Blob, b"short");
+        let req = request("push-short", "tok-short", "refs/tags/x", &blob, &[]);
+        let report = String::from_utf8(run(crate::http_request_update(req)).body).unwrap();
+        assert!(report.contains("insufficient balance for push"), "{report}");
+        assert_eq!(tenancy::balance(&owner), 0, "what was left, the fee being more");
+        assert!(store::get_ref("push-short", "refs/tags/x").is_none());
+    }
+
+    /// A pack its payer covers on the wire but not in what it stores is
+    /// stopped as its object is deflated, once what it would store passes
+    /// what its payer covers, and charged for the request's bytes or its
+    /// read so far, whichever is more: it was read that far.
+    #[test]
+    fn a_pack_that_stores_more_than_its_payer_covers_is_charged_for_its_bytes() {
+        sides();
+        set_test_now(T0);
+        let owner = Principal::from_slice(&[23; 8]);
+        let pr = tenancy::pricing();
+        tenancy::credit(&owner, pr.create_repo + 1_000_000_000);
+        tenancy::create_repo("push-large", &owner, false).unwrap();
+        tokens::mint("push-large", "tok-large", owner, None, None).unwrap();
+        let (base, pack) = crate::pack::small_pack_large_store_for_tests();
+        let req = request("push-large", "tok-large", "refs/tags/big", &base, &pack);
+        assert_eq!(crate::push_at_ingress(&candid::encode_one(&req).unwrap()), Ok(()));
+        let before = tenancy::balance(&owner);
+        let len = req.body.len() as u64;
+        let report = String::from_utf8(run(crate::http_request_update(req)).body).unwrap();
+        assert!(report.contains("insufficient balance for push") && report.contains("would store"), "{report}");
+        let would: u64 = report.split("would store ").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap();
+        assert!(would > 100_000 && would < 480_544, "{would}");
+        assert!(store::get_ref("push-large", "refs/tags/big").is_none());
+        // Natively a byte of work is an instruction: the base read again,
+        // the object built and hashed, and part of it deflated.
+        let read = (before - tenancy::balance(&owner)) - pr.push_base;
+        assert!(read > pr.push_per_byte * len && read > 1_000_000 && read < 1_500_000, "{read}");
+    }
+
+    /// A pack whose read costs more than its bytes (a delta building a
+    /// large object out of a few bytes, here at a byte's price of one
+    /// cycle) pays for the read; one whose read would cost more than its
+    /// payer's cover is stopped part way, stores nothing, and pays for the
+    /// read as far as it went, which the cover pays for. Natively a byte
+    /// of the read's work counts as an instruction (pack::Meter).
+    #[test]
+    fn a_pack_pays_for_its_read_and_is_read_only_as_far_as_its_payer_covers() {
+        sides();
+        set_test_now(T0);
+        let pr = tenancy::pricing();
+        tenancy::set_pricing(tenancy::Pricing { push_base: 1_000, push_per_byte: 1, ..pr.clone() });
+        let owner = Principal::from_slice(&[25; 8]);
+        tenancy::credit(&owner, pr.create_repo + 10_000_000);
+        tenancy::create_repo("push-read", &owner, false).unwrap();
+        tokens::mint("push-read", "tok-read", owner, None, None).unwrap();
+        run(crate::mirrors::flush_all());
+        let (base, pack) = crate::pack::small_pack_large_store_for_tests();
+        let send = |refname: &str| {
+            let before = tenancy::balance(&owner);
+            let req = request("push-read", "tok-read", refname, &base, &pack);
+            let report = String::from_utf8(run(crate::http_request_update(req)).body).unwrap();
+            (report, before - tenancy::balance(&owner))
+        };
+        // Read in full: some 1.5 million of work for 480 thousand bytes.
+        let (report, paid) = send("refs/tags/read");
+        assert!(report.contains("ok refs/tags/read"), "{report}");
+        assert!(paid > 1_000 + 3 * 480_000 && paid < 1_000 + 4 * 480_000, "{paid}");
+        // With less left than that, stopped part way and charged for it.
+        tenancy::debit(&owner, tenancy::balance(&owner) - 1_000_000, "test").unwrap();
+        run(crate::mirrors::flush_all());
+        let (report, paid) = send("refs/tags/stopped");
+        assert!(report.contains("insufficient balance for push") && report.contains("its read has cost"), "{report}");
+        assert!(store::get_ref("push-read", "refs/tags/stopped").is_none());
+        assert!(paid > 500_000 && paid <= 1_000_000, "{paid}");
+        tenancy::set_pricing(pr);
     }
 
     #[test]
@@ -504,7 +774,8 @@ fn a_push_is_taken_at_ingress_with_its_token_only() {
     sides();
     set_test_now(T0);
     let owner = Principal::from_slice(&[31; 8]);
-    tenancy::credit(&owner, 10_000_000_000);
+    // Two repos, and a push of 1.9 MB paid for.
+    tenancy::credit(&owner, 30_000_000_000);
     tenancy::create_repo("ingress-a", &owner, false).unwrap();
     tenancy::create_repo("ingress-b", &owner, false).unwrap();
     tokens::mint("ingress-a", "tok-ingress", owner, None, None).unwrap();
@@ -519,14 +790,25 @@ fn a_push_is_taken_at_ingress_with_its_token_only() {
         crate::push_at_ingress(&candid::encode_one(&req).unwrap())
     };
     assert_eq!(sent("POST", "/ingress-a.git/git-receive-pack", Some(basic("tok-ingress"))), Ok(()));
-    // Whatever its Host: the filter does not walk the sites for it.
-    let at_a_domain = ic_dev_kit_rs::http::HttpRequest {
-        method: "POST".into(),
-        url: "/ingress-a.git/git-receive-pack".into(),
-        headers: vec![("Host".into(), "www.example.com".into()), ("Authorization".into(), basic("tok-ingress"))],
-        body: Vec::new(),
+    // At a host that is no site's domain, as at the canister's own.
+    let at = |host: &str| {
+        let req = ic_dev_kit_rs::http::HttpRequest {
+            method: "POST".into(),
+            url: "/ingress-a.git/git-receive-pack".into(),
+            headers: vec![("Host".into(), host.into()), ("Authorization".into(), basic("tok-ingress"))],
+            body: vec![7; 1_900_000],
+        };
+        crate::push_at_ingress(&candid::encode_one(&req).unwrap())
     };
-    assert_eq!(crate::push_at_ingress(&candid::encode_one(&at_a_domain).unwrap()), Ok(()));
+    assert_eq!(at("www.example.com"), Ok(()));
+    // At a site's domain, where http_request_update refuses every push
+    // before it is charged: not taken in. Until 2026-11 it was, and its
+    // token's holder could send 2 MiB of it for nothing.
+    crate::site::set_config("ingress-b", "index.html".into()).unwrap();
+    crate::site::set_domains("ingress-b", vec!["www.example.com".into()]).unwrap();
+    let e = at("www.example.com").unwrap_err();
+    assert!(e.contains("only a push comes here"), "{e}");
+    assert_eq!(at("WWW.Example.com:443"), at("www.example.com"), "as the update reads the Host");
     // No token, one that is no token, and one for another repo.
     for auth in [None, Some(basic("tok-none")), Some("Bearer tok-ingress".to_string())] {
         let e = sent("POST", "/ingress-a.git/git-receive-pack", auth).unwrap_err();

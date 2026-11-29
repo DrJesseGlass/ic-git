@@ -26,7 +26,7 @@
 
 use crate::peer::CanisterInfo;
 use candid::Principal;
-use ic_git_types::authority_side::{AuthoritySide, Event, Published};
+use ic_git_types::authority_side::{AuthoritySide, Event, Published, PushCharge};
 use ic_git_types::deploy::Job;
 use ic_git_types::oid::parse_oid;
 use ic_git_types::side::{ready, Fut, Reply};
@@ -193,8 +193,9 @@ pub fn submit_staged(seq: u64, repo: &str, commit_hex: &str, staged: u32, tail: 
 }
 
 impl AuthoritySide for Authority {
-    fn charge_push<'a>(&'a self, repo: &'a str, bytes: u64) -> Fut<'a, Reply<Result<(), String>>> {
-        ready(Ok(crate::tenancy::charge_push(repo, bytes as usize)))
+    fn charge_push<'a>(&'a self, repo: &'a str, charge: PushCharge) -> Fut<'a, Reply<Result<(), String>>> {
+        crate::tenancy::payer_named(repo, charge.payer);
+        ready(Ok(crate::tenancy::charge(repo, charge)))
     }
 
     fn submit_job<'a>(&'a self, seq: u64, repo: &'a str, commit_hex: &'a str, job: Job) -> Fut<'a, Reply<Result<(), String>>> {

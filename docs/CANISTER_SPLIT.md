@@ -161,7 +161,13 @@ acts.**
     // git -> authority
     submit_job(repo, commit: blob(20), artifacts: vec Artifact)   // staged in chunks
     notify(repo, event)                    // e.g. a push awaiting votes, for the feed
-    charge_push(repo, bytes: nat64)
+    charge_push(repo, bytes: nat64, read: opt nat64, payer: opt principal,
+                refused: opt bool)         // read: what reading the pack cost;
+                                           // payer: who the git side's policy
+                                           // names; refused: a push refused
+                                           // once taken in, which pays what
+                                           // the balance holds, up to its fee,
+                                           // and counts no rent (all 2026-11)
     publish_git_record(commit, module_sha256)   // the git canister's own module
                                                 // record (phase 3, step 12)
 
@@ -170,7 +176,11 @@ acts.**
 
     // authority -> git (the mirrors, mirror.rs; each with a sequence
     // number, phase 3 step 8)
-    set_push_policy(repo, PushPolicy)      // writers, require_signed_push
+    set_push_policy(repo, PushPolicy)      // writers, require_signed_push, and
+                                           // who pays (2026-11)
+    set_cover(payer, Cover)                // what a payer's balance covers, by a
+                                           // counter of its own (2026-11;
+                                           // docs/TENANCY.md, "who pays")
     set_approved(repo, opt vec text, retry: bool)
                                            // the commits reaching the threshold,
                                            // by ballot key; null: no votes required
@@ -558,7 +568,30 @@ The steps in one canister:
      `charge_push` is awaited, the token and the signed-push rule are
      checked again, then the pack is read. A charge the authority does
      not answer refuses the push, and the charge is kept on a refused
-     pack.
+     pack. (Since 2026-11 the payer's cover is checked first, and the
+     fee held against it while `charge_push` is awaited: a push the
+     cover does not pay for is refused unread, at the ingress filter
+     before that, and one refused after it is charged for its
+     request's bytes and its read, up to what the balance holds; a
+     push the freeze refuses, or on a token that was never the repo's
+     or ended more than 10 minutes ago, is charged nothing (the filter
+     takes neither in), and so is a canister's call refused before its
+     pack is read (it came through no filter). The read is metered and
+     stops where the cover, or the message, runs out (docs/TENANCY.md,
+     "Reading a pack is paid for too"). The one-canister build, whose
+     `charge_push` is no call, calls itself after the charge, so what
+     follows runs in a message of its own there too; a call it could
+     not make refuses the push, charged. A git canister from before
+     covers answers no `set_cover`, so the git canister is upgraded
+     first, and the authority right after it: until then the old
+     authority writes no payers, so the new git canister checks no
+     cover and reads any pack as far as the message allows, and it
+     charges a refused push as one that stores its bytes, which rent
+     then counts. An authority upgraded first
+     retries the covers every 30 seconds, every other mirror goes on,
+     and the push policies it writes meanwhile lose their payer at the
+     old git canister: the first cover the git side answers marks every
+     push policy again, once.)
    - A ballot (`tenancy::cast_ballot`) awaits `has_commit`, reads the
      policy again, then counts; one the git side does not answer for is
      not cast.

@@ -8,7 +8,12 @@
 # its governor. A fourth, of each canister: does it hold cycles above a
 # floor (CYCLES_FLOOR, 500 G by default)? Its controller is a governor, so
 # only its own public `cycle_balance` can say, and an install fails for
-# want of cycles nobody saw otherwise, as one did at the cut. A fifth, of
+# want of cycles nobody saw otherwise, as one did at the cut. And of each
+# governor: does it still answer? It has no controllers, so nothing else
+# says it has cycles (a governor from before 2026-11 has no
+# `cycle_balance` either), and one that runs out freezes, then is
+# uninstalled, and with it goes every upgrade of the canister it governs.
+# A fifth, of
 # the authority: does ic-git's EOA hold its float, the ETH it pays EVM
 # transactions with (docs/EVM_GAS.md, section 5)? Its balance is read
 # from the chain, the sizes from the canister.
@@ -127,29 +132,59 @@ check() {
     echo "MISMATCH -- the governor should run $gov_hash with no controllers."
     status=1
   fi
+  alive "$gov_id"
+  cycles "$gov_id" canisters/governor/governor.did "governor cycles"
 }
 
-# cycles <canister> <did>: the canister's own cycle_balance query against
-# CYCLES_FLOOR. A module without the query is noted, not failed (the
+# alive <governor>: does it answer a query? Its `info` is in every
+# governor's interface, and the reply is taken raw, so no candid of any
+# one version is needed. A frozen canister (under its freezing threshold)
+# answers nothing, and anyone can thaw it with a deposit before what it
+# holds runs out and it is uninstalled. A module hash of None is the
+# mismatch above already. A failure of any other kind is status 3, not a
+# frozen governor, and says what dfx said.
+alive() {
+  local gov=$1 out
+  out=$(dfx canister --network ic --identity "${DFX_IDENTITY:-anonymous}" call "$gov" info '()' --query --output raw 2>"$info_err") || out=""
+  if [ -n "$out" ]; then
+    echo "governor answers    : yes -- it is not frozen"
+  elif grep -qiE 'out of cycles|IC0207|frozen' "$info_err"; then
+    echo "governor answers    : no -- FROZEN, out of cycles. Every upgrade of the canister it governs"
+    echo "  goes through it, and it is uninstalled once what it holds runs out. Deposit now:"
+    echo "  dfx canister --network ic deposit-cycles <amount> $gov"
+    status=1
+  elif grep -qiE 'no wasm module|IC0537' "$info_err"; then
+    echo "governor answers    : no -- it holds no module (uninstalled)."
+    status=1
+  else
+    echo "governor answers    : <unread> -- this is NOT a frozen governor." >&2
+    sed 's/^/  dfx: /' "$info_err" >&2 || true
+    [ "$status" = 1 ] || status=3
+  fi
+}
+
+# cycles <canister> <did> [<label>]: the canister's own cycle_balance query
+# against CYCLES_FLOOR. A module without the query is noted, not failed (the
 # authority gained it after the cut); a read that fails otherwise is
 # status 3, not a mismatch; under the floor is status 1, so the watch
 # notifies while there is still time to deposit.
 CYCLES_FLOOR=${CYCLES_FLOOR:-500000000000}
 cycles() {
-  local canister=$1 did=$2 out bal
+  local canister=$1 did=$2 label=${3:-cycles} out bal
+  label=$(printf '%-20s' "$label")
   out=$(dfx canister --network ic --identity "${DFX_IDENTITY:-anonymous}" call "$canister" cycle_balance '()' --candid "$did" --query 2>"$info_err") || out=""
   bal=$(printf '%s\n' "$out" | tr -d '_ ' | sed -n 's/^(\([0-9]*\):nat64)$/\1/p')
   if [ -z "$bal" ]; then
     if grep -q "no query method" "$info_err"; then
-      echo "cycles              : not reported by the module it runs (no cycle_balance query)"
+      echo "$label: not reported by the module it runs (no cycle_balance query)"
     else
-      echo "cycles              : <unreadable> -- this is NOT a mismatch." >&2
+      echo "$label: <unreadable> -- this is NOT a mismatch." >&2
       sed 's/^/  dfx: /' "$info_err" >&2 || true
       [ "$status" = 1 ] || status=3
     fi
     return 0
   fi
-  echo "cycles              : $bal (floor $CYCLES_FLOOR)"
+  echo "$label: $bal (floor $CYCLES_FLOOR)"
   if [ "$bal" -lt "$CYCLES_FLOOR" ]; then
     echo "LOW -- $canister holds fewer cycles than the floor; deposit some:"
     echo "  dfx canister --network ic deposit-cycles <amount> $canister"

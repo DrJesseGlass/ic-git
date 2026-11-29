@@ -104,7 +104,9 @@ only controller is the governor pinned in the core, that governor has no
 controllers and runs its recorded module, and ic-git's certified module
 hash is the `ic-git#canister` record; warned, never blocked, when any of
 that falls short. `tools/check-module-hash.sh` watches the same: ic-git's
-module, its controllers, and the governor's module and controllers.
+module, its controllers, and the governor's module and controllers, and
+that the governor answers (one out of cycles is frozen, and then
+uninstalled, docs/GOVERNOR.md "Its cycles").
 
 ## 5. The governor: ic-git under its own rules
 

@@ -13,7 +13,7 @@
 use candid::Principal;
 use ic_git_common::call::Canister;
 use ic_git_common::peer::Peer;
-use ic_git_types::authority_side::{AuthoritySide, Event, Published};
+use ic_git_types::authority_side::{AuthoritySide, Event, Published, PushCharge};
 use ic_git_types::deploy::Job;
 use ic_git_types::side::{Failure, Fut, Reply};
 use ic_git_types::wire::{self, pieces, send, Transport};
@@ -41,8 +41,9 @@ pub static AUTHORITY_CANISTER: Authority<Canister> = Authority {
 };
 
 impl<T: Transport> AuthoritySide for Authority<T> {
-    fn charge_push<'a>(&'a self, repo: &'a str, bytes: u64) -> Fut<'a, Reply<Result<(), String>>> {
-        Box::pin(send(&self.transport, wire::ChargePush { repo: repo.into(), bytes }))
+    fn charge_push<'a>(&'a self, repo: &'a str, c: PushCharge) -> Fut<'a, Reply<Result<(), String>>> {
+        let m = wire::ChargePush { repo: repo.into(), bytes: c.bytes, read: Some(c.read), payer: c.payer, refused: Some(c.refused) };
+        Box::pin(send(&self.transport, m))
     }
 
     /// The encoded job in pieces: each but the last staged under `seq`,

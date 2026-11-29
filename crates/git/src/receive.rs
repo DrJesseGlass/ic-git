@@ -249,18 +249,22 @@ pub fn refuse(request: &Result<Request, String>, reason: &str) -> Vec<u8> {
 /// `None` for a push of pure deletes, which carries no pack. An unreadable
 /// pack is the report-status that says so: `unpack <why>`, and `ng` for
 /// every command.
-pub fn prepare(request: &Request, body: &[u8]) -> Result<Option<pack::Prepared>, Vec<u8>> {
+///
+/// `check` is asked before each chunk of the read's work whether it may go
+/// on (pack::prepare_metered); a refusal, like a pack that cannot be read,
+/// is the report git shows, with the instructions the read took.
+pub fn prepare(request: &Request, body: &[u8], check: &mut dyn FnMut(pack::Progress) -> Result<(), String>) -> Result<Option<pack::Prepared>, (Vec<u8>, u64)> {
     let pack_bytes = body.get(request.pack_start..).unwrap_or(&[]);
     if pack_bytes.is_empty() {
         return Ok(None);
     }
-    pack::prepare(pack_bytes).map(Some).map_err(|e| {
+    pack::prepare_metered(pack_bytes, check).map(Some).map_err(|(e, instructions)| {
         let mut report = pkt_line(format!("unpack {}\n", e.replace('\n', " ")).as_bytes());
         for cmd in &request.commands {
             report.extend_from_slice(&pkt_line(format!("ng {} unpacker error\n", cmd.refname).as_bytes()));
         }
         report.extend_from_slice(FLUSH_PKT);
-        report
+        (report, instructions)
     })
 }
 
@@ -268,6 +272,11 @@ pub fn prepare(request: &Request, body: &[u8]) -> Result<Option<pack::Prepared>,
 /// pack adds to the store, and never less than the request's own bytes.
 pub fn billed_bytes(body: &[u8], prepared: &Option<pack::Prepared>) -> u64 {
     (body.len() as u64).max(prepared.as_ref().map_or(0, pack::Prepared::stored_bytes))
+}
+
+/// What reading a push's pack cost, in cycles (`Cover::charge`).
+pub fn read_cycles(instructions: u64) -> u64 {
+    instructions.saturating_mul(ic_git_types::git_side::CYCLES_PER_INSTRUCTION)
 }
 
 /// Handle an authenticated receive-pack request, already parsed by
@@ -358,7 +367,7 @@ mod tests {
         assert!(signed_push::check("unsigned", Some(KEY), Some(cert), true, T + 5).is_err());
         assert!(signed_push::check("signed", Some(KEY), Some(cert), true, T + 601).is_err());
 
-        let prepared = prepare(&request, &body).unwrap();
+        let prepared = prepare(&request, &body, &mut |_| Ok(())).unwrap();
         assert!(prepared.is_some());
         assert_eq!(billed_bytes(&body, &prepared), body.len() as u64, "a pack of whole objects stores less than it sends");
         let outcome = handle("signed", request, prepared);

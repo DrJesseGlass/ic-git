@@ -137,6 +137,107 @@ pub fn put_object_zlib(object_type: ObjectType, content: &[u8], zlib: &[u8]) -> 
 // An object in two steps, for a caller that has to know what it will store
 // before it stores it (pack::prepare): the oid, the value the store keeps
 // under it, and the write.
+//
+// The metered forms do the same work a chunk at a time, and call `work`
+// with each chunk's bytes, stopping at its first `Err`: a pack's read
+// stops wherever its payer's cover, or the message, runs out
+// (pack::prepare_metered), and never traps for want of instructions.
+
+/// The most bytes of work between two calls of a metered form's `work`.
+/// Small, since a read is checked against its payer's cover allowing for
+/// this much more work before it asks again (mirror::Hold::check).
+pub const WORK_CHUNK: usize = 64 << 10;
+
+/// What a metered form reports its work to.
+pub type Work<'a> = dyn FnMut(usize) -> Result<(), String> + 'a;
+
+/// `oid_of`, metered.
+pub fn oid_of_metered(object_type: ObjectType, content: &[u8], work: &mut Work) -> Result<Oid, String> {
+    let mut hasher = Sha1::new();
+    hasher.update(canonical_header(object_type, content.len()).as_bytes());
+    for chunk in content.chunks(WORK_CHUNK) {
+        work(chunk.len())?;
+        hasher.update(chunk);
+    }
+    let digest: [u8; 20] = hasher.finalize().into();
+    Ok(Oid::try_from(digest.as_slice()).unwrap())
+}
+
+/// `stored_value`, metered, with what it has deflated so far in `storing`
+/// at each chunk: what the value will be is checked as it grows, not
+/// guessed before (a delta's object of a megabyte may deflate to a few
+/// kilobytes, or not at all).
+pub fn stored_value_metered(object_type: ObjectType, content: &[u8], work: &mut Work, storing: &std::cell::Cell<u64>) -> Result<Vec<u8>, String> {
+    let mut value = Vec::with_capacity(5 + content.len() / 2);
+    value.push(object_type as u8);
+    value.extend_from_slice(&(content.len() as u32).to_le_bytes());
+    let mut enc = ZlibEncoder::new(value, Compression::default());
+    for chunk in content.chunks(WORK_CHUNK) {
+        storing.set(enc.get_ref().len() as u64);
+        work(chunk.len())?;
+        enc.write_all(chunk).expect("in-memory write");
+    }
+    storing.set(0);
+    Ok(enc.finish().expect("in-memory finish"))
+}
+
+thread_local! {
+    /// One inflater, reset for each stream (which zeroes its window, so no
+    /// stream reads what another left there): every entry of a pack is a
+    /// stream, and making an inflater was most of what an empty one cost.
+    static INFLATER: RefCell<flate2::Decompress> = RefCell::new(flate2::Decompress::new(true));
+}
+
+/// The content of a zlib stream at the start of `zlib`, of no more than
+/// `most` bytes inflated, and how many bytes of `zlib` it took; metered by
+/// what it inflates, `work` called after each chunk, an empty stream's
+/// included. `Err` past `most`.
+pub fn inflate_metered(zlib: &[u8], most: u64, work: &mut Work) -> Result<(Vec<u8>, usize), String> {
+    INFLATER.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut d) => {
+            d.reset(true);
+            inflate_with(&mut d, zlib, most, work)
+        }
+        Err(_) => inflate_with(&mut flate2::Decompress::new(true), zlib, most, work),
+    })
+}
+
+fn inflate_with(d: &mut flate2::Decompress, zlib: &[u8], most: u64, work: &mut Work) -> Result<(Vec<u8>, usize), String> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; WORK_CHUNK.min(most.saturating_add(1).min(usize::MAX as u64) as usize)];
+    loop {
+        let (taken, made) = (d.total_in(), d.total_out());
+        let input = zlib.get(taken as usize..).unwrap_or_default();
+        let status = d
+            .decompress(input, &mut buf, flate2::FlushDecompress::None)
+            .map_err(|e| format!("zlib: {e}"))?;
+        let n = (d.total_out() - made) as usize;
+        if out.len() as u64 + n as u64 > most {
+            return Err(format!("more than {most} bytes inflated"));
+        }
+        work(n)?;
+        out.extend_from_slice(&buf[..n]);
+        match status {
+            flate2::Status::StreamEnd => break,
+            _ if n == 0 && d.total_in() == taken => return Err("zlib: the stream ends early".to_string()),
+            _ => {}
+        }
+    }
+    Ok((out, d.total_in() as usize))
+}
+
+/// `parse_stored`, metered.
+pub fn parse_stored_metered(value: &[u8], work: &mut Work) -> Result<(ObjectType, Vec<u8>), String> {
+    let stored = stored_object(value.to_vec());
+    let (content, _) = inflate_metered(stored.zlib(), stored.size as u64, work)?;
+    Ok((stored.object_type, content))
+}
+
+/// `get_object_parsed`, metered: `None` for an object the store has not.
+pub fn get_object_parsed_metered(oid: &Oid, work: &mut Work) -> Option<Result<(ObjectType, Vec<u8>), String>> {
+    let stored = get_object_stored(oid)?;
+    Some(inflate_metered(stored.zlib(), stored.size as u64, work).map(|(content, _)| (stored.object_type, content)))
+}
 
 /// The oid of an object: SHA-1 of its canonical form.
 pub fn oid_of(object_type: ObjectType, content: &[u8]) -> Oid {

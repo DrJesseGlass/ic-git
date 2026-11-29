@@ -20,7 +20,8 @@
 
 use crate::clock::now_ns;
 use crate::mirrors::Mirror;
-use ic_git_types::git_side::Standing;
+use ic_git_types::authority_side::PushCharge;
+use ic_git_types::git_side::{Cover, Standing};
 use ic_git_types::oid::{parse_oid, Oid};
 use std::collections::BTreeMap;
 use candid::{CandidType, Principal};
@@ -188,8 +189,63 @@ fn account(p: &Principal) -> Account {
     crate::records::account_get(&p.to_text()).unwrap_or_default()
 }
 
+/// Save an account, and mark its cover on the git side when the balance
+/// moved it (mirrors::mark_cover): the cover is the balance rounded to its
+/// top four bits (`Cover::rounded`), which a debit or a deposit moves
+/// only by an eighth of the balance or so. A push's charge need not move
+/// it: the git side counts what it saw charged off the cover itself.
 fn save_account(p: &Principal, a: &Account) {
+    let was = account(p).balance;
     crate::records::account_set(&p.to_text(), a);
+    if Cover::rounded(was) != Cover::rounded(a.balance) {
+        crate::mirrors::mark_cover(p);
+    }
+}
+
+fn pushes_charged_key(p: &Principal) -> String {
+    format!("tenancy:pushes-charged:{p}")
+}
+
+/// The fees of every push charged (`charge`) whose git side named this
+/// principal as paying, in all: what the git side counts as it sees each
+/// charge answered (`Cover::charged`). Counted to the one named whoever
+/// paid, so the two counts agree.
+fn pushes_charged(p: &Principal) -> u64 {
+    crate::kv::get_json(&pushes_charged_key(p)).unwrap_or(0)
+}
+
+fn count_charged(named: Option<Principal>, fee: u64) {
+    if let Some(p) = named {
+        crate::kv::set_json(&pushes_charged_key(&p), &pushes_charged(&p).saturating_add(fee));
+    }
+}
+
+/// What a principal's balance covers, as the git side holds it to refuse
+/// a push nobody would pay for (`Cover`).
+pub fn cover_of(p: &Principal) -> Cover {
+    let pr = pricing();
+    Cover::of(balance(p), pushes_charged(p), pr.push_base, pr.push_per_byte)
+}
+
+/// The git side charges a push to the repo and names `named` as paying,
+/// as its push policy says. When that is not who pays (an operator added
+/// or removed as a controller, which no call here sees; a git canister
+/// rolled back and upgraded again, which kept a policy without a payer),
+/// the policy is marked, and the retry writes it, with the covers of both:
+/// the one named counts the push as theirs (`count_charged`), and the one
+/// who pays is charged it. A git side that never answered a cover names
+/// nobody because it keeps no payers: its policy is not wrong for that.
+pub fn payer_named(repo: &str, named: Option<Principal>) {
+    let Some(m) = meta(repo) else { return };
+    let pays = payer(&m);
+    if pays == named || (named.is_none() && !crate::mirrors::covers_answered()) {
+        return;
+    }
+    crate::mirrors::mark(repo, Mirror::PushPolicy);
+    for p in [named, pays].into_iter().flatten() {
+        crate::mirrors::mark_cover(&p);
+    }
+    crate::mirrors::flush_soon();
 }
 
 pub fn get_account(p: &Principal) -> Account {
@@ -342,6 +398,11 @@ fn save_meta(repo: &str, m: &RepoMeta) {
     let was = prev.as_ref().map(mirrored);
     if was.as_ref().map(|w| &w.0) != Some(&push) {
         crate::mirrors::mark(repo, Mirror::PushPolicy);
+        // A new payer: the git side may never have heard what they cover.
+        let owner = |p: &crate::to_git::PushPolicy| p.payer.as_ref().map(|x| x.owner);
+        if let Some(new) = owner(&push).filter(|o| was.as_ref().and_then(|w| owner(&w.0)) != Some(*o)) {
+            crate::mirrors::mark_cover(&new);
+        }
     }
     if was.as_ref().map(|w| (w.1, &w.2)) != Some((votes, &approvers)) {
         crate::mirrors::mark(repo, Mirror::Approved);
@@ -350,7 +411,9 @@ fn save_meta(repo: &str, m: &RepoMeta) {
 
 // --- the git side's mirrors (mirror.rs) -----------------------------------------
 
-/// Who may push, as the git side checks it: the owner and the writers.
+/// Who may push, as the git side checks it: the owner and the writers;
+/// and who pays for it, as `charge_push` charges: nobody for an exempt
+/// repo, else the owner, who is refused while the repo is behind on rent.
 fn push_policy(m: &RepoMeta) -> crate::to_git::PushPolicy {
     crate::to_git::PushPolicy {
         writers: m
@@ -360,7 +423,41 @@ fn push_policy(m: &RepoMeta) -> crate::to_git::PushPolicy {
             .chain(m.members.iter().filter(|x| x.role == Role::Writer).map(|x| x.principal))
             .collect(),
         require_signed_push: m.require_signed_push,
+        payer: payer(m).map(|owner| crate::to_git::Payer {
+            owner,
+            delinquent: m.delinquent,
+        }),
     }
+}
+
+/// Who pays for the repo's pushes: its owner, unless it is exempt.
+fn payer(m: &RepoMeta) -> Option<Principal> {
+    m.owner.filter(|_| !exempt(m))
+}
+
+/// Who pays for this repo's pushes, as its push policy names them.
+pub fn payer_of(repo: &str) -> Option<Principal> {
+    meta(repo).as_ref().and_then(payer)
+}
+
+/// Everyone who pays for some repo's pushes, each once.
+pub fn payers() -> Vec<Principal> {
+    let mut all: Vec<Principal> = crate::records::repo_meta_all::<RepoMeta>().iter().filter_map(|(_, m)| payer(m)).collect();
+    all.sort();
+    all.dedup();
+    all
+}
+
+/// An operator was added or removed (`authorize`, `deauthorize`): the
+/// repos they own are exempt from then on, or no longer, so their push
+/// policies name a payer no longer, or again. The retry writes them.
+pub fn operator_changed(p: &Principal) {
+    for (repo, m) in crate::records::repo_meta_all::<RepoMeta>() {
+        if m.owner.as_ref() == Some(p) {
+            crate::mirrors::mark(&repo, Mirror::PushPolicy);
+        }
+    }
+    crate::mirrors::mark_cover(p);
 }
 
 /// What in a repo's metadata the mirrors depend on: the push policy, and
@@ -1621,34 +1718,54 @@ fn reached(repo: &str, pol: &Policy, oid: &Oid) -> bool {
 
 // --- charges ------------------------------------------------------------------------
 
-/// Charge a push against the repo owner and attribute its bytes to the repo.
-/// Called before the pack is ingested; an `Err` means the push must be
-/// refused untouched.
+/// Charge a push of `bytes` against the repo owner and attribute them to
+/// the repo. Called before the pack is ingested; an `Err` means the push
+/// must be refused untouched.
 pub fn charge_push(repo: &str, bytes: usize) -> Result<(), String> {
+    charge(repo, PushCharge { bytes: bytes as u64, ..PushCharge::default() })
+}
+
+/// Charge a push as the git side asks (`PushCharge`): the larger of its
+/// bytes' price and its read (`Cover::charge`). A push that stores its
+/// bytes is refused unless the balance pays the fee, and its bytes count
+/// for rent. One the git side refused once it was taken in stores nothing
+/// and counts none, and pays what the balance holds, up to its fee: this
+/// canister paid to take it in and read it, and refused for want of the
+/// fee it would have cost its payer nothing. Answered, the fee is counted
+/// as charged to the payer the git side named (`count_charged`).
+pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
     let mut m = existing(repo)?;
+    let p = pricing();
+    let fee = Cover::of(0, 0, p.push_base, p.push_per_byte).charge(c.bytes, c.read);
     if exempt(&m) {
         // No fee, but an owned repo still counts its bytes: if the owner
         // stops being an operator, rent covers what was pushed meanwhile.
         // An ownerless repo has no one to charge them to.
-        if m.owner.is_some() {
-            m.storage_bytes = m.storage_bytes.saturating_add(bytes as u64);
+        if !c.refused && m.owner.is_some() {
+            m.storage_bytes = m.storage_bytes.saturating_add(c.bytes);
             save_meta(repo, &m);
         }
+        count_charged(c.payer, fee);
         return Ok(());
     }
-    if m.delinquent {
-        return Err(format!("repo {repo} is behind on storage rent; deposit cycles to resume"));
-    }
-    let p = pricing();
-    let fee = p
-        .push_base
-        .saturating_add(p.push_per_byte.saturating_mul(bytes as u64));
     let owner = m.owner.expect("non-exempt repo has an owner");
-    debit(&owner, fee, "push")?;
-    // The push is git-side work: its fee funds the git canister.
-    crate::funding::earn(fee);
-    m.storage_bytes = m.storage_bytes.saturating_add(bytes as u64);
-    save_meta(repo, &m);
+    if c.refused {
+        let take = fee.min(balance(&owner));
+        if take > 0 {
+            debit(&owner, take, "a refused push")?;
+            crate::funding::earn(take);
+        }
+    } else {
+        if m.delinquent {
+            return Err(format!("repo {repo} is behind on storage rent; deposit cycles to resume"));
+        }
+        debit(&owner, fee, "push")?;
+        // The push is git-side work: its fee funds the git canister.
+        crate::funding::earn(fee);
+        m.storage_bytes = m.storage_bytes.saturating_add(c.bytes);
+        save_meta(repo, &m);
+    }
+    count_charged(c.payer, fee);
     Ok(())
 }
 
@@ -1816,6 +1933,9 @@ pub fn charge_rent_all() -> (u32, u64) {
     // Rent is for the bytes the git canister holds: it funds the git
     // canister.
     crate::funding::earn(collected);
+    // A repo that fell behind, or caught up, has its push policy marked:
+    // the git side refuses its pushes, or takes them again.
+    crate::mirrors::flush_soon();
     (charged, collected)
 }
 
@@ -3031,6 +3151,9 @@ mod tests {
         fn set_push_policy<'a>(&'a self, repo: &'a str, seq: u64, policy: ic_git_types::git_side::PushPolicy) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
             self.real.set_push_policy(repo, seq, policy)
         }
+        fn set_cover<'a>(&'a self, payer: Principal, seq: u64, cover: ic_git_types::git_side::Cover) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
+            self.real.set_cover(payer, seq, cover)
+        }
         fn set_approved<'a>(&'a self, repo: &'a str, seq: u64, approved: Option<Vec<String>>, retry: Option<ic_git_types::git_side::Retry>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
             self.real.set_approved(repo, seq, approved, retry)
         }
@@ -3308,6 +3431,191 @@ mod tests {
         assert_eq!(git.retries.borrow()[writes..], [ask.clone(), ask]);
         add_member("t-retry", &alice, false, w, Role::Voter).unwrap();
         assert_eq!(git.retries.borrow().last(), Some(&None));
+        crate::to_git::set_test_side(None);
+    }
+
+    /// The git side hears what each payer's balance covers (audit item
+    /// 5): a cover moved by a balance change, a price change, or the first
+    /// upgrade with covers is marked and written, and a repo's flush
+    /// writes its payer's cover ahead of its own mirrors, so a push policy
+    /// naming a payer never lands ahead of what the payer covers. A charge
+    /// is counted in the cover, whether or not it moved it.
+    #[test]
+    fn the_git_side_hears_what_a_payer_covers() {
+        use crate::mirror;
+        use crate::mirrors::{self, Mirror};
+        let git = Rc::new(Flaky::new());
+        crate::to_git::set_test_side(Some(git.clone()));
+        let (alice, w) = (p(49), p(50));
+        let pr = pricing();
+        credit(&alice, 10_000_000_000);
+        assert_eq!(mirrors::covers_pending(), vec![alice], "a first deposit moves the cover");
+        create_repo("t-cover", &alice, false).unwrap();
+        let calls = git.calls.borrow().clone();
+        let at = |c: &str| calls.iter().position(|x| *x == c).unwrap();
+        assert!(at("set_cover") < at("set_push_policy"), "{calls:?}");
+        assert!(mirrors::covers_pending().is_empty());
+        // What the git side holds is the balance rounded down.
+        let most = |p: &Principal| (cover_of(p).cycles - pr.push_base) / pr.push_per_byte;
+        assert_eq!(mirror::payable("t-cover", most(&alice)), Ok(()));
+        assert!(mirror::payable("t-cover", most(&alice) + 1).is_err());
+        assert!(cover_of(&alice).cycles <= balance(&alice) && cover_of(&alice).cycles * 8 > balance(&alice) * 7);
+
+        // A debit of a little moves no cover, nor does a push's charge of a
+        // little: the git side counts what it saw charged itself, and the
+        // next cover says how much the authority had charged by then, to
+        // the payer the git side named.
+        debit(&alice, 1_000, "a little").unwrap();
+        assert!(mirrors::covers_pending().is_empty());
+        let (before, balance0) = (cover_of(&alice), balance(&alice));
+        let named = |bytes: u64, read: u64| PushCharge { bytes, read, payer: Some(alice), refused: false };
+        charge("t-cover", named(10, 0)).unwrap();
+        assert!(mirrors::covers_pending().is_empty());
+        let fee = pr.push_base + 10 * pr.push_per_byte;
+        assert_eq!((cover_of(&alice).charged, balance(&alice)), (before.charged + fee, balance0 - fee));
+        charge_push("t-cover", 10).unwrap();
+        assert_eq!(cover_of(&alice).charged, before.charged + fee, "a charge naming nobody is counted to nobody");
+        // A read that cost more than the bytes is charged instead of them.
+        let rent0 = meta("t-cover").unwrap().storage_bytes;
+        charge("t-cover", named(10, 7 * fee)).unwrap();
+        assert_eq!(balance(&alice), balance0 - 2 * fee - (pr.push_base + 7 * fee));
+        assert_eq!(cover_of(&alice).charged, before.charged + fee + pr.push_base + 7 * fee);
+        assert_eq!(meta("t-cover").unwrap().storage_bytes, rent0 + 10, "rent counts the bytes alone");
+        // A push refused once it was taken in pays its fee and counts no rent.
+        let (b1, c1) = (balance(&alice), cover_of(&alice).charged);
+        charge("t-cover", PushCharge { refused: true, ..named(10, 0) }).unwrap();
+        assert_eq!((balance(&alice), cover_of(&alice).charged), (b1 - fee, c1 + fee));
+        assert_eq!(meta("t-cover").unwrap().storage_bytes, rent0 + 10, "nothing stored, no rent");
+        // One that moves the rounded balance marks it, as any debit does.
+        while !mirrors::covers_pending().contains(&alice) {
+            charge("t-cover", named(100_000, 0)).unwrap();
+        }
+        let writes = git.count("set_cover");
+        run(mirrors::flush_all());
+        assert_eq!(git.count("set_cover"), writes + 1);
+        assert!(mirror::payable("t-cover", most(&alice) + 1).is_err());
+        assert_eq!(mirror::payable("t-cover", most(&alice)), Ok(()));
+
+        // An unanswered cover holds back none of the repo's mirrors (a git
+        // canister from before covers answers none), and stays marked.
+        mirrors::mark_cover(&alice);
+        git.inject("set_cover", Inject::NotDelivered);
+        add_member("t-cover", &alice, false, w, Role::Writer).unwrap();
+        assert!(mirrors::pending("t-cover").is_empty());
+        assert!(mirror::may_write("t-cover", &w, false).is_ok());
+        assert_eq!(mirrors::covers_pending(), vec![alice]);
+        assert!(mirrors::take_retry_armed());
+        // And stops the other covers, not the repos', in the retry.
+        let bob = p(51);
+        credit(&bob, 10_000_000_000);
+        create_repo("t-cover-b", &bob, false).unwrap();
+        mirrors::mark_cover(&alice);
+        mirrors::mark_cover(&bob);
+        mirrors::mark(&"t-cover-b".to_string(), Mirror::DeployConfigs);
+        git.inject("set_cover", Inject::NotDelivered);
+        let writes = git.count("set_cover");
+        run(mirrors::flush_all());
+        assert!(mirrors::pending("t-cover-b").is_empty(), "the repo's write went");
+        assert_eq!(git.count("set_cover"), writes + 2, "one unanswered, then the repo's payer's own");
+        run(mirrors::flush_all());
+        assert!(mirrors::covers_pending().is_empty());
+
+        // Behind on rent: the payer is named delinquent.
+        let mut m = meta("t-cover").unwrap();
+        m.delinquent = true;
+        save_meta("t-cover", &m);
+        run(mirrors::flush("t-cover"));
+        assert!(mirror::payable("t-cover", 1).unwrap_err().contains("behind on storage rent"));
+        m.delinquent = false;
+        save_meta("t-cover", &m);
+        run(mirrors::flush("t-cover"));
+
+        // An operator's repo names nobody, and every push is taken.
+        crate::tenancy::set_test_controller(alice, true);
+        operator_changed(&alice);
+        run(mirrors::flush_all());
+        assert_eq!(mirror::payable("t-cover", 1 << 30), Ok(()));
+        crate::tenancy::set_test_controller(alice, false);
+        operator_changed(&alice);
+        run(mirrors::flush_all());
+        assert!(mirror::payable("t-cover", 1 << 30).is_err());
+
+        // A price change moves every payer's cover.
+        set_pricing(Pricing { push_per_byte: pr.push_per_byte * 2, ..pr.clone() });
+        mirrors::mark_all_covers();
+        let both = || {
+            let mut v = mirrors::covers_pending();
+            v.sort();
+            v
+        };
+        assert_eq!(both(), [alice, bob]);
+        run(mirrors::flush_all());
+        assert!(mirror::payable("t-cover", most(&alice) / 2 + 1).is_err());
+        set_pricing(pr);
+        mirrors::mark_all_covers();
+        run(mirrors::flush_all());
+
+        // The first upgrade with covers marks every payer's cover, once.
+        mirrors::mark_covers_once();
+        assert_eq!(both(), [alice, bob]);
+        run(mirrors::flush_all());
+        mirrors::mark_covers_once();
+        assert!(mirrors::covers_pending().is_empty());
+        // The first cover the git side answers marks every push policy,
+        // once: one written before it went to a git canister from before
+        // covers, which kept no payer (the authority upgraded first).
+        crate::kv::remove("mirrors:covers-answered");
+        git.inject("set_cover", Inject::NotDelivered);
+        mirrors::mark_cover(&alice);
+        run(mirrors::flush_all());
+        assert!(mirrors::pending("t-cover").is_empty(), "not answered: nothing marked");
+        mirrors::mark_cover(&alice);
+        assert!(run(mirrors::flush_cover(&alice)));
+        assert_eq!((mirrors::pending("t-cover"), mirrors::pending("t-cover-b")), (vec![Mirror::PushPolicy], vec![Mirror::PushPolicy]));
+        run(mirrors::flush_all());
+        mirrors::mark_cover(&alice);
+        run(mirrors::flush_all());
+        assert!(mirrors::pending("t-cover").is_empty(), "once");
+
+        // The git side names a payer who does not pay (a controller added
+        // or removed, which nothing here sees): the policy is marked.
+        payer_named("t-cover", Some(alice));
+        assert!(mirrors::pending("t-cover").is_empty(), "named as it is");
+        payer_named("t-cover", None);
+        assert_eq!(mirrors::pending("t-cover"), vec![Mirror::PushPolicy]);
+        assert_eq!(mirrors::covers_pending(), vec![alice]);
+        run(mirrors::flush_all());
+        // A git side that never answered a cover names nobody: it keeps no
+        // payers, and its policy is not marked for that, push after push.
+        crate::kv::remove("mirrors:covers-answered");
+        payer_named("t-cover", None);
+        assert!(mirrors::pending("t-cover").is_empty() && mirrors::covers_pending().is_empty());
+        crate::kv::set_json("mirrors:covers-answered", &true);
+        crate::tenancy::set_test_controller(alice, true);
+        payer_named("t-cover", Some(alice));
+        assert_eq!(mirrors::pending("t-cover"), vec![Mirror::PushPolicy]);
+        assert_eq!(mirrors::covers_pending(), vec![alice], "the one named counts the charge: their cover is written");
+        assert!(mirrors::take_retry_armed());
+        // The push is exempt now and charged nothing, but counted to the one
+        // the git side named, as the git side counts it.
+        let (b2, c2) = (balance(&alice), cover_of(&alice).charged);
+        charge("t-cover", named(10, 0)).unwrap();
+        assert_eq!((balance(&alice), cover_of(&alice).charged), (b2, c2 + fee));
+        run(mirrors::flush_all());
+        assert_eq!(mirror::payer_of("t-cover"), None);
+        crate::tenancy::set_test_controller(alice, false);
+        operator_changed(&alice);
+        run(mirrors::flush_all());
+
+        // A refused push pays what the balance holds, up to its fee; one
+        // that would store is refused for want of it, as before.
+        let short = fee / 2;
+        debit(&alice, balance(&alice) - short, "all but a little").unwrap();
+        assert!(charge("t-cover", named(10, 0)).unwrap_err().contains("insufficient"));
+        assert_eq!(balance(&alice), short);
+        charge("t-cover", PushCharge { refused: true, ..named(10, 0) }).unwrap();
+        assert_eq!(balance(&alice), 0);
+        charge("t-cover", PushCharge { refused: true, ..named(10, 0) }).unwrap();
         crate::to_git::set_test_side(None);
     }
 

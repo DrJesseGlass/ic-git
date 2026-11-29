@@ -5,8 +5,8 @@
 //! canister a plain function behind a ready future, across the cut a
 //! message (phase 3, step 8).
 //!
-//! The mirrors carry a sequence number, one counter per repo at the
-//! authority: the git side ignores a write older than the newest it holds
+//! The mirrors carry a sequence number, one counter per repo (per payer,
+//! for a payer's cover) at the authority: the git side ignores a write older than the newest it holds
 //! for that mirror, so a retry that lands after a later write cannot roll
 //! the mirror back. A mirror write is the mirror's whole state, so any one
 //! of them can be sent again.
@@ -19,12 +19,96 @@ use candid::{CandidType, Principal};
 use serde::{Deserialize, Serialize};
 
 /// Who may push to a repo: its owner and its writers. Operators may too,
-/// by each canister's own rule.
+/// by each canister's own rule. And who pays for its pushes, so the git
+/// side can refuse a push nobody will pay for before it takes the message
+/// in (`Payer`, `Cover`).
 #[derive(CandidType, Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct PushPolicy {
     pub writers: Vec<Principal>,
     pub require_signed_push: bool,
+    /// Who the repo's pushes are charged to; `None` when nobody is: a
+    /// repo with no owner, or an operator's. From 2026-11: an authority
+    /// from before it sends none, and every push is taken as before.
+    #[serde(default)]
+    pub payer: Option<Payer>,
 }
+
+/// Who pays for a repo's pushes (`PushPolicy::payer`).
+#[derive(CandidType, Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Payer {
+    pub owner: Principal,
+    /// Behind on storage rent: the authority refuses every push until a
+    /// deposit clears it, and so the git side refuses them first.
+    pub delinquent: bool,
+}
+
+/// What a payer's balance covers (`GitSide::set_cover`), as the git side
+/// holds it to refuse a push nobody will pay for before it pays to take
+/// the message in: a canister pays for every ingress message it accepts,
+/// by its bytes, and reads a push's pack before the push is charged.
+///
+/// `cycles` is the balance rounded down to its top four bits
+/// (`Cover::rounded`): never more than it, and more than seven eighths of
+/// it, so the authority writes a cover again only when the balance moves
+/// by about an eighth. `charged` is what the authority has charged the
+/// payer for pushes, in all, as of `cycles`. The git side counts what it
+/// saw charged the same way, and takes what it saw charged beyond
+/// `charged` off `cycles`: those charges came after the cover was taken.
+/// The prices are the authority's, so the git side can tell what a push
+/// of so many bytes would be charged.
+#[derive(CandidType, Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cover {
+    pub cycles: u64,
+    pub charged: u64,
+    pub push_base: u64,
+    pub push_per_byte: u64,
+}
+
+impl Cover {
+    /// The cover of `balance`, after `charged` in push charges, at these
+    /// prices.
+    pub fn of(balance: u64, charged: u64, push_base: u64, push_per_byte: u64) -> Cover {
+        Cover {
+            cycles: Cover::rounded(balance),
+            charged,
+            push_base,
+            push_per_byte,
+        }
+    }
+
+    /// `balance` with every bit after its four highest cleared: never more
+    /// than it, and more than seven eighths of it.
+    pub fn rounded(balance: u64) -> u64 {
+        let bits = u64::BITS - balance.leading_zeros();
+        match bits.checked_sub(4) {
+            Some(drop) if drop > 0 => (balance >> drop) << drop,
+            _ => balance,
+        }
+    }
+
+    /// What a push of `bytes` is charged at these prices.
+    pub fn fee(&self, bytes: u64) -> u64 {
+        self.charge(bytes, 0)
+    }
+
+    /// What a push of `bytes` whose pack took `read` cycles to read is
+    /// charged: the base, and the larger of its bytes' price and its read
+    /// (2026-11). A pack of ordinary files and deltas reads for far less
+    /// than its bytes cost; a pack that inflates to much more than it
+    /// stores (a delta copying a stored base over and over, a file of one
+    /// byte repeated) pays for the reading.
+    pub fn charge(&self, bytes: u64, read: u64) -> u64 {
+        self.push_base.saturating_add(self.push_per_byte.saturating_mul(bytes).max(read))
+    }
+}
+
+/// What a canister pays for an instruction of an update, in cycles, on a
+/// subnet of 13 nodes (10 cycles for 10 instructions): the price of a
+/// push's read (`Cover::charge`). Measured on a local replica (2026-11),
+/// a push that ran into the 40 billion instructions of a message cost the
+/// canister 40.1 billion cycles. A larger subnet charges more for each,
+/// and the read is charged as on 13 nodes.
+pub const CYCLES_PER_INSTRUCTION: u64 = 1;
 
 /// A repo's deploy configs, as the authority holds them (phase 3, step 6):
 /// the git side mirrors them to know which paths a job proves.
@@ -120,6 +204,13 @@ pub trait GitSide {
     /// writers the policy drops, sparing operators by its own rule.
     fn set_push_policy<'a>(&'a self, repo: &'a str, seq: u64, policy: PushPolicy) -> Fut<'a, Reply<()>>;
 
+    /// Write a payer's cover: what their balance pays for, by which the
+    /// git side refuses a push to any repo they pay for that it would not
+    /// be paid for. One counter per payer numbers these writes, as one
+    /// per repo numbers the others. From 2026-11: a git side from before
+    /// it has no such method, and the write waits for its upgrade.
+    fn set_cover<'a>(&'a self, payer: Principal, seq: u64, cover: Cover) -> Fut<'a, Reply<()>>;
+
     /// Write the approved-commits mirror: the approved commits by ballot
     /// key, or `None` when the repo requires no votes. A write it takes
     /// makes the git side follow the approvals (phase 3, step 9): it
@@ -180,4 +271,27 @@ pub trait GitSide {
     /// The release commit's job, for `deploy_now` (phase 3, step 10).
     /// Read-only, like `record_artifact`.
     fn release_job<'a>(&'a self, repo: &'a str) -> Fut<'a, Reply<Result<Release, String>>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cover is never more than the balance and more than seven eighths
+    /// of it, up to the cap; at the cap it pays for the largest push.
+    #[test]
+    fn a_cover_is_the_balance_rounded_down() {
+        for x in [0u64, 1, 15, 16, 17, 31, 1_000, 123_456_789, u64::MAX / 3, u64::MAX] {
+            let r = Cover::rounded(x);
+            assert!(r <= x && (r == x || u128::from(x - r) * 8 < u128::from(x)), "{x} -> {r}");
+            assert!(r == 0 || (r >> r.trailing_zeros()) < 16, "{x} -> {r}: four bits");
+        }
+        assert_eq!(Cover::rounded(0b1011_0111), 0b1011_0000);
+        let c = Cover::of(1_000_000_000, 42, 100_000_000, 5_000);
+        assert_eq!((c.cycles, c.charged), (Cover::rounded(1_000_000_000), 42));
+        assert_eq!(c.fee(10), 100_050_000);
+        // A rich balance is covered as it is, rounded: no cap.
+        assert!(Cover::of(u64::MAX, 0, 1, 1).cycles > u64::MAX / 8 * 7);
+        assert_eq!(Cover::of(u64::MAX, 0, u64::MAX, u64::MAX).fee(1), u64::MAX, "saturates");
+    }
 }

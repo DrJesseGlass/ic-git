@@ -19,7 +19,7 @@
 //! rest are fetched by (`Staged`, `ReplyChunk`).
 
 use crate::authority_side::{Event, Published};
-use crate::git_side::{DeployConfigs, PushPolicy, RecordKind, Retry, Standing};
+use crate::git_side::{Cover, DeployConfigs, PushPolicy, RecordKind, Retry, Standing};
 use crate::side::{Failure, Fut, Reply};
 use candid::CandidType;
 use serde::Deserialize;
@@ -98,6 +98,9 @@ messages! {
     SetDeployConfigs = "set_deploy_configs" -> () { repo: String, seq: u64, configs: DeployConfigs }
     /// `GitSide::set_push_policy`.
     SetPushPolicy = "set_push_policy" -> () { repo: String, seq: u64, policy: PushPolicy }
+    /// `GitSide::set_cover` (2026-11). A git side from before it has no
+    /// such method, and the write is retried until it has.
+    SetCover = "set_cover" -> () { payer: candid::Principal, seq: u64, cover: Cover }
     /// `GitSide::set_approved`.
     SetApproved = "set_approved" -> () { repo: String, seq: u64, approved: Option<Vec<String>>, retry: Option<Retry> }
     /// `GitSide::set_site`.
@@ -127,8 +130,10 @@ messages! {
 
 // What the git canister sends the authority (AuthoritySide).
 messages! {
-    /// `AuthoritySide::charge_push`.
-    ChargePush = "charge_push" -> Result<(), String> { repo: String, bytes: u64 }
+    /// `AuthoritySide::charge_push`. `read`, `payer` and `refused` came in
+    /// 2026-11: a git side from before them sends none, and an authority
+    /// from before them ignores all three.
+    ChargePush = "charge_push" -> Result<(), String> { repo: String, bytes: u64, read: Option<u64>, payer: Option<candid::Principal>, refused: Option<bool> }
     /// Chunk `index` (from 0) of the job outbox item `seq` submits for
     /// `commit` of `repo`, ahead of the `submit_job` that names it; `total`
     /// is the whole body's length. Staging the same chunk again is fine,

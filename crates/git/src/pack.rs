@@ -274,8 +274,85 @@ pub const MAX_OBJECT: u64 = 64 << 20;
 /// the heap `prepare` holds and the work one push can ask for.
 pub const MAX_PACK_INFLATED: u64 = 256 << 20;
 
+/// The most instructions reading one pack may take. A message has 40
+/// billion (an update's limit), and one that runs past them traps: every
+/// change is undone, the charge with it, and the canister has paid for
+/// every instruction. Measured on a local replica (2026-11): a delta's
+/// object costs about 800 cycles a byte to build, hash and deflate, so
+/// one of 64 MiB, which a few hundred bytes of delta on a stored base ask
+/// for, took the whole 40 billion and trapped, uncharged. The read stops
+/// here instead, asked at every entry and every chunk of work
+/// (store::WORK_CHUNK), with room left for the message's work to its
+/// charge: in the git canister the rest of the push runs after the
+/// authority's answer, in a message of its own, and in the one-canister
+/// build after a call to itself that commits the charge.
+pub const MAX_READ_INSTRUCTIONS: u64 = 30_000_000_000;
+
+/// How far a pack's read has come, as `prepare_metered` reports it to its
+/// check at each entry and each chunk of work (store::WORK_CHUNK, the most
+/// bytes of work between two checks): what the pack stores so far (an
+/// object being deflated counted as far as it has come), and the
+/// instructions the read has taken.
+#[derive(Clone, Copy, Debug)]
+pub struct Progress {
+    pub stored_bytes: u64,
+    pub instructions: u64,
+}
+
+/// The read's instructions, by the IC's counter. Natively (tests) a byte
+/// of work counts as one.
+#[cfg(target_arch = "wasm32")]
+fn counter() -> u64 {
+    ic_cdk::api::instruction_counter()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static WORKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn counter() -> u64 {
+    WORKED.with(|w| w.get())
+}
+
+/// A pack's read as it goes: asked at each chunk of work whether it may
+/// go on (`MAX_READ_INSTRUCTIONS`, then the caller's check).
+struct Meter<'a> {
+    start: u64,
+    check: &'a mut dyn FnMut(Progress) -> Result<(), String>,
+}
+
+impl Meter<'_> {
+    fn instructions(&self) -> u64 {
+        counter().saturating_sub(self.start)
+    }
+
+    /// At `bytes` of work (just done, or about to be), with what the pack
+    /// stores so far.
+    fn work(&mut self, bytes: usize, stored_bytes: u64) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        WORKED.with(|w| w.set(w.get() + bytes as u64));
+        #[cfg(target_arch = "wasm32")]
+        let _ = bytes;
+        let instructions = self.instructions();
+        if instructions > MAX_READ_INSTRUCTIONS {
+            return Err(format!("the pack takes more than {MAX_READ_INSTRUCTIONS} instructions to read, more than one message holds; push it in parts"));
+        }
+        let progress = Progress { stored_bytes, instructions };
+        (self.check)(progress)
+    }
+}
+
 /// Apply a git delta (copy/insert instruction stream) to `base`.
 pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, String> {
+    apply_delta_metered(base, delta, &mut |_| Ok(()))
+}
+
+/// `apply_delta`, metered by the bytes of delta it reads and of object it
+/// builds.
+fn apply_delta_metered(base: &[u8], delta: &[u8], work: &mut store::Work) -> Result<Vec<u8>, String> {
+    let mut unmetered = 0usize;
     let (src_size, pos) = parse_delta_size(delta, 0)?;
     if src_size != base.len() as u64 {
         return Err("delta source size mismatch".into());
@@ -289,8 +366,15 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, String> {
     let dst_size = dst_size as usize;
     let mut out = Vec::with_capacity(dst_size);
     while pos < delta.len() {
+        if unmetered >= store::WORK_CHUNK {
+            work(unmetered)?;
+            unmetered = 0;
+        }
         let op = delta[pos];
         pos += 1;
+        // An op is a byte at least, and a copy as many as it builds: a
+        // delta of a million one-byte copies is a million steps.
+        unmetered += 1;
         if op & 0x80 != 0 {
             // Copy from base: bits 0-3 select offset bytes, 4-6 size bytes.
             let mut offset = 0u64;
@@ -315,7 +399,15 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, String> {
             if out.len() + size as usize > dst_size {
                 return Err("delta target size mismatch".into());
             }
-            out.extend_from_slice(base.get(start..end).ok_or("delta copy out of range")?);
+            // A copy is up to 16 MiB: built a chunk at a time.
+            for piece in base.get(start..end).ok_or("delta copy out of range")?.chunks(store::WORK_CHUNK) {
+                if unmetered >= store::WORK_CHUNK {
+                    work(unmetered)?;
+                    unmetered = 0;
+                }
+                out.extend_from_slice(piece);
+                unmetered += piece.len();
+            }
         } else if op != 0 {
             // Insert literal bytes.
             let n = op as usize;
@@ -324,6 +416,7 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, String> {
             }
             out.extend_from_slice(delta.get(pos..pos + n).ok_or("delta insert out of range")?);
             pos += n;
+            unmetered += n;
         } else {
             return Err("delta opcode 0".into());
         }
@@ -331,23 +424,29 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, String> {
     if out.len() != dst_size {
         return Err("delta target size mismatch".into());
     }
+    // What was built since the last chunk, counted.
+    work(unmetered)?;
     Ok(out)
 }
 
 /// Inflate one zlib stream starting at `pos`, which the entry says is
 /// `size` bytes inflated; returns (content, bytes consumed). Nothing is
 /// inflated past the size: a stream that has more is refused there.
-fn inflate_from(data: &[u8], pos: usize, size: u64) -> Result<(Vec<u8>, usize), String> {
+/// A pack entry's zlib stream at `pos`, inflated to the `size` its header
+/// declares, metered; and the bytes of `data` it took.
+fn inflate_entry(data: &[u8], pos: usize, size: u64, work: &mut store::Work) -> Result<(Vec<u8>, usize), String> {
     if size > MAX_OBJECT {
         return Err(format!("pack entry of {size} bytes; the most is {MAX_OBJECT}"));
     }
-    let mut decoder = flate2::read::ZlibDecoder::new(data.get(pos..).ok_or("truncated pack entry")?);
-    let mut out = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(&mut decoder, size + 1), &mut out).map_err(|e| format!("pack zlib: {e}"))?;
+    let zlib = data.get(pos..).ok_or("truncated pack entry")?;
+    let (out, consumed) = store::inflate_metered(zlib, size, work).map_err(|e| match e.starts_with("more than") {
+        true => "entry size mismatch".to_string(),
+        false => format!("pack {e}"),
+    })?;
     if out.len() as u64 != size {
         return Err("entry size mismatch".into());
     }
-    Ok((out, decoder.total_in() as usize))
+    Ok((out, consumed))
 }
 
 /// A received pack with its deltas resolved and nothing stored yet: every
@@ -360,6 +459,7 @@ pub struct Prepared {
     /// earlier entry already has.
     objects: Vec<(Oid, Option<Vec<u8>>)>,
     stored_bytes: u64,
+    instructions: u64,
 }
 
 impl Prepared {
@@ -367,6 +467,11 @@ impl Prepared {
     /// that the store does not have.
     pub fn stored_bytes(&self) -> u64 {
         self.stored_bytes
+    }
+
+    /// What reading the pack took, in instructions.
+    pub fn instructions(&self) -> u64 {
+        self.instructions
     }
 
     /// Store every object. Returns the oids in pack order.
@@ -394,6 +499,18 @@ impl Prepared {
 /// the pack are read back from what was prepared, a thin pack's from the
 /// store). Stores nothing.
 pub fn prepare(data: &[u8]) -> Result<Prepared, String> {
+    prepare_metered(data, &mut |_| Ok(())).map_err(|(e, _)| e)
+}
+
+/// `prepare`, asking `check` before each chunk of work whether to go on,
+/// with how far the read has come. A refusal comes with the instructions
+/// the read took.
+pub fn prepare_metered(data: &[u8], check: &mut dyn FnMut(Progress) -> Result<(), String>) -> Result<Prepared, (String, u64)> {
+    let mut meter = Meter { start: counter(), check };
+    read_pack(data, &mut meter).map_err(|e| (e, meter.instructions()))
+}
+
+fn read_pack(data: &[u8], meter: &mut Meter) -> Result<Prepared, String> {
     if data.len() < 32 || &data[..4] != b"PACK" {
         return Err("bad pack header".into());
     }
@@ -420,15 +537,23 @@ pub fn prepare(data: &[u8]) -> Result<Prepared, String> {
     let mut by_offset: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     let mut held: std::collections::BTreeMap<Oid, usize> = std::collections::BTreeMap::new();
     let mut objects: Vec<(Oid, Option<Vec<u8>>)> = Vec::with_capacity(count as usize);
-    let (mut inflated, mut stored_bytes) = (0u64, 0u64);
+    let mut inflated = 0u64;
+    let stored_bytes = std::cell::Cell::new(0u64);
+    // What the object being deflated comes to so far.
+    let storing = std::cell::Cell::new(0u64);
+    let mut work = |n: usize| meter.work(n, stored_bytes.get() + storing.get());
 
     for _ in 0..count {
+        // Asked at every entry, whatever it holds: an empty one inflates
+        // nothing, and a pack of a few hundred thousand of them is work all
+        // the same.
+        work(0)?;
         let entry_start = pos;
         let (type_code, size, p) = parse_entry_header(data, pos)?;
         pos = p;
         let (object_type, content, zlib) = match type_code {
             1..=4 => {
-                let (content, consumed) = inflate_from(data, pos, size)?;
+                let (content, consumed) = inflate_entry(data, pos, size, &mut work)?;
                 // The wire zlib stream is exactly what the store persists;
                 // reuse it instead of re-deflating the content.
                 let zlib = data.get(pos..pos + consumed).ok_or("truncated pack entry")?;
@@ -450,14 +575,16 @@ pub fn prepare(data: &[u8]) -> Result<Prepared, String> {
                     pos += 20;
                     oid
                 };
-                let (delta, consumed) = inflate_from(data, pos, size)?;
+                let (delta, consumed) = inflate_entry(data, pos, size, &mut work)?;
                 pos += consumed;
-                let held_base = held.get(&base_oid).and_then(|i| objects[*i].1.as_deref()).map(store::parse_stored);
-                let (base_type, base) = held_base
-                    .or_else(|| store::get_object_parsed(&base_oid))
-                    .ok_or_else(|| format!("delta base {} missing", store::oid_hex(&base_oid)))?;
+                let held_base = held.get(&base_oid).and_then(|i| objects[*i].1.as_deref());
+                let (base_type, base) = match held_base {
+                    Some(value) => store::parse_stored_metered(value, &mut work)?,
+                    None => store::get_object_parsed_metered(&base_oid, &mut work)
+                        .ok_or_else(|| format!("delta base {} missing", store::oid_hex(&base_oid)))??,
+                };
                 inflated += base.len() as u64;
-                (base_type, apply_delta(&base, &delta)?, None)
+                (base_type, apply_delta_metered(&base, &delta, &mut work)?, None)
             }
             t => return Err(format!("unsupported pack entry type {t}")),
         };
@@ -465,15 +592,15 @@ pub fn prepare(data: &[u8]) -> Result<Prepared, String> {
         if inflated > MAX_PACK_INFLATED {
             return Err(format!("the pack's objects and delta bases come to more than {MAX_PACK_INFLATED} bytes inflated; push it in parts"));
         }
-        let oid = store::oid_of(object_type, &content);
+        let oid = store::oid_of_metered(object_type, &content, &mut work)?;
         let value = if held.contains_key(&oid) || store::has_object(&oid) {
             None
         } else {
             let value = match zlib {
                 Some(zlib) => store::stored_value_zlib(object_type, content.len(), zlib),
-                None => store::stored_value(object_type, &content),
+                None => store::stored_value_metered(object_type, &content, &mut work, &storing)?,
             };
-            stored_bytes += value.len() as u64;
+            stored_bytes.set(stored_bytes.get() + value.len() as u64);
             held.insert(oid, objects.len());
             Some(value)
         };
@@ -483,7 +610,12 @@ pub fn prepare(data: &[u8]) -> Result<Prepared, String> {
     if pos != content_end {
         return Err("pack length mismatch".into());
     }
-    Ok(Prepared { objects, stored_bytes })
+    drop(work);
+    Ok(Prepared {
+        objects,
+        stored_bytes: stored_bytes.get(),
+        instructions: meter.instructions(),
+    })
 }
 
 /// `prepare` and store, for a pack nobody is charged for.
@@ -601,9 +733,112 @@ pub fn next_chunk(token: &StreamingCallbackToken) -> Result<StreamingCallbackHtt
     })
 }
 
+/// For tests across crates: a pack of under a hundred bytes that stores
+/// some 480 KB, a delta copying a base of 60 KB of noise (stored here,
+/// and returned) eight times over.
+#[cfg(any(test, feature = "testing"))]
+pub fn small_pack_large_store_for_tests() -> (Oid, Vec<u8>) {
+    let mut noise = Vec::with_capacity(60_020);
+    let mut block: [u8; 20] = Sha1::digest(b"for tests").into();
+    while noise.len() < 60_000 {
+        noise.extend_from_slice(&block);
+        block = Sha1::digest(block).into();
+    }
+    noise.truncate(60_000);
+    let base = store::put_object(ObjectType::Blob, &noise);
+    // Sizes 60000 and 480000 as varints, then eight copies of the base.
+    let mut delta = vec![0xE0, 0xD4, 0x03, 0x80, 0xA6, 0x1D];
+    for _ in 0..8 {
+        delta.extend_from_slice(&[0b1011_0000, 0x60, 0xEA]);
+    }
+    let mut pack = Vec::new();
+    pack.extend_from_slice(b"PACK");
+    pack.extend_from_slice(&2u32.to_be_bytes());
+    pack.extend_from_slice(&1u32.to_be_bytes());
+    push_entry_header(&mut pack, REF_DELTA, delta.len() as u64);
+    pack.extend_from_slice(base.as_slice());
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut enc, &delta).unwrap();
+    pack.extend_from_slice(&enc.finish().unwrap());
+    let digest: [u8; 20] = Sha1::digest(&pack).into();
+    pack.extend_from_slice(&digest);
+    (base, pack)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_test_pack_stores_more_than_it_carries() {
+        let (_, pack) = small_pack_large_store_for_tests();
+        assert!(pack.len() < 100, "{}", pack.len());
+        assert!(prepare(&pack).unwrap().stored_bytes() > 400_000);
+    }
+
+    /// A pack's read is asked about at each entry and chunk of its work,
+    /// with what it stores so far and has spent, and stops where its check
+    /// says, with what it spent: a small pack that builds a large object
+    /// is the base read again, the object built, hashed and deflated, and
+    /// what is being deflated counts as far as it has come.
+    #[test]
+    fn a_read_goes_only_as_far_as_its_check_lets_it() {
+        let (_, pack) = small_pack_large_store_for_tests();
+        let mut seen = Vec::new();
+        let prepared = prepare_metered(&pack, &mut |p| {
+            seen.push(p);
+            Ok(())
+        })
+        .unwrap();
+        let made = prepared.stored_bytes();
+        assert!(prepared.instructions() > 3 * 480_000 && prepared.instructions() < 4 * 480_000, "{}", prepared.instructions());
+        assert!(seen.windows(2).all(|w| w[0].instructions <= w[1].instructions));
+        let storing: Vec<u64> = seen.iter().map(|p| p.stored_bytes).collect();
+        assert!(storing.windows(2).all(|w| w[0] <= w[1]) && storing.last().is_some_and(|s| *s > made / 2), "{storing:?}");
+        // Stopped part way: nothing comes of it but what it spent.
+        let (e, spent) = prepare_metered(&pack, &mut |p| match p.instructions > 1_000_000 {
+            true => Err("enough".into()),
+            false => Ok(()),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(e, "enough");
+        assert!(spent > 1_000_000 && spent <= 1_000_000 + store::WORK_CHUNK as u64, "{spent}: past the line by a chunk at most");
+        assert!(made > 400_000);
+    }
+
+    /// An empty entry inflates nothing, and is asked about all the same:
+    /// a pack of a few hundred thousand of them is work by its entries.
+    #[test]
+    fn every_entry_is_asked_about() {
+        let empty = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default()).finish().unwrap();
+        let n = 1000u32;
+        let mut pack = b"PACK".to_vec();
+        pack.extend_from_slice(&2u32.to_be_bytes());
+        pack.extend_from_slice(&n.to_be_bytes());
+        for _ in 0..n {
+            push_entry_header(&mut pack, ObjectType::Blob as u8, 0);
+            pack.extend_from_slice(&empty);
+        }
+        let digest: [u8; 20] = Sha1::digest(&pack).into();
+        pack.extend_from_slice(&digest);
+        let mut asked = 0usize;
+        prepare_metered(&pack, &mut |_| {
+            asked += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(asked >= n as usize, "{asked}");
+        let mut left = 10;
+        let refused = prepare_metered(&pack, &mut |_| match left {
+            0 => Err("enough".into()),
+            _ => {
+                left -= 1;
+                Ok(())
+            }
+        });
+        assert_eq!(refused.err().map(|(e, _)| e).as_deref(), Some("enough"));
+    }
 
     #[test]
     fn entry_header_varint() {
