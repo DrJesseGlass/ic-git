@@ -1146,7 +1146,8 @@ mod tests {
     }
 
     /// A token revoked while frozen starts the digest again, whether it
-    /// was finished or halfway: it is of the records as they are now.
+    /// was finished or halfway: it is of the records as they are now (a
+    /// revoked token's is kept a while, ended: tokens::LATELY_NS).
     #[test]
     fn a_revoke_while_frozen_starts_the_digest_again() {
         seed();
@@ -1156,7 +1157,7 @@ mod tests {
         assert!(tokens::revoke("tok-mover"));
         assert_eq!(digest(), None, "a finished digest is forgotten");
         let after = digest_step_with(usize::MAX).unwrap();
-        assert_eq!(after.records, before.records - 1);
+        assert_eq!(after.records, before.records);
         assert_ne!(after.sha256, before.sha256);
         // Halfway: a step, a revoke, then the rest.
         kv::remove(DIGEST_KEY);

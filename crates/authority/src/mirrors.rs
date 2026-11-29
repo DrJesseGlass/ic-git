@@ -14,12 +14,25 @@
 //! a retry carries what the mirror should hold now, and the git side
 //! ignores a write older than the newest it holds.
 //!
+//! One mirror is a payer's, not a repo's (2026-11, audit item 5): what
+//! each repo owner's balance covers (`Cover`), by which the git side
+//! refuses a push nobody would pay for before it pays to take it in. A
+//! balance changes in flows that await no flush (a deposit, a refund, the
+//! rent timer, a charge the git side is waiting on), so marking a cover
+//! arms the retry at once, and the timer writes it; a repo's flush writes
+//! its payer's marked cover first, so a push policy naming a payer finds
+//! the git side knowing what the payer covers. Its own counter per payer
+//! numbers the writes. An unanswered cover holds back no repo's writes:
+//! until it lands, the git side refuses the payer's pushes, which is the
+//! safe way to be behind.
+//!
 //! The approved set's write carries one more thing (phase 3, step 9): a
 //! ballot asks the git side, which follows the approvals once it has the
 //! write, to submit the served commit's job even when nothing moved
 //! (`mark_ballot`). The ask stays with the mark until the git side has
 //! taken a write that carried it.
 
+use candid::Principal;
 use ic_git_types::git_side::Retry;
 use ic_git_types::side::Reply;
 use serde::{Deserialize, Serialize};
@@ -63,6 +76,16 @@ fn pending_key(repo: &str) -> String {
 }
 
 const PENDING_PREFIX: &str = "mirrors:pending:";
+
+fn cover_seq_key(payer: &Principal) -> String {
+    format!("mirrors:cover-seq:{payer}")
+}
+
+const COVER_PENDING_PREFIX: &str = "mirrors:cover-pending:";
+
+fn cover_pending_key(payer: &Principal) -> String {
+    format!("{COVER_PENDING_PREFIX}{payer}")
+}
 
 /// A repo's marks: for each mirror, the sequence number current when it was
 /// last marked, so a flush can tell whether the state it sent was the
@@ -153,6 +176,93 @@ pub fn mark_ballot(repo: &str) {
     save(repo, &p);
 }
 
+/// Record that a payer's cover no longer matches this side, and arm the
+/// retry to write it: the flows that change a balance await no flush.
+pub fn mark_cover(payer: &Principal) {
+    let seq: u64 = crate::kv::get_json(&cover_seq_key(payer)).unwrap_or(0);
+    crate::kv::set_json(&cover_pending_key(payer), &seq);
+    arm_retry(std::time::Duration::ZERO);
+}
+
+/// Every payer with a marked cover.
+pub fn covers_pending() -> Vec<Principal> {
+    crate::kv::keys_with_prefix(COVER_PENDING_PREFIX)
+        .into_iter()
+        .filter_map(|k| Principal::from_text(&k[COVER_PENDING_PREFIX.len()..]).ok())
+        .collect()
+}
+
+/// Write a payer's marked cover, as `flush` writes a repo's mirrors: the
+/// whole cover now under a fresh number, the mark cleared once taken
+/// unless it was marked again meanwhile. `false` when the write was not
+/// answered: the mark stays, and the retry is armed.
+pub async fn flush_cover(payer: &Principal) -> bool {
+    let Some(marked) = crate::kv::get_json::<u64>(&cover_pending_key(payer)) else {
+        return true;
+    };
+    let seq: u64 = crate::kv::get_json(&cover_seq_key(payer)).unwrap_or(0) + 1;
+    crate::kv::set_json(&cover_seq_key(payer), &seq);
+    match crate::to_git::set_cover(*payer, seq, crate::tenancy::cover_of(payer)).await {
+        Ok(()) => {
+            if crate::kv::get_json::<u64>(&cover_pending_key(payer)) == Some(marked) {
+                crate::kv::remove(&cover_pending_key(payer));
+            }
+            first_cover_answered();
+            true
+        }
+        Err(_) => {
+            arm_retry(std::time::Duration::from_secs(RETRY_SECS));
+            false
+        }
+    }
+}
+
+/// Mark the cover of every repo's payer: a price change moves them all,
+/// and the cut and the first upgrade with covers write them all.
+pub fn mark_all_covers() {
+    for payer in crate::tenancy::payers() {
+        mark_cover(&payer);
+    }
+}
+
+/// The first post_upgrade of a build with covers: the git side holds no
+/// cover, so every payer's cover is marked, once. A build that has run it
+/// skips it. The push policies, which name the payers, are marked when
+/// the git side first answers a cover (`first_cover_answered`).
+pub fn mark_covers_once() {
+    const DONE: &str = "mirrors:covers-written";
+    if crate::kv::get_bytes(DONE).is_some() {
+        return;
+    }
+    mark_all_covers();
+    crate::kv::set_json(DONE, &true);
+}
+
+const COVERS_ANSWERED: &str = "mirrors:covers-answered";
+
+/// Whether the git side has answered a cover: it is a build that knows
+/// payers (`first_cover_answered`).
+pub fn covers_answered() -> bool {
+    crate::kv::get_bytes(COVERS_ANSWERED).is_some()
+}
+
+/// The git side answered a cover for the first time: it is a build that
+/// knows payers, so every push policy is marked, once, and written with
+/// its payer. Until then a policy written was taken by a git canister
+/// from before covers, which keeps none of a payer (the authority
+/// upgraded first), and once the git canister is upgraded nothing else
+/// would write it again until the repo's writers change.
+fn first_cover_answered() {
+    if covers_answered() {
+        return;
+    }
+    crate::kv::set_json(COVERS_ANSWERED, &true);
+    for repo in crate::records::repo_meta_names() {
+        mark(&repo, Mirror::PushPolicy);
+    }
+    arm_retry(std::time::Duration::ZERO);
+}
+
 /// Which of a repo's mirrors are marked.
 pub fn pending(repo: &str) -> Vec<Mirror> {
     let p = load(repo);
@@ -202,6 +312,14 @@ async fn send(repo: &str, m: Mirror, seq: u64, retry: bool) -> Reply<()> {
 /// would follow it under the configs it held, and the deploy it should
 /// have submitted would be lost).
 pub async fn flush(repo: &str) {
+    // The payer's cover first, so the push policy naming them finds the
+    // git side knowing what they cover. Unanswered, it holds back none of
+    // the repo's own writes: the git side refuses the payer's pushes
+    // until it has a cover, and a git canister from before covers has no
+    // such method, and must not stop the writes it does take.
+    if let Some(payer) = crate::tenancy::payer_of(repo) {
+        flush_cover(&payer).await;
+    }
     for m in ALL {
         let sent = load(repo);
         let Some(marked) = sent.marked(m) else { continue };
@@ -222,11 +340,26 @@ pub async fn flush(repo: &str) {
     }
 }
 
-/// Flush every repo with a marked mirror: the retry, and post_upgrade's
-/// catch-up.
+/// Flush every marked cover, then every repo with a marked mirror: the
+/// retry, and post_upgrade's catch-up.
 pub async fn flush_all() {
+    // One unanswered cover stops the covers, not the repos' mirrors: a
+    // retry then costs one call, not one a payer.
+    for payer in covers_pending() {
+        if !flush_cover(&payer).await {
+            break;
+        }
+    }
     for repo in repos_pending() {
         flush(&repo).await;
+    }
+}
+
+/// Arm the retry when anything is marked, for a flow that marks mirrors
+/// and awaits no flush (the rent timer, an operator change).
+pub fn flush_soon() {
+    if !repos_pending().is_empty() || !covers_pending().is_empty() {
+        arm_retry(std::time::Duration::ZERO);
     }
 }
 
@@ -261,6 +394,7 @@ pub fn mark_all() {
             mark(&repo, m);
         }
     }
+    mark_all_covers();
 }
 
 /// For post_upgrade: timers do not survive an upgrade, so the marked
@@ -270,13 +404,11 @@ pub fn mark_all() {
 /// the upgrade would trap; and any tenant can keep a mark pending (a
 /// ballot or a writer changed while the last write is out keeps it), so
 /// they could block every install. The combined canister loses nothing
-/// by the wait: its git side answers at once and never fails, so a mark
-/// there is cleared in the message that made it, and none is left for an
-/// upgrade to find.
+/// by the wait: its git side answers at once and never fails, so a
+/// repo's mark there is cleared in the message that made it; a cover's
+/// waits for the timer there too.
 pub fn resume() {
-    if !repos_pending().is_empty() {
-        arm_retry(std::time::Duration::ZERO);
-    }
+    flush_soon();
 }
 
 #[cfg(not(any(test, feature = "testing")))]

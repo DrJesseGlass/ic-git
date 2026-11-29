@@ -40,6 +40,9 @@ fn init() {
     tenancy::arm_rent_timer();
     refill::arm_timer();
     feed::arm_governor_timer();
+    // A new canister has no mirror to bring up to covers: none is marked
+    // at its first upgrade (mirrors::mark_covers_once).
+    mirrors::mark_covers_once();
 }
 
 #[ic_cdk::pre_upgrade]
@@ -60,6 +63,9 @@ fn post_upgrade() {
     tenancy::arm_rent_timer();
     refill::arm_timer();
     feed::arm_governor_timer();
+    // The first upgrade to a build with covers marks every payer's, and
+    // every push policy, which now names its payer (mirrors.rs).
+    mirrors::mark_covers_once();
     // What this side has not yet told the git canister: the mirrors marked
     // before the upgrade. They survive in stable memory; their timer does
     // not.
@@ -178,7 +184,7 @@ fn answered<T>(reply: Reply<T>) -> T {
 /// read. `Err` refuses the push.
 #[ic_cdk::update(guard = "from_git")]
 async fn charge_push(m: wire::ChargePush) -> Result<(), String> {
-    answered(for_git::Authority.charge_push(&m.repo, m.bytes).await)
+    answered(for_git::Authority.charge_push(&m.repo, ic_git_types::authority_side::PushCharge::from_wire(&m)).await)
 }
 
 /// A chunk of a job ahead of the `submit_job` that names it; `Err` is the
@@ -362,7 +368,10 @@ fn authorize(principal: candid::Principal) -> Result<(), String> {
     if principal == candid::Principal::anonymous() {
         return Err("refusing to authorize the anonymous principal".to_string());
     }
-    auth::add_principal(principal)
+    auth::add_principal(principal)?;
+    // Their repos pay nothing from now on (tenancy::operator_changed).
+    tenancy::operator_changed(&principal);
+    Ok(())
 }
 
 /// Refuses to empty the list: an allowlist with no members would leave the
@@ -376,7 +385,9 @@ fn deauthorize(principal: candid::Principal) -> Result<(), String> {
     if current.len() == 1 {
         return Err("refusing to remove the last authorized principal".to_string());
     }
-    auth::remove_principal(principal).map(|_| ())
+    auth::remove_principal(principal)?;
+    tenancy::operator_changed(&principal);
+    Ok(())
 }
 
 /// Public, like the controller list is: who may operate this canister is part
@@ -714,6 +725,8 @@ fn get_pricing() -> tenancy::Pricing {
 fn set_pricing(p: tenancy::Pricing) -> Result<(), String> {
     tenancy::check_pricing(&p)?;
     tenancy::set_pricing(p);
+    // What every payer covers is priced in it (mirrors::mark_cover).
+    mirrors::mark_all_covers();
     Ok(())
 }
 

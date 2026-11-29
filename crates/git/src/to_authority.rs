@@ -51,10 +51,19 @@ macro_rules! via {
     }};
 }
 
-/// Charge the repo's owner for a push of `bytes`. The callee's `Err`
-/// refuses the push.
-pub async fn charge_push(repo: &str, bytes: u64) -> Reply<Result<(), String>> {
-    via!(charge_push(repo, bytes))
+/// Charge the repo's owner for a push, `charged`, or for one `refused`
+/// once taken in (`PushCharge`). The callee's `Err` refuses the push. The
+/// authority hears who this side counts the charge to, `payer` (the
+/// push's hold's, mirror::Hold::payer), counts the fee as theirs too, and
+/// writes the policy again if that is not who pays.
+pub async fn charge_push(repo: &str, charged: crate::mirror::Charged, refused: bool, payer: Option<candid::Principal>) -> Reply<Result<(), String>> {
+    let charge = ic_git_types::authority_side::PushCharge {
+        bytes: charged.bytes,
+        read: charged.read,
+        payer,
+        refused,
+    };
+    via!(charge_push(repo, charge))
 }
 
 /// Hand the authority a commit's deploy job (outbox item `seq`). Its

@@ -87,7 +87,13 @@ the old one. Nor can anyone read what the two hold: `canister_status`
 answers controllers alone and they have none. The code from 2026-11 has
 a public `cycle_balance` for that, which reaches them the same way.
 Anyone can add cycles to either (`dfx canister deposit-cycles`), seen
-or not.
+or not. What can be seen of the two is whether they answer: one out of
+cycles freezes and answers nothing, and is uninstalled once what it holds
+runs out, which takes every upgrade of the canister it governs with it.
+So the six-hourly watch (`tools/check-module-hash.sh`) asks each
+governor's `info` query, and fails, naming the deposit, when a governor
+is frozen; it reads `cycle_balance` too, which the two in place do not
+have.
 
 ## Following it
 

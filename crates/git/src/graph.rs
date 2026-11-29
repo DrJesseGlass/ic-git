@@ -240,13 +240,9 @@ pub fn commit_of(repo: &str, oid: &Oid, cap: usize) -> bool {
         }
         // An annotated tag is followed to what it names; anything else
         // that is no commit ends there.
-        match store::get_object_parsed(&at) {
-            Some((ObjectType::Commit, content)) => {
-                if let Ok(refs) = object::commit_refs(&content) {
-                    queue.extend(refs.parents);
-                }
-            }
-            Some((ObjectType::Tag, content)) => queue.extend(object::tag_target(&content).ok()),
+        match store::get_object_stored(&at) {
+            Some(s) if s.object_type == ObjectType::Commit => queue.extend(s.parents().unwrap_or_default()),
+            Some(s) if s.object_type == ObjectType::Tag => queue.extend(object::tag_target(&s.content()).ok()),
             _ => {}
         }
     }
@@ -257,8 +253,11 @@ pub fn commit_of(repo: &str, oid: &Oid, cap: usize) -> bool {
 /// branch's own history runs along, which is where the served commit is
 /// looked for (site.rs) and what `standings` measures a depth on.
 pub fn first_parents(tip: Oid) -> impl Iterator<Item = Oid> {
-    std::iter::successors(Some(tip), |c| match store::get_object_parsed(c) {
-        Some((ObjectType::Commit, body)) => object::commit_refs(&body).ok().and_then(|r| r.parents.first().copied()),
+    // Each commit's parents are read off its first lines (StoredObject::
+    // parents): a walk run after a push is charged must not inflate every
+    // message it passes.
+    std::iter::successors(Some(tip), |c| match store::get_object_stored(c) {
+        Some(s) if s.object_type == ObjectType::Commit => s.parents().and_then(|p| p.first().copied()),
         _ => None,
     })
 }
@@ -285,8 +284,8 @@ pub fn leads_to(from: Oid, to: &std::collections::BTreeSet<Oid>, budget: &mut us
         }
         *budget -= 1;
         if let Some(stored) = store::get_object_stored(&at).filter(|s| s.object_type == ObjectType::Commit) {
-            if let Ok(refs) = object::commit_refs(&stored.content()) {
-                queue.extend(refs.parents);
+            if let Some(parents) = stored.parents() {
+                queue.extend(parents);
             }
         }
     }
@@ -346,14 +345,12 @@ pub fn standings(repo: &str, keys: &[String]) -> Vec<Standing> {
         if !seen.insert(at) {
             continue;
         }
-        match store::get_object_parsed(&at) {
-            Some((ObjectType::Commit, content)) => {
+        match store::get_object_stored(&at) {
+            Some(s) if s.object_type == ObjectType::Commit => {
                 place(&at, Standing::Held, &mut left, &mut out);
-                if let Ok(refs) = object::commit_refs(&content) {
-                    queue.extend(refs.parents);
-                }
+                queue.extend(s.parents().unwrap_or_default());
             }
-            Some((ObjectType::Tag, content)) => queue.extend(object::tag_target(&content).ok()),
+            Some(s) if s.object_type == ObjectType::Tag => queue.extend(object::tag_target(&s.content()).ok()),
             _ => {}
         }
     }

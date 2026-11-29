@@ -11,7 +11,7 @@
 use candid::Principal;
 use ic_git_common::call::Canister;
 use ic_git_common::peer::Peer;
-use ic_git_types::git_side::{Attested, DeployConfigs, GitSide, PushPolicy, RecordKind, Release, Retry, Standing};
+use ic_git_types::git_side::{Attested, Cover, DeployConfigs, GitSide, PushPolicy, RecordKind, Release, Retry, Standing};
 use ic_git_types::oid::Oid;
 use ic_git_types::side::{Fut, Reply};
 use ic_git_types::wire::{self, send, Staged, Transport};
@@ -137,6 +137,10 @@ impl<T: Transport> GitSide for Git<T> {
         Box::pin(send(&self.transport, wire::SetPushPolicy { repo: repo.into(), seq, policy }))
     }
 
+    fn set_cover<'a>(&'a self, payer: Principal, seq: u64, cover: Cover) -> Fut<'a, Reply<()>> {
+        Box::pin(send(&self.transport, wire::SetCover { payer, seq, cover }))
+    }
+
     fn set_approved<'a>(&'a self, repo: &'a str, seq: u64, approved: Option<Vec<String>>, retry: Option<Retry>) -> Fut<'a, Reply<()>> {
         Box::pin(send(&self.transport, wire::SetApproved { repo: repo.into(), seq, approved, retry }))
     }
@@ -219,7 +223,7 @@ mod tests {
     use futures::executor::block_on;
     use ic_git_git::for_authority;
     use ic_git_git::store;
-    use ic_git_types::authority_side::{AuthoritySide, Event};
+    use ic_git_types::authority_side::{AuthoritySide, Event, PushCharge};
     use ic_git_types::deploy::{DeployConfig, Job};
     use ic_git_types::oid::parse_oid;
     use ic_git_types::side::Failure;
@@ -337,6 +341,10 @@ mod tests {
                 let m: wire::SetPushPolicy = dec(arg);
                 enc(GIT.set_push_policy(&m.repo, m.seq, m.policy).await.unwrap())
             }
+            m if m == wire::SetCover::METHOD => {
+                let m: wire::SetCover = dec(arg);
+                enc(GIT.set_cover(m.payer, m.seq, m.cover).await.unwrap())
+            }
             m if m == wire::SetApproved::METHOD => {
                 let m: wire::SetApproved = dec(arg);
                 enc(GIT.set_approved(&m.repo, m.seq, m.approved, m.retry).await.unwrap())
@@ -387,7 +395,7 @@ mod tests {
         match method {
             m if m == wire::ChargePush::METHOD => {
                 let m: wire::ChargePush = dec(arg);
-                enc(for_git::Authority.charge_push(&m.repo, m.bytes).await.unwrap())
+                enc(for_git::Authority.charge_push(&m.repo, PushCharge::from_wire(&m)).await.unwrap())
             }
             m if m == wire::StageJob::METHOD => {
                 let m: wire::StageJob = dec(arg);
@@ -505,6 +513,7 @@ mod tests {
         let policy = PushPolicy {
             writers: vec![writer],
             require_signed_push: true,
+            payer: None,
         };
         assert_eq!(block_on(git.set_push_policy(name, 1, policy)), Ok(()));
         assert!(ic_git_git::mirror::may_write(name, &writer, false).is_ok());
@@ -671,7 +680,8 @@ mod tests {
         assert!(st.is_none(), "nothing refused yet");
 
         // The other two calls cross too.
-        assert_eq!(block_on(authority.charge_push(name, 10)), Ok(Ok(())), "an ownerless repo pays nothing");
+        let charge = PushCharge { bytes: 10, ..PushCharge::default() };
+        assert_eq!(block_on(authority.charge_push(name, charge)), Ok(Ok(())), "an ownerless repo pays nothing");
         let event = Event::Pushed {
             repo: name.into(),
             branch: "refs/heads/main".into(),

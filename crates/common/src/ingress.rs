@@ -76,7 +76,8 @@ pub enum Rule {
     Consent,
     /// `http_request_update`, from anyone and of any size as far as this
     /// goes: the canister reads the request itself, and takes it only
-    /// with a push token (`http_request_less_body`).
+    /// with a push token, for a push its payer covers
+    /// (`http_request_less_body`).
     Push,
 }
 
@@ -111,6 +112,14 @@ pub fn decide(method: &str, rule: Option<Rule>, caller: &Principal, operator: bo
 
 /// Does the side ask its own state about the caller, once `decide` has
 /// taken the message? Not of an operator, who is refused nothing.
+/// Whether a message's caller came through an ingress filter: anyone but
+/// a canister (an opaque principal), whose calls no filter sees, and which
+/// cost the callee no ingress. A user's call and the gateway's (anonymous)
+/// did.
+pub fn taken_in(caller: &Principal) -> bool {
+    caller.as_slice().last() != Some(&0x01)
+}
+
 pub fn asks_standing(rule: Option<Rule>, operator: bool) -> bool {
     !operator && matches!(rule, Some(Rule::SignedIn | Rule::Member))
 }
@@ -176,15 +185,17 @@ fn did_methods(did: &str) -> Vec<(String, bool)> {
 
 /// The request of an `http_request_update` argument without its body,
 /// which is left where it is: a push is up to 2 MiB of pack, and the
-/// filter has a small budget and reads only the route and the token.
-pub fn http_request_less_body(arg: &[u8]) -> Result<HttpRequest, String> {
+/// filter has a small budget and reads only the route, the token, and how
+/// many bytes the body has, which is what a push is charged by.
+pub fn http_request_less_body(arg: &[u8]) -> Result<(HttpRequest, u64), String> {
     let head: Head = candid::decode_one(arg).map_err(|e| format!("http_request_update: not an HTTP request ({e})"))?;
-    Ok(HttpRequest {
+    let req = HttpRequest {
         method: head.method,
         url: head.url,
         headers: head.headers,
         body: Vec::new(),
-    })
+    };
+    Ok((req, head.body.0 as u64))
 }
 
 /// The gateway's request record, its body unread.
@@ -198,8 +209,8 @@ struct Head {
 }
 
 /// A `vec nat8` stepped over in one move, not copied or walked byte by
-/// byte.
-struct Unread;
+/// byte: only its length is kept.
+struct Unread(usize);
 
 impl candid::CandidType for Unread {
     fn _ty() -> candid::types::Type {
@@ -218,8 +229,8 @@ impl<'de> serde::Deserialize<'de> for Unread {
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("a blob")
             }
-            fn visit_bytes<E>(self, _: &[u8]) -> Result<Unread, E> {
-                Ok(Unread)
+            fn visit_bytes<E>(self, bytes: &[u8]) -> Result<Unread, E> {
+                Ok(Unread(bytes.len()))
             }
         }
         d.deserialize_bytes(Skip)
@@ -228,6 +239,15 @@ impl<'de> serde::Deserialize<'de> for Unread {
 
 #[cfg(test)]
 mod tests {
+    /// Only a canister's call came through no filter.
+    #[test]
+    fn a_canister_s_call_was_not_taken_in() {
+        let canister = Principal::from_text("ryjl3-tyaaa-aaaaa-aaaba-cai").unwrap();
+        let user = Principal::self_authenticating([7u8; 44]);
+        assert!(!super::taken_in(&canister));
+        assert!(super::taken_in(&Principal::anonymous()) && super::taken_in(&user));
+    }
+
     use super::*;
 
     fn user() -> Principal {
@@ -345,10 +365,11 @@ mod tests {
             certificate_version: Some(2),
         };
         let arg = candid::encode_one(&sent).unwrap();
-        let req = http_request_less_body(&arg).unwrap();
+        let (req, body_len) = http_request_less_body(&arg).unwrap();
         assert_eq!((req.method.as_str(), req.url.as_str()), ("POST", "/r.git/git-receive-pack"));
         assert_eq!(req.headers, sent.headers);
         assert!(req.body.is_empty());
+        assert_eq!(body_len, 2_000_000);
         // The canister's own type reads the same bytes.
         let whole: HttpRequest = candid::decode_one(&arg).unwrap();
         assert_eq!(whole.body.len(), 2_000_000);

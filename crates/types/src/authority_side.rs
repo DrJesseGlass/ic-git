@@ -19,7 +19,7 @@
 
 use crate::deploy::Job;
 use crate::side::{Fut, Reply};
-use candid::CandidType;
+use candid::{CandidType, Principal};
 use serde::Deserialize;
 
 /// A record the authority broadcast: the transaction's hash, which is what
@@ -27,6 +27,35 @@ use serde::Deserialize;
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq)]
 pub struct Published {
     pub tx_hash: String,
+}
+
+/// A push to charge (`AuthoritySide::charge_push`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PushCharge {
+    /// The bytes it is charged for: what it stores, or for a push refused
+    /// its request's.
+    pub bytes: u64,
+    /// What reading its pack took, in cycles (`Cover::charge`).
+    pub read: u64,
+    /// Who the git side's push policy names as paying (2026-11).
+    pub payer: Option<Principal>,
+    /// It was refused once taken in (2026-11): it stores nothing, and is
+    /// charged what its payer's balance holds, up to its fee, rather than
+    /// refused for want of it. This canister paid to take it in and read it.
+    pub refused: bool,
+}
+
+impl PushCharge {
+    /// As a `ChargePush` carries it: one from a git side before 2026-11
+    /// read nothing, names nobody, and is never a refusal.
+    pub fn from_wire(m: &crate::wire::ChargePush) -> PushCharge {
+        PushCharge {
+            bytes: m.bytes,
+            read: m.read.unwrap_or(0),
+            payer: m.payer,
+            refused: m.refused.unwrap_or(false),
+        }
+    }
 }
 
 /// Something that happened on the git side and the authority's feed tells
@@ -43,9 +72,12 @@ pub enum Event {
 }
 
 pub trait AuthoritySide {
-    /// Charge the repo's owner for a push of `bytes`, before the pack is
-    /// read. The callee's `Err` refuses the push.
-    fn charge_push<'a>(&'a self, repo: &'a str, bytes: u64) -> Fut<'a, Reply<Result<(), String>>>;
+    /// Charge the repo's owner for a push (`PushCharge`, `Cover::charge`).
+    /// The callee's `Err` refuses the push. The authority counts the fee
+    /// as charged to the payer the git side named, who counts it the same
+    /// way (`Cover::charged`), and writes the policy again when it names
+    /// someone else.
+    fn charge_push<'a>(&'a self, repo: &'a str, charge: PushCharge) -> Fut<'a, Reply<Result<(), String>>>;
 
     /// Hand the authority a commit's deploy job (outbox item `seq`): the
     /// repo's configs as the git side mirrors them and each leg's proven

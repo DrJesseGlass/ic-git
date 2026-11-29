@@ -154,7 +154,7 @@ mod tests {
     }
 
     impl AuthoritySide for Recorder {
-        fn charge_push<'a>(&'a self, _repo: &'a str, _bytes: u64) -> Fut<'a, Reply<Result<(), String>>> {
+        fn charge_push<'a>(&'a self, _repo: &'a str, _charge: ic_git_types::authority_side::PushCharge) -> Fut<'a, Reply<Result<(), String>>> {
             ready(Ok(Ok(())))
         }
 

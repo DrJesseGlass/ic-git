@@ -73,12 +73,14 @@ git config push.gpgSign if-asked
 The receive-pack advertisement offers `push-cert=<nonce>`, and git then
 sends a certificate listing each `<old> <new> <ref>` update with the nonce,
 signed with the key (OpenSSH's SSHSIG format, namespace `git`). The canister
-checks, before the push is charged or its pack read, that the nonce is one
+checks, before the pack is read, that the nonce is one
 it issued for this repo within the last 10 minutes (an HMAC under a secret
 seed, as git's own `receive.certNonceSeed`), and that the signature is by
 exactly the bound key; the updates it then runs are the ones in the
 certificate. A refusal reaches git as `! [remote rejected] <ref> (<reason>)`,
-the reason saying what to fix. Only `ssh-ed25519` keys are accepted. `list_push_tokens` shows
+the reason saying what to fix, and the push is charged for its bytes,
+as every push refused once it is taken in is (since 2026-11; before, a
+push refused here cost nothing). Only `ssh-ed25519` keys are accepted. `list_push_tokens` shows
 each token's bound key, and the console its fingerprint.
 
 `set_require_signed_push(repo, true)` (owner; the console's "require
@@ -124,7 +126,7 @@ margin:
 | Charge | Default | When |
 |---|---|---|
 | create_repo | 1B cycles | on creation; also what "positive balance" means |
-| push | 100M + 5K per byte the push stores (below) | after the pack is read and before it is stored (refused as `[remote rejected]`, with the reason) |
+| push | 100M + 5K per byte the push stores, or its read's and checks' cost if more (below) | after the pack is read and the push checked, and before it is stored (refused as `[remote rejected]`, with the reason); a push the owner's balance does not cover is not taken in at all (below) |
 | site domains | 100M (the push base) | each `set_site_domains` by the owner that the git side takes; refunded when it refuses |
 | storage rent | 5K per byte-year of what the repo's pushes stored | hourly timer, pro rata |
 | EVM action | 50B | each deploy or registry publish (a t-ECDSA signature plus RPC outcalls) |
@@ -154,7 +156,145 @@ that cannot be read is refused and charged for its own bytes, as
 before. Two limits bound the reading: no object over 64 MiB inflated,
 and no pack whose objects, with the bases its deltas are applied to,
 come to more than 256 MiB inflated; nothing is inflated or built past
-the size its entry declares.
+the size its entry declares. A third bounds it in instructions
+(below, "Reading a pack is paid for too").
+
+Who pays is settled before anything is read: the git canister takes in
+no push it would not be paid for (2026-11, audit item 5). Until then a
+push was charged once its pack was read, and a charge the authority
+refused left the git canister to pay for the message and the reading,
+as often as a writer of a repo whose owner held nothing cared to send
+one. The git canister now holds what each owner's balance covers, as
+the authority writes it: the balance rounded down to its top four bits
+(never more than it, and more than seven eighths of it), how much the
+authority had charged the owner for pushes in all when it took it, and
+the push prices. Both count, for each owner, the charges answered for
+pushes the git canister's policy named them as paying for, and the git
+canister takes those the authority had not counted when it took the
+cover off it, so a charge comes off once, whichever arrives first. It refuses a push the cover does not
+pay for at the request's size, and every push to a repo behind on rent,
+at the ingress filter and again before the pack is read, uncharged. The
+advertisement says so first, where git shows it (`remote: insufficient
+balance for push: ...`); a push that gets past it to the filter gets
+the gateway's own error page. While a push is being charged its fee is
+held against the cover, so a second push is not paid from it too; a
+hold nothing settles (its message trapped after the charge) lapses
+after 20 minutes. The authority writes a cover again when the rounded
+balance moves (a debit of under an eighth of it moves it seldom), at
+every deposit or refund, at a price change, and when an operator is
+added or removed, whose repos pay nothing; a deposit is seen a moment
+after it lands. (A deposit that only put back what pushes had spent,
+within one rounding, wrote no cover until 2026-11: the git side, which
+counts the charges it saw off the cover it holds, went on holding the
+cover spent, and refused every push though the balance was there.)
+
+Reading a pack is paid for too. The read is the canister's work: every
+object inflated, every delta built, hashed and deflated, which on a
+local replica (2026-11) came to about 800 cycles a byte of a delta's
+object. A few hundred bytes of delta on a stored base ask for an
+object of 64 MiB, and building one took the whole 40 billion
+instructions a message has, about 40 billion cycles: the message
+trapped, which undid its charge, so the canister paid for all of it and
+the pusher for nothing, as often as they liked. The push's checks are
+the canister's work too: the walk of the repo's history that its
+connectivity check stops at, the walk of what the push brings, and the
+fast-forward walks, which until 2026-11 ran after the charge, unmetered,
+at every push that set a ref, so a push charged for a few hundred bytes
+walked the whole repo. Now both run before the charge, metered as one:
+checked at every entry of the pack (an empty one inflates nothing, and
+a pack of a few hundred thousand of them is work all the same), every
+object a walk reads, and every step of work, 64 KiB made or 4 KiB of
+zlib read (a stream can be padded with deflate blocks that hold
+nothing, which cost thousands of instructions a byte and make nothing).
+They stop at 30 billion (`the push takes more than ... instructions to
+read and check, ...; push it in parts`), and at each check once what
+the push would be charged is more than the cover has left; an object
+being deflated counts what it has come to so far. The work since the
+last check may take the charge past the cover by that much: the
+authority then finds the fee more than the balance, and the push is
+refused and charged what the balance holds. A zlib stream longer than
+any deflate of its content need be is stored deflated afresh, so that
+no later read pays for its padding again, and the walks that run after
+a push is charged (the approval walk of a votes-gated site) read a
+commit's tree and parent lines, not its message. A push is charged the
+push base and the larger of its bytes' price and its read's cost, at a
+cycle an instruction (the price on a subnet of 13 nodes; a larger one
+charges the canister more for each). A pack of ordinary files and
+deltas reads for far less than its bytes cost, and pays as before; a
+pack that inflates to much more than it stores pays for the reading.
+Rent counts the bytes alone. The 30 billion leave room in the message
+for the work up to the charge; what comes after it (storing the
+objects, moving the refs) runs in a message of its own, in the git
+canister after the authority's answer, and in the one-canister build
+after a call to itself, so a trap there does not undo the charge.
+
+A push the git canister takes in and then refuses is charged for its
+request's bytes, which the cover was found to pay for, and its read as
+far as it went: a request that is not one, a push on a token that
+stopped authorizing since the filter took it in (revoked, expired, its
+minter no longer a writer), a push refused for its signature, a pack
+that cannot be read or was stopped while it was, a pack that stores more
+than the balance pays for, a push the authority refused although the
+cover paid for it. Such a charge stores nothing and counts no rent, and
+takes what the balance holds when that is less than the fee, rather
+than nothing. Until 2026-11 the first three cost nothing, and a writer
+could send 2 MiB of them as often as they liked (the second by sending
+a burst, revoking the token, and minting another). A token revoked, or
+ended by a change of writers, or expired, stays on record for 10
+minutes, longer than any push taken in on it can wait to run, and a
+repo may have had at most 60 tokens in any 10 minutes; a push on a
+token never the repo's, or ended longer ago, was not taken in, and is
+refused for nothing. So is a call from another canister refused because
+its token no longer authorizes, or because the cover no longer pays for
+it: it came through no filter, cost this canister no ingress, and
+charging for it would let anyone who once held a token charge the repo
+by calling. (On a token that authorizes, such a call is charged as any
+writer's push is: its token's holder may push.) A push refused while the git side is
+frozen for its move is charged nothing: the pusher could not know, and
+the filter and the advertisement refuse it too. Nor is one at a site's
+own domain, which the filter now refuses: until 2026-11 it took one in
+by its path, and its token's holder could send 2 MiB of it for
+nothing.
+
+A repo's push policy names who pays, and the authority writes the
+payer's cover before it. Each charge says who the git side's policy
+names, and the authority counts the charge to them, as the git side
+does, whoever paid it; when that is not who pays (an operator added or
+removed as a controller, which no call shows the authority, a repo
+handed on, a git canister rolled back and upgraded again) it writes the
+policy again, and both covers. Left over: a debit at the authority
+(rent, a deploy) is not seen until its write lands; a charge whose
+answer was lost (the authority stopped for an upgrade answers none) is
+not seen until the next cover, and refuses its push uncharged, its fee
+held for 20 minutes, so a payer has no more pushes read meanwhile than
+the cover pays for (a push refused once read is held the same way, at
+what its read is charged, from before the authority is asked); a
+charge never delivered (the authority stopped)
+leaves that read unpaid; and pushes sent together all pass the filter
+before the first one's hold is seen: the filter cannot write, so it
+sees the cover as it was, and a hold is seen once its push reaches its
+charge, after its read. Those the cover no longer pays for when they
+run are refused unread and charged as refused, what the balance holds
+up to each one's fee, so a burst costs its payer the cover, and the
+canister pays for the messages past it: as many as the subnet takes in
+meanwhile, a few thousand small ones a round, for a round or two, or
+longer while a long message holds the canister (a push's read runs for
+up to 15 rounds). Each costs the canister its ingress (1.2 million
+cycles and 2,000 a byte, on 13 nodes) and its refusal, some millions of
+cycles, while a fee is 100 million and 5,000 a byte: it is a payer with
+little more than one fee in the balance whose burst costs the canister
+many times what it pays, up to some tens of billions of cycles a burst.
+A margin the filter asks above the fee (some tens of billions of
+cycles) would have the balance pay for that, at the price of a push
+needing that much more in the balance; it is not in place. A push
+refused after its repo is handed on, before the git side hears of the
+new owner (moments), is charged to the new owner, though the old
+owner's cover bounded its read. A push is charged the larger of its
+bytes' price and its read, not both: one whose read costs about what
+its bytes do costs the canister its ingress on top, so its payer pays
+five sevenths of what the canister spends at the least. The pushes of
+an exempt repo (an operator's) are charged nothing, their reads
+included: its writers are the operators' to choose.
 
 A branch moves forward only: a push that is not a fast-forward of the
 ref it names is refused (`non-fast-forward`; `--force` does not change
@@ -187,11 +327,13 @@ in a fetch (`git clone --recurse-submodules` fetches it from the URL in
 one. Until 2026-11 the entry's commit was asked for with the tree's
 files, so a repo with a submodule could not be pushed.
 
-A push whose request cannot be read is refused and charged nothing, and
-a command naming a ref outside `refs/` (`HEAD`, a bare `main`) is such a
-request: the whole push is refused with the reason. Until 2026-11 that
-name was found only when the ref was written, after the charge, and the
-canister trapped there: the pusher paid and was told nothing. A ref the
+A push whose request cannot be read is refused and charged for its
+bytes, and a command naming a ref outside `refs/` (`HEAD`, a bare
+`main`) is such a request: the whole push is refused with the reason.
+Until 2026-11 that name was found only when the ref was written, after
+the charge, and the canister trapped there: the pusher paid and was told
+nothing. (For a while after, such a request was charged nothing; see
+"who pays" above.) A ref the
 store refuses at that point is now that ref's refusal (`! [remote
 rejected]`), beside whatever else the push did.
 
@@ -1031,11 +1173,13 @@ depends on them.
   and `deposit_for`, since a
   signed message carries no cycles to deposit; a method with no rule;
   and on the git canister anything sent to `http_request_update` but a
-  push with a push token that authorizes it, read without its pack. A
-  push whose token stopped authorizing between the advertisement and
-  the pack therefore gets the gateway's own error page in place of the
-  401; git asks for the token at the advertisement, so a push without
-  one does not get that far. Each method's rule is one line in its side's
+  push with a push token that authorizes it, whose owner's balance
+  covers its bytes (above, "who pays"), read without its pack, and not
+  at a site's own domain. A push
+  whose token stopped authorizing between the advertisement and the
+  pack therefore gets the gateway's own error page in place of the 401;
+  git asks for the token at the advertisement, so a push without one
+  does not get that far. Each method's rule is one line in its side's
   `ingress.rs`, and a canister's tests fail when its `.did` has a
   method with none. The filter saves cycles and decides nothing: a call
   from another canister never passes through it and one replica alone
@@ -1050,9 +1194,9 @@ depends on them.
   deposit from a ledger (64 bytes), a query sent as an update, the
   consent message. What remains is the price of a message that is
   taken, its fixed part and its bytes up to those bounds, which no
-  filter removes. The filter takes a push by its path and token and
-  does not look at its Host: at a site's own domain it is taken and
-  then refused, as before, by `http_request_update`.
+  filter removes. The filter routes a push as `http_request_update`
+  does, by its Host too: a push at a site's own domain, which the update
+  refuses uncharged, is not taken in (until 2026-11 it was).
 - The gas float (docs/EVM_GAS.md, section 5): `get_gas_float` gives
   the EOA's balance as last read against its target, floor and margin,
   and the sum of open holds, with no outcall; `gas_float_refresh`

@@ -11,8 +11,11 @@
 //! only have been written by a rolled-back wasm, and authorizes nothing.
 //!
 //! A token lasts only as long as its minter may write: when a writer is
-//! removed, demoted, or hands the repo on, `revoke_unless` drops the tokens
+//! removed, demoted, or hands the repo on, `revoke_unless` ends the tokens
 //! they minted (a migrated token records no minter and runs out its grace).
+//! A token that ends, by revocation or expiry, is kept on record for
+//! `LATELY_NS` before the sweep drops it, so that a push taken in on it
+//! while it authorized is still charged to its repo (`lately_of`).
 //!
 //! TOKENS is keyed by hash, which is what a push presents. The TOKEN_INDEX
 //! map adds two secondary keys per record, `r\0<repo>\0<key>` and
@@ -22,10 +25,11 @@
 //! two in step.
 //!
 //! Nothing here reads an amount of the map that one tenant controls in a
-//! single message. A repo holds at most `MAX_LIVE_PER_REPO` live tokens, so
+//! single message. A repo holds at most `MAX_LIVE_PER_REPO` live tokens,
+//! and has had at most `MAX_LATELY_PER_REPO` in the last `LATELY_NS`, so
 //! the map is bounded by the number of repos (each paid for); a sweep
-//! removes at most `PURGE_BATCH` expired tokens per mint, which outpaces the
-//! one token a mint adds.
+//! removes at most `PURGE_BATCH` of the older ones per mint, which
+//! outpaces the one token a mint adds.
 //!
 //! A token's id is the first 16 hex characters of its key. It names the
 //! token without being it -- the key is a hash, and the id a prefix of the
@@ -48,6 +52,19 @@ pub const ID_LEN: usize = 16;
 pub const MAX_LIVE_PER_REPO: usize = 20;
 /// Expired tokens one sweep removes at most.
 const PURGE_BATCH: usize = 64;
+/// How long a token that stopped authorizing (revoked, ended by a
+/// membership change, or expired) is kept on record before the sweep
+/// drops it. A push the ingress filter took in on it while it authorized
+/// may not have run yet (an ingress message runs within five minutes of
+/// being sent, or not at all), and is the repo's to pay for, refused or
+/// not (`lately_of`): its holder could otherwise send a burst of pushes,
+/// revoke the token, and leave this canister paying for every one.
+pub const LATELY_NS: u64 = 10 * 60 * 1_000_000_000;
+/// Tokens one repo may have had in the last `LATELY_NS`, live or ended:
+/// the records kept for the ended ones are read whenever the repo's tokens
+/// are (`of_repo`), so minting and revoking in a loop grows them only so
+/// far.
+pub const MAX_LATELY_PER_REPO: usize = 3 * MAX_LIVE_PER_REPO;
 
 /// A TOKENS value: JSON, so its first byte is '{'.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -110,6 +127,28 @@ fn store_record(key: &str, s: &Stored) {
         for k in index_keys(key, s) {
             store::token_index_put(k);
         }
+    }
+}
+
+/// End a token now: its record is kept, expired, for the sweep to drop
+/// `LATELY_NS` later. A record that does not decode is removed. Whether a
+/// live token was ended (or a dead record removed).
+fn end(key: &str) -> bool {
+    let Some(value) = store::token_get(key) else {
+        return false;
+    };
+    match parse(value) {
+        Entry::Stored(mut s) => {
+            let now = now_ns();
+            if s.expires_ns <= now {
+                return false;
+            }
+            remove_key(key);
+            s.expires_ns = now;
+            store_record(key, &s);
+            true
+        }
+        Entry::Unreadable => remove_key(key),
     }
 }
 
@@ -241,6 +280,21 @@ pub fn authorize_if(token: &str, may_write: impl Fn(&str, &Principal) -> bool) -
     }
 }
 
+/// Whether a presented token is one of `repo`'s that authorizes pushes or
+/// did until lately (`LATELY_NS`): a push the filter took in on it is the
+/// repo's to pay for, refused or not. A token never minted for the repo,
+/// or long gone, is not: no push on it was taken in, and charging the repo
+/// for one would let anyone charge anyone.
+pub fn lately_of(token: &str, repo: &str) -> bool {
+    let Some(value) = store::token_get(&store::token_key(token)) else {
+        return false;
+    };
+    match parse(value) {
+        Entry::Stored(s) => s.repo == repo && now_ns() < s.expires_ns.saturating_add(LATELY_NS),
+        Entry::Unreadable => false,
+    }
+}
+
 /// The repo `authorize_if` grants, with every minter still a writer.
 #[cfg(any(test, feature = "testing"))]
 pub fn authorize(token: &str) -> Option<String> {
@@ -253,17 +307,25 @@ pub fn repo_of(token: &str) -> Option<String> {
 }
 
 pub fn revoke(token: &str) -> bool {
-    remove_key(&store::token_key(token))
+    end(&store::token_key(token))
 }
 
-/// Refused when `repo` already holds `MAX_LIVE_PER_REPO` live tokens.
+/// Refused when `repo` already holds `MAX_LIVE_PER_REPO` live tokens, or
+/// has had `MAX_LATELY_PER_REPO` in the last `LATELY_NS`.
 /// `create_push_token` asks before paying for randomness; `mint` asks again.
 pub fn check_room(repo: &str) -> Result<(), String> {
     let now = now_ns();
-    let live = of_repo(repo).iter().filter(|(_, s)| now < s.expires_ns).count();
+    let tokens = of_repo(repo);
+    let live = tokens.iter().filter(|(_, s)| now < s.expires_ns).count();
     if live >= MAX_LIVE_PER_REPO {
         return Err(format!(
             "{repo} already has {MAX_LIVE_PER_REPO} live push tokens; revoke one first"
+        ));
+    }
+    let lately = tokens.iter().filter(|(_, s)| now < s.expires_ns.saturating_add(LATELY_NS)).count();
+    if lately >= MAX_LATELY_PER_REPO {
+        return Err(format!(
+            "{repo} has had {MAX_LATELY_PER_REPO} push tokens in the last ten minutes; mint another in a few minutes"
         ));
     }
     Ok(())
@@ -302,7 +364,7 @@ pub fn revoke_unless(repo: &str, keep: impl Fn(&Principal) -> bool) -> usize {
     of_repo(repo)
         .into_iter()
         .filter(|(_, s)| s.minted_by.as_ref().is_some_and(|p| !keep(p)))
-        .filter(|(key, _)| remove_key(key))
+        .filter(|(key, _)| end(key))
         .count()
 }
 
@@ -345,7 +407,7 @@ fn one_record(id: &str, ambiguous: &str) -> Result<(String, String), String> {
 }
 
 pub fn revoke_key(key: &str) -> bool {
-    remove_key(key)
+    end(key)
 }
 
 /// A record that can never authorize again: one that does not decode, or
@@ -380,11 +442,12 @@ pub fn purge_dead(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Drop up to `PURGE_BATCH` expired tokens, oldest expiry first, read off
-/// the front of the expiry index. Run on every mint; a backlog drains over
-/// several mints rather than in one message.
+/// Drop up to `PURGE_BATCH` tokens that expired `LATELY_NS` ago or more,
+/// oldest expiry first, read off the front of the expiry index. Run on
+/// every mint; a backlog drains over several mints rather than in one
+/// message.
 pub fn purge_expired() {
-    let end = format!("e\0{:020}", now_ns().saturating_add(1));
+    let end = format!("e\0{:020}", now_ns().saturating_sub(LATELY_NS).saturating_add(1));
     for ik in store::token_index_range("e\0", &end, PURGE_BATCH) {
         remove_key(key_of(&ik));
         // Drop the entry itself too, in case it outlived its record: a stale
@@ -446,7 +509,7 @@ mod tests {
         assert_eq!(repo, "lst");
         assert!(revoke_key(&key));
         assert_eq!(authorize("tok-a"), None);
-        assert!(find_id(&a.id).is_err());
+        assert_eq!(list("lst").len(), 1, "gone from the listing");
         assert!(find_id("not-hex").is_err());
     }
 
@@ -466,8 +529,8 @@ mod tests {
     }
 
     /// The index follows every write: a repo lists only its own tokens, a
-    /// revoked token leaves no index entry behind, and the sweep removes
-    /// exactly the expired ones.
+    /// revoked token is indexed by its new expiry (now), and the sweep
+    /// removes exactly the ones that expired `LATELY_NS` ago.
     #[test]
     fn the_index_follows_mint_revoke_and_sweep() {
         set_test_now(T0);
@@ -478,8 +541,13 @@ mod tests {
         assert_eq!(list("idx-other").len(), 1);
         assert!(revoke("tok-2"));
         assert_eq!(list("idx").len(), 1);
-        assert_eq!(store::token_index_range("", "\u{7f}", usize::MAX).len(), 4);
-        set_test_now(T0 + DAY_NS);
+        assert_eq!(store::token_index_range("", "\u{7f}", usize::MAX).len(), 6);
+        assert_eq!(store::token_index_range("e\0", &format!("e\0{:020}", T0 + 1), usize::MAX).len(), 1);
+        set_test_now(T0 + LATELY_NS);
+        purge_expired();
+        assert_eq!(repo_of("tok-2"), None, "the revoked one, once lately is past");
+        assert_eq!(repo_of("tok-1").as_deref(), Some("idx"));
+        set_test_now(T0 + DAY_NS + LATELY_NS);
         purge_expired();
         assert_eq!(repo_of("tok-1"), None);
         assert_eq!(repo_of("tok-3"), None);
@@ -518,6 +586,7 @@ mod tests {
         let policy = |writers: &[Principal]| PushPolicy {
             writers: writers.to_vec(),
             require_signed_push: false,
+            payer: None,
         };
         let is_op = |p: &Principal| *p == op;
         crate::store::create_repo("acl").unwrap();
@@ -561,6 +630,23 @@ mod tests {
         set_test_now(T0);
     }
 
+    /// Minting and revoking in a loop is bounded: a repo has had at most
+    /// MAX_LATELY_PER_REPO tokens in the last LATELY_NS.
+    #[test]
+    fn a_repo_has_had_only_so_many_tokens_lately() {
+        set_test_now(T0);
+        for i in 0..MAX_LATELY_PER_REPO {
+            mint("churn", &format!("tok-churn-{i}"), alice(), None, None).unwrap();
+            assert!(revoke(&format!("tok-churn-{i}")));
+        }
+        let err = mint("churn", "tok-churn-over", alice(), None, None).unwrap_err();
+        assert!(err.contains("in the last ten minutes"), "{err}");
+        assert!(mint("churn-other", "tok-churn-elsewhere", alice(), None, None).is_ok());
+        set_test_now(T0 + LATELY_NS);
+        assert!(mint("churn", "tok-churn-over", alice(), None, None).is_ok());
+        set_test_now(T0);
+    }
+
     /// A sweep removes at most PURGE_BATCH expired tokens, oldest first; a
     /// backlog drains over several mints.
     #[test]
@@ -571,12 +657,39 @@ mod tests {
             // Spread over repos to stay under the per-repo cap.
             mint(&format!("sw{}", i / MAX_LIVE_PER_REPO), &format!("tok-sw-{i}"), alice(), Some(1), None).unwrap();
         }
-        set_test_now(T0 + DAY_NS);
+        set_test_now(T0 + DAY_NS + LATELY_NS);
         purge_expired();
         let left = (0..n).filter(|i| repo_of(&format!("tok-sw-{i}")).is_some()).count();
         assert_eq!(left, 10);
         purge_expired();
         assert!((0..n).all(|i| repo_of(&format!("tok-sw-{i}")).is_none()));
+        set_test_now(T0);
+    }
+
+    /// A token of a repo is that repo's for `LATELY_NS` after it stops
+    /// authorizing, however it stopped; another repo's, or one never
+    /// minted, is not.
+    #[test]
+    fn a_token_is_its_repos_until_lately() {
+        set_test_now(T0);
+        mint("lt", "tok-lt-r", alice(), Some(1), None).unwrap();
+        mint("lt", "tok-lt-e", alice(), Some(1), None).unwrap();
+        mint("lt", "tok-lt-m", bob(), Some(5), None).unwrap();
+        assert!(lately_of("tok-lt-r", "lt") && !lately_of("tok-lt-r", "lt-other") && !lately_of("tok-never", "lt"));
+        assert!(revoke("tok-lt-r"));
+        assert_eq!(authorize("tok-lt-r"), None);
+        assert_eq!(revoke_unless("lt", |p| *p != bob()), 1);
+        assert_eq!(authorize("tok-lt-m"), None);
+        set_test_now(T0 + LATELY_NS - 1);
+        assert!(lately_of("tok-lt-r", "lt") && lately_of("tok-lt-m", "lt"));
+        set_test_now(T0 + LATELY_NS);
+        assert!(!lately_of("tok-lt-r", "lt") && !lately_of("tok-lt-m", "lt"));
+        // Expired: the same, from its expiry.
+        set_test_now(T0 + DAY_NS);
+        assert_eq!(authorize("tok-lt-e"), None);
+        assert!(lately_of("tok-lt-e", "lt"));
+        set_test_now(T0 + DAY_NS + LATELY_NS);
+        assert!(!lately_of("tok-lt-e", "lt"));
         set_test_now(T0);
     }
 

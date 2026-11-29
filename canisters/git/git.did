@@ -87,7 +87,10 @@ type EvmDeployConfig = record {
   gas_limit : nat64;
 };
 type DeployConfigs = record { wasm : opt DeployConfig; evm : opt EvmDeployConfig };
-type PushPolicy = record { writers : vec principal; require_signed_push : bool };
+type Payer = record { owner : principal; delinquent : bool };
+type PushPolicy = record { writers : vec principal; require_signed_push : bool; payer : opt Payer };
+type Cover = record { cycles : nat64; charged : nat64; push_base : nat64; push_per_byte : nat64 };
+type SetCover = record { payer : principal; seq : nat64; cover : Cover };
 type Retry = record { running : opt text };
 type SetDeployConfigs = record { repo : text; seq : nat64; configs : DeployConfigs };
 type SetPushPolicy = record { repo : text; seq : nat64; policy : PushPolicy };
@@ -163,6 +166,7 @@ service : (InitArg) -> {
   // its messages, from its principal alone
   set_deploy_configs : (SetDeployConfigs) -> ();
   set_push_policy : (SetPushPolicy) -> ();
+  set_cover : (SetCover) -> ();
   set_approved : (SetApproved) -> ();
   set_site : (SetSite) -> (Result);
   set_site_domains : (SetSiteDomains) -> (Result);

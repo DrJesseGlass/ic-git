@@ -22,7 +22,9 @@
 # non-operator user), plaintext and local-only, created if missing. Never
 # use them on mainnet.
 #
-# Covered: ICP deposit through the CMC; the push-certificate nonce; signed
+# Covered: ICP deposit through the CMC; a push its owner's balance does
+# not cover, refused at the advertisement and before it is taken in, and
+# one refused once taken in charged for its bytes; the push-certificate nonce; signed
 # pushes (bound token unsigned, wrong key, unbound before and after
 # require_signed_push, GPG-signed with an unbound token); token listing and
 # revoke by id; the operator guard on the EVM, Solana and seeding calls;
@@ -366,13 +368,15 @@ refuse "  ...and not rejected" "$OUT" 'rejected'
 # or a delete and a create would put any history on it.
 expect "a push deleting the deploy branch is refused" "$(git -C "$W" push "$PURL" :main 2>&1 || true)" 'remote rejected.*deploy branch is not deleted'
 # A push naming a ref outside refs/, which no git client sends: the
-# request is refused as it is read, with the reason, and nothing is
-# charged. (It used to be charged, and then trap where the ref was written.)
+# request is refused as it is read, with the reason, and charged for its
+# bytes, as every push taken in is (since 2026-11; before, nothing was
+# charged, and before that it was charged and then trapped where the ref
+# was written).
 ten_balance() { ic "$TEN" get_account "(principal \"$T\")" --query | sed -n 's/.*balance = \([0-9_]*\).*/\1/p' | tr -d _; }
 python3 -c 'import sys; l = b"%s %s HEAD\0 report-status\n" % (b"0" * 40, sys.argv[1].encode()); sys.stdout.buffer.write(b"%04x" % (len(l) + 4) + l + b"0000")' "$(git -C "$W" rev-parse HEAD)" >"$WORK/badref.bin"
 BALR=$(ten_balance)
 expect "a push naming a ref outside refs/ is refused, with the reason" "$(curl -s -u "ic:$PLAIN" -H 'Content-Type: application/x-git-receive-pack-request' --data-binary "@$WORK/badref.bin" "http://$HOST/e2e-app.git/git-receive-pack" | tr -d '\0')" 'unpack HEAD: a ref is pushed under refs/'
-expect "  ...and costs nothing" "$(ten_balance)" "^$BALR\$"
+expect "  ...and costs its bytes" "$(ten_balance)" "^$((BALR - 100000000 - 5000 * $(wc -c <"$WORK/badref.bin")))\$"
 ic "$TEN" set_require_signed_push '("e2e-app", true)' >/dev/null
 commit site/c.txt c v3
 expect "unbound token, signing required: refused" "$(git -C "$W" push "$PURL" main 2>&1)" 'remote rejected.*requires signed pushes'
@@ -492,6 +496,73 @@ head -c 1900000 /dev/urandom >"$WORK/junk.bin"
 expect "a push of 1.9 MB with a token is taken, and read" "$(curl -s -u "ic:$ITOK" --data-binary "@$WORK/junk.bin" "http://$HOST/e2e-app.git/git-receive-pack" | tr -d '\0' | head -c 300)" 'unpack '
 ic "$TEN" revoke_push_token "(\"$ITOK\")" >/dev/null
 expect "  ...and not once the token is revoked" "$(curl -s -o /dev/null -w '%{http_code}' -u "ic:$ITOK" --data-binary "@$WORK/junk.bin" "http://$HOST/e2e-app.git/git-receive-pack")" '^[45][0-9][0-9]$'
+# Nor without its payer's balance to pay for it (audit item 5): the git
+# canister holds what each owner's balance covers, and takes in no push
+# the cover does not pay for, nor reads its pack. The prices move the
+# tenant's cover here. The git canister hears of a new table from the
+# authority's timer, a moment after it is set, so each check waits for it.
+price() { ic "$OP" set_pricing "(record { create_repo = 1000000000 : nat64; push_base = $1 : nat64; push_per_byte = $2 : nat64; rent_per_byte_year = 5000 : nat64; evm_action = 50000000000 : nat64; ic_deploy = 5000000000 : nat64 })" >/dev/null; }
+# waited TRIES CMD PATTERN: CMD's output once it matches PATTERN, or its last.
+waited() { local out; for _ in $(seq 1 "$1"); do out=$(eval "$2"); printf '%s' "$out" | grep -qE -- "$3" && break; sleep 1; done; printf '%s' "$out"; }
+CTOK=$(ic "$TEN" create_push_token '("e2e-app", null, null)' | ok_text)
+CAUTH=$(printf 'ic:%s' "$CTOK" | base64 | tr -d '\n')
+BAL=$(ten_balance)
+# A byte at a thousandth of the balance: it pays for a push of under a
+# thousand bytes. Nothing it refuses is charged; what it takes in is,
+# for its bytes at least.
+price 100000000 $((BAL / 1000))
+BIG="curl -s -o /dev/null -w '%{http_code}' -u 'ic:$CTOK' --data-binary '@$WORK/junk.bin' 'http://$HOST/e2e-app.git/git-receive-pack'"
+expect "a push its payer's balance does not cover is not taken" "$(waited 20 "$BIG" '^[45][0-9][0-9]$')" '^[45][0-9][0-9]$'
+expect "  ...the reason is the caller's to read, sent directly" "$(ic "$TEN" http_request_update "(record { method = \"POST\"; url = \"/e2e-app.git/git-receive-pack\"; headers = vec { record { \"authorization\"; \"Basic $CAUTH\" } }; body = blob \"$(head -c 2000 /dev/zero | tr '\0' a)\" })")" 'insufficient balance for push: 2000 bytes cost [0-9]+ cycles, and the balance of .* covers'
+expect "  ...and nothing was charged" "$(ten_balance)" "^$BAL\$"
+expect "  ...a push it covers is taken, and read" "$(head -c 30 /dev/zero | tr '\0' x | curl -s -u "ic:$CTOK" --data-binary @- "http://$HOST/e2e-app.git/git-receive-pack" | tr -d '\0' | head -c 300)" 'unpack '
+expect "  ...and, refused, is charged for its bytes" "$(ten_balance)" "^$((BAL - 100000000 - 30 * (BAL / 1000)))\$"
+# A base fee past the balance: no push at all, and git is told why.
+price $((BAL * 2)) 1
+ADV="curl -s -w ' %{http_code}' -u 'ic:$CTOK' 'http://$HOST/e2e-app.git/info/refs?service=git-receive-pack'"
+expect "a repo whose payer covers no push says so at the advertisement" "$(flat "$(waited 20 "$ADV" ' 403$')")" 'insufficient balance for push: a push costs at least [0-9]+ cycles.* 403$'
+expect "  ...where git shows it" "$(git -C "$W" push "http://ic:$CTOK@$HOST/e2e-app.git" main 2>&1)" 'remote: insufficient balance for push'
+price 100000000 5000
+expect "the prices back: the push of 1.9 MB is taken again" "$(waited 20 "curl -s -u 'ic:$CTOK' --data-binary '@$WORK/junk.bin' 'http://$HOST/e2e-app.git/git-receive-pack' | tr -d '\\0' | head -c 300" 'unpack ')" 'unpack '
+# A pack that asks for more reading than a message holds: a 64 KiB blob,
+# and a delta copying it 1023 times into one object of 64 MiB, in a
+# request of 66 KB. Measured, building it takes every one of a message's
+# 40 billion instructions; until 2026-11 the read ran out of them, the
+# message trapped, and its charge was undone with it. The repo takes
+# unsigned pushes for it, and its commands alone (no pack) say when.
+python3 - "$WORK/bomb.bin" "$WORK/nopack.bin" <<'PY'
+import hashlib, random, struct, sys, zlib
+def hdr(t, size):
+    b = []; c = (t << 4) | (size & 15); size >>= 4
+    while size:
+        b.append(c | 0x80); c = size & 0x7F; size >>= 7
+    return bytes(b + [c])
+def varint(n):
+    o = []
+    while True:
+        b = n & 0x7F; n >>= 7
+        if not n:
+            return bytes(o + [b])
+        o.append(b | 0x80)
+base = random.Random(1).randbytes(65536)
+oid = hashlib.sha1(b"blob 65536\0" + base).digest()
+delta = varint(len(base)) + varint(1 + 1023 * 65536) + b"\x01\x2a" + b"\x80" * 1023
+body = b"PACK" + struct.pack(">II", 2, 2) + hdr(3, len(base)) + zlib.compress(base, 1) + hdr(7, len(delta)) + oid + zlib.compress(delta, 9)
+line = b"%s %s refs/heads/bomb\0 report-status\n" % (b"0" * 40, oid.hex().encode())
+open(sys.argv[1], "wb").write(b"%04x" % (len(line) + 4) + line + b"0000" + body + hashlib.sha1(body).digest())
+probe = b"%s %s refs/heads/probe\0 report-status\n" % (b"0" * 40, oid.hex().encode())
+open(sys.argv[2], "wb").write(b"%04x" % (len(probe) + 4) + probe + b"0000")
+PY
+NOPACK="curl -s -u 'ic:$CTOK' --data-binary '@$WORK/nopack.bin' 'http://$HOST/e2e-app.git/git-receive-pack' | tr -d '\\0'"
+ic "$TEN" set_require_signed_push '("e2e-app", false)' >/dev/null
+expect "unsigned pushes again, for a pack read in full" "$(waited 20 "$NOPACK" 'unpack ok')" 'unpack ok'
+BAL=$(ten_balance)
+expect "a pack whose read would outrun the message is stopped, not trapped" "$(curl -s -m 300 -u "ic:$CTOK" --data-binary @"$WORK/bomb.bin" "http://$HOST/e2e-app.git/git-receive-pack" | tr -d '\0' | tr '\n' ' ' | head -c 300)" 'unpack the push takes more than [0-9]+ instructions to read and check.*push it in parts'
+expect "  ...and charged for its read, not its bytes" "$(PAID=$((BAL - $(ten_balance))); [ "$PAID" -gt 20000000000 ] && [ "$PAID" -lt 40000000000 ] && echo "paid $PAID")" '^paid '
+refuse "  ...and nothing of it is stored" "$(git ls-remote "http://$HOST/e2e-app.git" 2>&1)" 'refs/heads/(bomb|probe)'
+ic "$TEN" set_require_signed_push '("e2e-app", true)' >/dev/null
+expect "signed pushes required again" "$(waited 20 "$NOPACK" 'requires signed pushes')" 'requires signed pushes'
+ic "$TEN" revoke_push_token "(\"$CTOK\")" >/dev/null
 
 section "approval-gated site"
 SITE="http://$HOST/site/e2e-app/"
@@ -547,6 +618,14 @@ expect "a stranger to the repo may not name the domains" "$(ic "$V1" set_site_do
 expect "the owner names them, as looked up" "$(ic "$TEN" set_site_domains '("e2e-app", vec { "App.Example."; "www.app.example" })')" 'Ok'
 expect "  ...get_site lists them" "$(flat "$(ic "$TEN" get_site '("e2e-app")' --query)")" 'domains = vec \{ "app.example"; "www.app.example" \}'
 expect "  ...and /.well-known/ic-domains does, for the boundary nodes" "$(curl -s "http://$HOST/.well-known/ic-domains")" '^www.app.example$'
+# A push at a site's domain is refused before anything is charged, so the
+# filter does not take one in: until 2026-11 it read the path alone, and
+# a token's holder could send 2 MiB of it for nothing.
+DTOK=$(ic "$TEN" create_push_token '("e2e-app", null, null)' | ok_text)
+DAUTH=$(printf 'ic:%s' "$DTOK" | base64 | tr -d '\n')
+expect "a push at a site's domain is not taken in" "$(ic "$TEN" http_request_update "(record { method = \"POST\"; url = \"/e2e-app.git/git-receive-pack\"; headers = vec { record { \"host\"; \"app.example\" }; record { \"authorization\"; \"Basic $DAUTH\" } }; body = blob \"x\" })")" 'only a push comes here'
+expect "  ...the same at the canister's own host is" "$(ic "$TEN" http_request_update "(record { method = \"POST\"; url = \"/e2e-app.git/git-receive-pack\"; headers = vec { record { \"host\"; \"$HOST\" }; record { \"authorization\"; \"Basic $DAUTH\" } }; body = blob \"x\" })")" 'unpack|ng '
+ic "$TEN" revoke_push_token "(\"$DTOK\")" >/dev/null
 expect "  ...certified, at the verifying gateway" "$(at_gateway /.well-known/ic-domains)" '^app.example www.app.example +200$'
 # The domain form (certify.rs): the certificate covers the request's Host
 # and method, so a domain's / is told from another's and from the index.
@@ -995,7 +1074,7 @@ expect "  ...and the canister says so" "$(ic "$OP" frozen --query)" '^\(true\)$'
 FROZEN_SITE=$(served)
 SPENT0=$(ic "$TEN" get_account "(principal \"$T\")" | sed -n 's/.*spent = \([0-9_]*\).*/\1/p')
 commit site/f.txt f while-frozen
-expect "a push is refused, naming the cut" "$(signed "$URL")" 'remote rejected.*frozen.*step 16'
+expect "a push is refused, naming the cut" "$(signed "$URL")" 'remote: the git side is frozen.*step 16'
 git -C "$W" reset -q --hard HEAD~1
 expect "a token cannot be minted" "$(ic "$TEN" create_push_token '("e2e-app", null, null)')" 'frozen'
 expect "a repo cannot be created" "$(ic "$TEN" create_repo '("while-frozen")')" 'frozen'

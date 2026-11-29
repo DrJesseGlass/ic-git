@@ -7,6 +7,7 @@
 //! 8). The mirror writes are made only by mirrors.rs, which numbers them.
 
 use ic_git_types::git_side::{Attested, DeployConfigs, GitSide, RecordKind, Release, Retry, Standing};
+pub use ic_git_types::git_side::{Cover, Payer};
 pub use ic_git_types::git_side::PushPolicy;
 use ic_git_types::oid::Oid;
 use ic_git_types::side::Reply;
@@ -76,6 +77,12 @@ pub async fn set_deploy_configs(repo: &str, seq: u64, configs: DeployConfigs) ->
 /// own rule when the writers change.
 pub async fn set_push_policy(repo: &str, seq: u64, policy: PushPolicy) -> Reply<()> {
     via!(set_push_policy(repo, seq, policy))
+}
+
+/// A payer's cover: what their balance pays for, by which the git side
+/// refuses a push it would not be paid for before taking it in.
+pub async fn set_cover(payer: candid::Principal, seq: u64, cover: Cover) -> Reply<()> {
+    via!(set_cover(payer, seq, cover))
 }
 
 /// The approved-commits mirror. The git side follows the approvals once it
@@ -220,6 +227,10 @@ pub(crate) mod flaky {
 
         fn set_push_policy<'a>(&'a self, repo: &'a str, seq: u64, policy: PushPolicy) -> Fut<'a, Reply<()>> {
             self.go("set_push_policy", move || self.real.set_push_policy(repo, seq, policy), None)
+        }
+
+        fn set_cover<'a>(&'a self, payer: candid::Principal, seq: u64, cover: Cover) -> Fut<'a, Reply<()>> {
+            self.go("set_cover", move || self.real.set_cover(payer, seq, cover), None)
         }
 
         fn set_approved<'a>(&'a self, repo: &'a str, seq: u64, approved: Option<Vec<String>>, retry: Option<Retry>) -> Fut<'a, Reply<()>> {

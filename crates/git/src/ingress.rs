@@ -12,6 +12,7 @@ pub const RULES: &[(&str, Rule)] = &[
     // The authority's messages.
     ("set_deploy_configs", AUTHORITY),
     ("set_push_policy", AUTHORITY),
+    ("set_cover", AUTHORITY),
     ("set_approved", AUTHORITY),
     ("set_site", AUTHORITY),
     ("set_site_domains", AUTHORITY),
