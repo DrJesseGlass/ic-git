@@ -972,6 +972,46 @@ mod tests {
         assert_eq!(&fetched[12 + 1..fetched.len() - 20], stored.zlib());
     }
 
+    /// The most bytes the authority charges a push for
+    /// (git_side::MAX_CHARGED_BYTES, audit item 7) is more than any pack
+    /// stores: its 256 MiB inflated stored as content that does not
+    /// compress, plus, for every 9 bytes of a 2 MiB request, the most an
+    /// object's header and framing add over its content. 9 bytes is the
+    /// shortest entry, a header byte and the shortest zlib stream, which
+    /// is read to its end: one byte short is refused.
+    #[test]
+    fn no_push_stores_more_than_the_authority_charges_for() {
+        use ic_git_types::git_side::MAX_CHARGED_BYTES;
+        let empty = store::stored_value(ObjectType::Blob, b"");
+        let shortest = &empty[5..];
+        assert_eq!(shortest.len(), 8);
+        assert!(prepare(&pack_of_stream(ObjectType::Blob as u8, 0, shortest)).is_ok());
+        assert!(prepare(&pack_of_stream(ObjectType::Blob as u8, 0, &shortest[..7])).is_err());
+
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut noise = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state as u8
+                })
+                .collect()
+        };
+        let framing = (0..=256)
+            .map(|n| store::stored_value(ObjectType::Blob, &noise(n)).len() - n)
+            .max()
+            .unwrap() as u64;
+        let mib = noise(1 << 20);
+        let over_mib = (store::stored_value(ObjectType::Blob, &mib).len() - mib.len()) as u64;
+        let most = MAX_PACK_INFLATED + (MAX_PACK_INFLATED >> 20) * over_mib + (2 << 20) / 9 * framing;
+        assert!(
+            most <= MAX_CHARGED_BYTES,
+            "{most} bytes stored at most (framing {framing}, {over_mib} over each MiB), over {MAX_CHARGED_BYTES}"
+        );
+    }
+
     /// An empty entry inflates nothing, and is asked about all the same:
     /// a pack of a few hundred thousand of them is work by its entries.
     #[test]

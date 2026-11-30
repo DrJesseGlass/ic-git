@@ -22,7 +22,9 @@
 //! against its segment rule (`ic_git_types::labels::check_segment`, a copy of
 //! ic-name-service's) when it is configured; a repo is announced under its label
 //! (`ic_git_types::labels::repo_label`: "My_App" -> "my-app"), which `create_repo` makes
-//! unique across repos, so two repos can never announce the same name. The
+//! from the name itself and refuses when a repo it records holds it, whatever
+//! the git side says (audit item 7), so two repos can never announce the
+//! same name. The
 //! label is the one the repo's metadata records (`RepoMeta::label`). A
 //! repo from before labels existed that holds none is skipped with a note.
 //!

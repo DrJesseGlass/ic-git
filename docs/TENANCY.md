@@ -133,6 +133,7 @@ margin:
 | gas markup | 1% (100 bps) | on what each EVM transaction's gas cost, from the gas balance rather than cycles (below); at most 100%; optional in `set_pricing`, null keeps the default |
 | IC deploy | 5B | each install from the deploy queue |
 | git canister floor | 1T | not a charge: under it, the rent timer tops the git canister up (below); optional in `set_pricing`, null keeps the default |
+| push fees an hour | 2T | not a charge: the most push fees one owner is charged in an hour (below); at least the most one push can be charged, 1.38T at the default prices; optional in `set_pricing`, null keeps the default |
 
 The table also holds the float's sizes, which are not charges either:
 `float_target_txs` (1000), `float_floor_txs` (500) and
@@ -232,6 +233,26 @@ for the work up to the charge; what comes after it (storing the
 objects, moving the refs) runs in a message of its own, in the git
 canister after the authority's answer, and in the one-canister build
 after a call to itself, so a trap there does not undo the charge.
+
+The authority charges what the git canister asks it to, and checks what
+it can of that (2026-11, audit item 7): a git canister that was not
+reading pushes could otherwise charge any owner anything, and every
+charge goes to the pool that funds the git canister. A charge for more
+than 264 MiB, or for a read of more than a message's 40 billion cycles,
+is more than any push comes to, and is refused: a pack's objects come
+to at most 256 MiB inflated, and what storing them adds over that is
+under 4 MiB (the git crate's pack tests measure it). And no owner is
+charged more for pushes than `push_fees_per_hour` allows, 2T by
+default: an allowance their push fees spend, each fee coming back
+evenly over the hour after it, so at most 2T at once and 2T an hour
+after that. A push whose fee is more than what is left is refused as
+`[remote rejected]`, with how many minutes until it fits, and nothing
+is stored; a push refused for anything else pays no more than what is
+left. The allowance must be at least the most one push can be charged
+(1.38T at the default prices), so every push fits in an hour; a table
+under that is refused, and one stored before is held to that much. It
+is kept on the heap: an upgrade gives every
+owner the whole of it again.
 
 A push the git canister takes in and then refuses is charged for its
 request's bytes, which the cover was found to pay for, and its read as
@@ -1258,7 +1279,11 @@ depends on them.
   maps to a lower-kebab label (lowercased, `.` and `_` as `-`, runs of `-`
   collapsed, ends trimmed; 1 to 63 bytes). The label is unique: once
   `my-app` exists, `My_App` and `my.app` are refused. Repos from before
-  labels were indexed at the upgrade that introduced them.
+  labels were indexed at the upgrade that introduced them. The authority
+  makes the label from the name itself, and refuses a name whose label a
+  repo or a creation still waiting holds, whatever the git canister
+  answers (2026-11, audit item 7): the name service announces a repo
+  under its label.
 - ic-name-service hook: `names_set_config(canister, handle)` (operators:
   controllers or the admin allowlist) turns on an
   announce after every successful install, naming the repo

@@ -110,6 +110,27 @@ impl Cover {
 /// and the read is charged as on 13 nodes.
 pub const CYCLES_PER_INSTRUCTION: u64 = 1;
 
+/// The most bytes a push is charged for, as the git side counts them
+/// (`receive::billed_bytes`). The authority refuses a charge for more
+/// (audit item 7): no push the git side reads comes to it, so a git side
+/// that asks for more is not reading pushes. The bytes are the larger of
+/// the request's, which a message holds 2 MiB of, and what its pack
+/// stores: its objects come to at most 256 MiB inflated
+/// (pack::MAX_PACK_INFLATED), each stored deflated, which adds under 200
+/// bytes to a MiB of content that does not compress, behind a header and
+/// zlib's framing, at most 16 bytes for a small object. A pack of 2 MiB
+/// holds at most one object for each 9 bytes of it, an entry's header and
+/// the shortest zlib stream, so framing and headers come to under 4 MiB.
+/// 8 MiB is left for both (pack.rs tests the sizes: 272.2 MB at most, of
+/// the 276.8 here).
+pub const MAX_CHARGED_BYTES: u64 = 264 << 20;
+
+/// The most a push's read is charged, in cycles: a message's 40 billion
+/// instructions, which no read outlasts. It stops at 30 billion
+/// (pack::MAX_READ_INSTRUCTIONS), and a message that runs past 40 traps,
+/// its charge undone.
+pub const MAX_CHARGED_READ: u64 = 40_000_000_000 * CYCLES_PER_INSTRUCTION;
+
 /// A repo's deploy configs, as the authority holds them (phase 3, step 6):
 /// the git side mirrors them to know which paths a job proves.
 #[derive(CandidType, Serialize, Deserialize, Clone, Debug, Default, PartialEq)]

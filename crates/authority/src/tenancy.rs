@@ -21,7 +21,7 @@
 use crate::clock::now_ns;
 use crate::mirrors::Mirror;
 use ic_git_types::authority_side::PushCharge;
-use ic_git_types::git_side::{Cover, Standing};
+use ic_git_types::git_side::{Cover, Standing, MAX_CHARGED_BYTES, MAX_CHARGED_READ};
 use ic_git_types::oid::{parse_oid, Oid};
 use std::collections::BTreeMap;
 use candid::{CandidType, Principal};
@@ -77,6 +77,14 @@ pub struct Pricing {
     pub float_floor_txs: Option<u32>,
     #[serde(default)]
     pub float_margin_txs: Option<u32>,
+    /// The most push fees one owner is charged in an hour (audit item 7):
+    /// an allowance of this many cycles that pushes spend and that comes
+    /// back evenly over the hour after. A git canister that asked for
+    /// charges no push made could drain a balance no faster. It must be at
+    /// least the most one push can be charged (`max_push_fee`), so every
+    /// push fits in an hour. Optional as the floor is.
+    #[serde(default)]
+    pub push_fees_per_hour: Option<u64>,
 }
 
 pub const DEFAULT_GIT_CANISTER_FLOOR: u64 = 1_000_000_000_000;
@@ -91,6 +99,25 @@ pub const DEFAULT_GAS_MARKUP_BPS: u32 = 100;
 pub const DEFAULT_FLOAT_TARGET_TXS: u32 = 1_000;
 pub const DEFAULT_FLOAT_FLOOR_TXS: u32 = 500;
 pub const DEFAULT_FLOAT_MARGIN_TXS: u32 = 10;
+
+/// 2T cycles an hour, about 2 XDR: the most one push can be charged at
+/// the default prices (`max_push_fee`, 1.38T) and room for many ordinary
+/// ones (a push of 2 MB is charged 10B).
+pub const DEFAULT_PUSH_FEES_PER_HOUR: u64 = 2_000_000_000_000;
+
+/// The most one push can be charged at these prices: for the most bytes
+/// or the longest read a push can come to (`git_side::MAX_CHARGED_BYTES`,
+/// `git_side::MAX_CHARGED_READ`).
+pub fn max_push_fee(p: &Pricing) -> u64 {
+    Cover::of(0, 0, p.push_base, p.push_per_byte).charge(MAX_CHARGED_BYTES, MAX_CHARGED_READ)
+}
+
+/// The hourly allowance of push fees in force: the table's, and never
+/// under the most one push can be charged, so every push fits in an hour
+/// under a table stored before `check_pricing` asked for that too.
+fn push_fees_per_hour(p: &Pricing) -> u64 {
+    p.push_fees_per_hour.unwrap_or(DEFAULT_PUSH_FEES_PER_HOUR).max(max_push_fee(p))
+}
 
 /// The most the markup may be: 100%. Past it a mistyped rate would hold
 /// and charge a tenant many times what their gas cost.
@@ -109,6 +136,13 @@ pub fn check_pricing(p: &Pricing) -> Result<(), String> {
     if target == 0 || floor > target {
         return Err(format!(
             "the float's floor ({floor} transactions) must be at most its target ({target}), and the target over 0"
+        ));
+    }
+    let hourly = p.push_fees_per_hour.unwrap_or(DEFAULT_PUSH_FEES_PER_HOUR);
+    let most = max_push_fee(p);
+    if hourly < most {
+        return Err(format!(
+            "push_fees_per_hour ({hourly} cycles) is under the most one push can be charged at these prices ({most}): a push that big would never be taken"
         ));
     }
     Ok(())
@@ -138,6 +172,7 @@ impl Default for Pricing {
             float_target_txs: Some(DEFAULT_FLOAT_TARGET_TXS),
             float_floor_txs: Some(DEFAULT_FLOAT_FLOOR_TXS),
             float_margin_txs: Some(DEFAULT_FLOAT_MARGIN_TXS),
+            push_fees_per_hour: Some(DEFAULT_PUSH_FEES_PER_HOUR),
         }
     }
 }
@@ -152,6 +187,7 @@ pub fn pricing() -> Pricing {
     p.float_target_txs = Some(p.float_target_txs.unwrap_or(DEFAULT_FLOAT_TARGET_TXS));
     p.float_floor_txs = Some(p.float_floor_txs.unwrap_or(DEFAULT_FLOAT_FLOOR_TXS));
     p.float_margin_txs = Some(p.float_margin_txs.unwrap_or(DEFAULT_FLOAT_MARGIN_TXS));
+    p.push_fees_per_hour = Some(p.push_fees_per_hour.unwrap_or(DEFAULT_PUSH_FEES_PER_HOUR));
     p
 }
 
@@ -766,9 +802,10 @@ pub fn can_vote(repo: &str, p: &Principal) -> Result<RepoMeta, String> {
 // --- repo lifecycle ------------------------------------------------------------
 
 /// A repo name taken at this side while the git side is asked to create
-/// it: who holds it, the fee they paid, and the label the git side gave
-/// the name, so a refusal can be refunded and a lost answer settled by
-/// asking again.
+/// it: who holds it, the fee they paid, and the label the name maps to,
+/// so a refusal can be refunded and a lost answer settled by asking
+/// again. From before audit item 7 the label is the one the git side
+/// gave, which was the same.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Reservation {
     owner: Principal,
@@ -776,8 +813,26 @@ struct Reservation {
     label: String,
 }
 
+const RESERVED: &str = "tenancy:reserved:";
+
 fn reservation_key(name: &str) -> String {
-    format!("tenancy:reserved:{name}")
+    format!("{RESERVED}{name}")
+}
+
+/// The repo, or the name reserved for one, that holds `label` at this
+/// side.
+fn label_holder(label: &str) -> Option<String> {
+    let repo = crate::records::repo_meta_all::<RepoMeta>()
+        .into_iter()
+        .find(|(_, m)| m.label.as_deref() == Some(label))
+        .map(|(name, _)| name);
+    repo.or_else(|| {
+        crate::kv::keys_with_prefix(RESERVED)
+            .into_iter()
+            .filter_map(|k| Some((k[RESERVED.len()..].to_string(), crate::kv::get_json::<Reservation>(&k)?)))
+            .find(|(_, r)| r.label == label)
+            .map(|(name, _)| name)
+    })
 }
 
 fn reservation(name: &str) -> Option<Reservation> {
@@ -817,7 +872,7 @@ pub async fn create_repo(name: &str, who: &Principal, operator: bool) -> Result<
     // Every refusal the git side can make, before the fee is taken: an
     // update that returns Err keeps its state changes, so a debit followed
     // by a refused name would keep the fee.
-    let label = match crate::to_git::check_new_repo(name).await {
+    let given = match crate::to_git::check_new_repo(name).await {
         Ok(Ok(label)) => label,
         Ok(Err(e)) => return Err(e),
         Err(f) => {
@@ -826,10 +881,25 @@ pub async fn create_repo(name: &str, who: &Principal, operator: bool) -> Result<
             ))
         }
     };
+    // The label is the one the name maps to, made here, and the repo
+    // takes it only if no repo here holds it (below; audit item 7): the
+    // name service announces the repo under it, and one the git side gave
+    // could be another repo's.
+    let label = ic_git_types::labels::repo_label(name)?;
+    if given != label {
+        return Err(format!(
+            "the git side gave '{name}' the label '{given}', not '{label}', the one the name maps to; nothing was charged"
+        ));
+    }
     // Another creation of the name may have got this far while the git
     // side answered.
     if reservation(name).is_some() || repo_exists(name) {
         return Err(format!("repo name '{name}' was taken while the git side answered"));
+    }
+    if let Some(holder) = label_holder(&label) {
+        return Err(format!(
+            "repo name '{name}' maps to the label '{label}', which repo '{holder}' already holds"
+        ));
     }
     let fee = if operator { 0 } else { pricing().create_repo };
     if fee > 0 {
@@ -1739,7 +1809,20 @@ pub fn charge_push(repo: &str, bytes: usize) -> Result<(), String> {
 /// canister paid to take it in and read it, and refused for want of the
 /// fee it would have cost its payer nothing. Answered, the fee is counted
 /// as charged to the payer the git side named (`count_charged`).
+///
+/// What the git side asks is checked as far as this side can (audit item
+/// 7): a charge for more than any push comes to is refused, and an owner
+/// is charged no more for pushes than the hour's allowance
+/// (`push_fees_per_hour`, `push_allowance`). A push whose fee is over
+/// what is left of it is refused, and a refused push pays no more of it
+/// than is left.
 pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
+    if c.bytes > MAX_CHARGED_BYTES || c.read > MAX_CHARGED_READ {
+        return Err(format!(
+            "a charge for {} bytes and a read of {} cycles is more than any push comes to ({MAX_CHARGED_BYTES} bytes, {MAX_CHARGED_READ} cycles)",
+            c.bytes, c.read
+        ));
+    }
     let mut m = existing(repo)?;
     let p = pricing();
     let fee = Cover::of(0, 0, p.push_base, p.push_per_byte).charge(c.bytes, c.read);
@@ -1755,17 +1838,28 @@ pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
         return Ok(());
     }
     let owner = m.owner.expect("non-exempt repo has an owner");
+    let (hourly, now) = (push_fees_per_hour(&p), now_ns());
+    let left = push_allowance(&owner, hourly, now);
     if c.refused {
-        let take = fee.min(balance(&owner));
+        let take = fee.min(balance(&owner)).min(left);
         if take > 0 {
             debit(&owner, take, "a refused push")?;
+            set_push_allowance(&owner, left - take, now);
             crate::funding::earn(take);
         }
     } else {
         if m.delinquent {
             return Err(format!("repo {repo} is behind on storage rent; deposit cycles to resume"));
         }
+        if fee > left {
+            let ns = ((fee - left) as u128 * HOUR_NS as u128).div_ceil(hourly.max(1) as u128);
+            let minutes = ns.div_ceil(60_000_000_000);
+            return Err(format!(
+                "repo {repo}'s owner has been charged the push fees an hour allows ({hourly} cycles, push_fees_per_hour); this push's fee of {fee} cycles fits again in {minutes} minutes"
+            ));
+        }
         debit(&owner, fee, "push")?;
+        set_push_allowance(&owner, left - fee, now);
         // The push is git-side work: its fee funds the git canister.
         crate::funding::earn(fee);
         m.storage_bytes = m.storage_bytes.saturating_add(c.bytes);
@@ -1773,6 +1867,40 @@ pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
     }
     count_charged(c.payer, fee);
     Ok(())
+}
+
+const HOUR_NS: u64 = 3_600_000_000_000;
+
+thread_local! {
+    /// Each owner's push allowance as last spent (`push_allowance`): what
+    /// was left, and when. An owner charged nothing for an hour has it
+    /// whole, as one with no entry does, and their entry is dropped. On
+    /// the heap: an upgrade, which only the governor makes, gives every
+    /// owner the whole of it again.
+    static PUSH_ALLOWANCE: std::cell::RefCell<BTreeMap<Principal, (u64, u64)>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+/// What `owner` may still be charged for pushes at `now`, of an hourly
+/// allowance of `hourly`: that, less what pushes were charged, each charge
+/// given back evenly over the hour after it.
+fn push_allowance(owner: &Principal, hourly: u64, now: u64) -> u64 {
+    PUSH_ALLOWANCE.with(|a| match a.borrow().get(owner) {
+        None => hourly,
+        Some(&(left, at)) => {
+            let back = hourly as u128 * now.saturating_sub(at) as u128 / HOUR_NS as u128;
+            (left as u128 + back).min(hourly as u128) as u64
+        }
+    })
+}
+
+/// Record what `owner` has `left` of the allowance at `now`.
+fn set_push_allowance(owner: &Principal, left: u64, now: u64) {
+    PUSH_ALLOWANCE.with(|a| {
+        let mut a = a.borrow_mut();
+        a.retain(|_, (_, at)| now.saturating_sub(*at) < HOUR_NS);
+        a.insert(*owner, (left, now));
+    });
 }
 
 /// Charge a deploy-queue action (an IC install, an EVM deploy or publish).
@@ -2462,6 +2590,77 @@ mod tests {
         credit(&owner, 10_000_000_000);
         create_repo("My_Labelled", &owner, false).unwrap();
         assert_eq!(meta("My_Labelled").unwrap().label.as_deref(), Some("my-labelled"));
+    }
+
+    /// What the git side asks to charge is checked as far as this side
+    /// can (audit item 7): no charge for more bytes, or a longer read,
+    /// than a push comes to, and no owner charged more for pushes than
+    /// the hour's allowance, which comes back evenly over the hour.
+    #[test]
+    fn push_charges_are_bounded_and_so_is_their_rate() {
+        let start = 1_000 * HOUR_NS;
+        set_test_now(start);
+        let (owner, other) = (p(36), p(37));
+        for who in [owner, other] {
+            credit(&who, 100_000_000_000_000);
+        }
+        create_repo("t-drain", &owner, false).unwrap();
+        create_repo("t-other", &other, false).unwrap();
+        let before = balance(&owner);
+        let at = |bytes, read| PushCharge { bytes, read, ..PushCharge::default() };
+        for c in [
+            at(MAX_CHARGED_BYTES + 1, 0),
+            at(0, MAX_CHARGED_READ + 1),
+            PushCharge { refused: true, ..at(MAX_CHARGED_BYTES + 1, 0) },
+        ] {
+            let e = charge("t-drain", c).unwrap_err();
+            assert!(e.contains("more than any push comes to"), "{e}");
+        }
+        assert_eq!(balance(&owner), before);
+        assert_eq!(meta("t-drain").unwrap().storage_bytes, 0);
+
+        // The largest push fits in an hour once. The next is refused, and
+        // a refused push pays no more than is left of the hour's.
+        let pr = pricing();
+        let (most, hourly) = (max_push_fee(&pr), pr.push_fees_per_hour.unwrap());
+        assert_eq!(hourly, DEFAULT_PUSH_FEES_PER_HOUR);
+        assert!(most < hourly && hourly < 2 * most, "{most} {hourly}");
+        charge("t-drain", at(MAX_CHARGED_BYTES, 0)).unwrap();
+        assert_eq!(balance(&owner), before - most);
+        let e = charge("t-drain", at(MAX_CHARGED_BYTES, 0)).unwrap_err();
+        assert!(e.contains("fits again in 24 minutes"), "{e}");
+        assert_eq!(balance(&owner), before - most);
+        charge("t-drain", PushCharge { refused: true, ..at(MAX_CHARGED_BYTES, 0) }).unwrap();
+        assert_eq!(balance(&owner), before - hourly, "the rest of the hour's allowance");
+        assert!(charge("t-drain", at(0, 0)).is_err(), "not even the base fee");
+        // Another owner's allowance is theirs.
+        charge("t-other", at(MAX_CHARGED_BYTES, 0)).unwrap();
+
+        // It comes back evenly: half an hour on, half of it.
+        set_test_now(start + HOUR_NS / 2);
+        assert_eq!(push_allowance(&owner, hourly, now_ns()), hourly / 2);
+        assert!(charge("t-drain", at(MAX_CHARGED_BYTES, 0)).is_err());
+        charge("t-drain", at(1_000, 0)).unwrap();
+        // An hour after an owner's last charge it is whole, and their
+        // entry is gone with the next charge of anyone's.
+        set_test_now(start + 2 * HOUR_NS);
+        assert_eq!(push_allowance(&owner, hourly, now_ns()), hourly);
+        charge("t-other", at(1_000, 0)).unwrap();
+        PUSH_ALLOWANCE.with(|a| assert_eq!(a.borrow().keys().collect::<Vec<_>>(), vec![&other]));
+        charge("t-drain", at(MAX_CHARGED_BYTES, 0)).unwrap();
+
+        // A table whose allowance is under the largest push is refused,
+        // and so is one whose prices make the largest push more than the
+        // default allowance, unless it raises the allowance too.
+        assert!(check_pricing(&Pricing { push_fees_per_hour: Some(most), ..pr.clone() }).is_ok());
+        let e = check_pricing(&Pricing { push_fees_per_hour: Some(most - 1), ..pr.clone() }).unwrap_err();
+        assert!(e.contains("push_fees_per_hour"), "{e}");
+        let dear = Pricing { push_per_byte: 10_000, push_fees_per_hour: None, ..pr.clone() };
+        assert!(check_pricing(&dear).is_err());
+        assert!(check_pricing(&Pricing { push_fees_per_hour: Some(max_push_fee(&dear)), ..dear.clone() }).is_ok());
+        // One stored before the check had it is held to it all the same.
+        assert_eq!(push_fees_per_hour(&dear), max_push_fee(&dear));
+        assert_eq!(push_fees_per_hour(&pr), hourly);
     }
 
     /// A controller off the allowlist is an operator for billing too, and
@@ -3238,6 +3437,84 @@ mod tests {
         create_repo("t-meanwhile-2", &alice, false).unwrap();
         assert_eq!(balance(&alice), 8 * fee, "the other call's settlement stands: no refund");
         assert_eq!(meta("t-meanwhile-2").unwrap().owner, Some(alice));
+        crate::to_git::set_test_side(None);
+    }
+
+    /// A git side that takes every name, under the label it is told to
+    /// give or the one the name maps to: one that would hand a new repo
+    /// another repo's name in the name service.
+    struct Lying {
+        real: Flaky,
+        label: std::cell::RefCell<Option<String>>,
+    }
+
+    impl ic_git_types::git_side::GitSide for Lying {
+        fn set_deploy_configs<'a>(&'a self, repo: &'a str, seq: u64, configs: ic_git_types::git_side::DeployConfigs) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
+            self.real.set_deploy_configs(repo, seq, configs)
+        }
+        fn set_push_policy<'a>(&'a self, repo: &'a str, seq: u64, policy: ic_git_types::git_side::PushPolicy) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
+            self.real.set_push_policy(repo, seq, policy)
+        }
+        fn set_cover<'a>(&'a self, payer: Principal, seq: u64, cover: ic_git_types::git_side::Cover) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
+            self.real.set_cover(payer, seq, cover)
+        }
+        fn set_approved<'a>(&'a self, repo: &'a str, seq: u64, approved: Option<Vec<String>>, retry: Option<ic_git_types::git_side::Retry>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<()>> {
+            self.real.set_approved(repo, seq, approved, retry)
+        }
+        fn set_site<'a>(&'a self, repo: &'a str, root: String) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
+            self.real.set_site(repo, root)
+        }
+        fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
+            self.real.set_site_domains(repo, domains)
+        }
+        fn check_new_repo<'a>(&'a self, name: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<String, String>>> {
+            let label = self.label.borrow().clone().unwrap_or_else(|| ic_git_types::labels::repo_label(name).unwrap());
+            ic_git_types::side::ready(Ok(Ok(label)))
+        }
+        fn create_repo<'a>(&'a self, name: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
+            self.real.create_repo(name)
+        }
+        fn has_commit<'a>(&'a self, repo: &'a str, oid: &'a ic_git_types::oid::Oid) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<bool>> {
+            self.real.has_commit(repo, oid)
+        }
+        fn standings<'a>(&'a self, repo: &'a str, keys: Vec<String>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Vec<ic_git_types::git_side::Standing>>> {
+            self.real.standings(repo, keys)
+        }
+        fn record_artifact<'a>(&'a self, repo: &'a str, kind: ic_git_types::git_side::RecordKind) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<ic_git_types::git_side::Attested, String>>> {
+            self.real.record_artifact(repo, kind)
+        }
+        fn release_job<'a>(&'a self, repo: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<ic_git_types::git_side::Release, String>>> {
+            self.real.release_job(repo)
+        }
+    }
+
+    /// The label a repo takes is the one its name maps to, made here, and
+    /// one no repo or reservation here holds, whatever the git side says
+    /// (audit item 7). Nothing is charged for a name refused for it.
+    #[test]
+    fn a_repo_takes_no_label_the_git_side_gives() {
+        let owner = p(49);
+        let fee = pricing().create_repo;
+        credit(&owner, 10 * fee);
+        create_repo("t-victim", &owner, false).unwrap();
+        crate::kv::set_json(&reservation_key("t-waiting"), &Reservation { owner, fee: 0, label: "t-waiting".into() });
+        let git = Rc::new(Lying { real: Flaky::new(), label: std::cell::RefCell::new(Some("t-victim".into())) });
+        crate::to_git::set_test_side(Some(git.clone()));
+        let before = balance(&owner);
+
+        let e = create_repo("t-thief", &owner, false).unwrap_err();
+        assert!(e.contains("gave 't-thief' the label 't-victim', not 't-thief'"), "{e}");
+        *git.label.borrow_mut() = None;
+        for (name, holder) in [("T_Victim", "t-victim"), ("T.Waiting", "t-waiting")] {
+            let e = create_repo(name, &owner, false).unwrap_err();
+            assert!(e.contains(&format!("which repo '{holder}' already holds")), "{e}");
+            assert!(reservation(name).is_none() && !repo_exists(name));
+        }
+        assert!(reservation("t-thief").is_none() && !repo_exists("t-thief"));
+        assert_eq!(balance(&owner), before, "nothing charged");
+
+        create_repo("t-honest", &owner, false).unwrap();
+        assert_eq!(meta("t-honest").unwrap().label.as_deref(), Some("t-honest"));
         crate::to_git::set_test_side(None);
     }
 
