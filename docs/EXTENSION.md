@@ -119,14 +119,16 @@ controllers, never ic-git's. For each canister:
   hash is the repo's `<repo>#app` record, read from the registry through
   the same two RPCs that must agree: a governed backend running a build
   the voters approved. Allowed. Or ic-git itself: its one controller is
-  the governor pinned in the core (`7kkwl-...`, docs/GOVERNOR.md), whose
+  the governor pinned in the core (`egbya-...` since 2026-11-29, in
+  place of `7kkwl-...`; docs/GOVERNOR.md), whose
   certified state shows no controllers and the module `verified.json`
   records for it, and ic-git's certified module hash is the
   `ic-git#canister` record. ic-git's code then changes only by its
   approvers' vote, and the chain says which build it runs. Or the git
   canister, when it serves the site: likewise under its own governor,
-  pinned in the core (`DEFAULTS.gitGovernor`, `3hps4-...`, installed at
-  step 15 of the split; a client without the pin judges the git canister
+  pinned in the core (`DEFAULTS.gitGovernor`, `eba6u-...` since
+  2026-11-29, in place of `3hps4-...` from step 15 of the split; a
+  client without the pin, or with an older one, judges the git canister
   ungoverned), and running what `ic-git#git` records.
 - **governed** -- ic-git (or the git canister) under that governor, but running a module the
   `ic-git#canister` record does not name (yet: the record follows an

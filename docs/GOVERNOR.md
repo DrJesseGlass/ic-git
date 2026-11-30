@@ -78,22 +78,22 @@ governor that has handed its target over takes no change at all, only
 reads. It saves cycles and decides nothing: every method checks its
 caller as before.
 
-The two governors in place run the module from before it
-(`a71ff65d...641f`) and cannot be upgraded: anyone can still send
-either a message of 2 MiB and have it pay. The filter reaches a
-governed canister only by a handover to a governor newly installed
-from this code, which the clients would then have to pin in place of
-the old one. Nor can anyone read what the two hold: `canister_status`
-answers controllers alone and they have none. The code from 2026-11 has
-a public `cycle_balance` for that, which reaches them the same way.
-Anyone can add cycles to either (`dfx canister deposit-cycles`), seen
-or not. What can be seen of the two is whether they answer: one out of
-cycles freezes and answers nothing, and is uninstalled once what it holds
-runs out, which takes every upgrade of the canister it governs with it.
-So the six-hourly watch (`tools/check-module-hash.sh`) asks each
-governor's `info` query, and fails, naming the deposit, when a governor
-is frozen; it reads `cycle_balance` too, which the two in place do not
-have.
+The first two governors (`7kkwl`, ic-git's from 2026-10-14, and
+`3hps4`, the git canister's from 2026-11-16) ran the module from before
+it (`a71ff65d...641f`) and could not be upgraded: anyone could send
+either a message of 2 MiB and have it pay. A filter reaches a governed
+canister only by a handover to a governor newly installed from this
+code, which the clients then pin in place of the old one; that was done
+on 2026-11-29 ("The handover of 2026-11-29", below). Nor can anyone
+read what a governor holds through `canister_status`, which answers
+controllers alone, and a governor has none; the code from 2026-11 has a
+public `cycle_balance` for that. Anyone can add cycles to a governor
+(`dfx canister deposit-cycles`). One out of cycles freezes and answers
+nothing, and is uninstalled once what it holds runs out, which takes
+every upgrade of the canister it governs with it. So the six-hourly
+watch (`tools/check-module-hash.sh`) asks each governor's `info` query,
+and fails, naming the deposit, when a governor is frozen, and it holds
+each governor's `cycle_balance` to the same floor as the canisters.
 
 ## Following it
 
@@ -143,10 +143,13 @@ which the governor refuses everything and the successor can upgrade.
 
 ## Putting it in place (mainnet)
 
-Done 2026-10-11 to 14: the governor is `7kkwl-baaaa-aaaab-ag6rq-cai`,
-ic-git's only controller, with two approvers at 1 of 2 (the operator's
-key and an offline backup). VERIFIED.md, "The governor", has the record.
-The steps, for a successor or a rehearsal:
+Done 2026-10-11 to 14 with `7kkwl-baaaa-aaaab-ag6rq-cai`, ic-git's
+only controller until 2026-11-29, with two approvers at 1 of 2 (the
+operator's key and an offline backup). Since then its successor,
+`egbya-oiaaa-aaaab-ahgaq-cai`, with the same approvers and threshold, is
+ic-git's only controller ("The handover of 2026-11-29", below).
+VERIFIED.md, "The governor", has the record. The steps, for a successor
+or a rehearsal:
 
 Each step is the operator's, from a terminal (the controller identity is
 passphrase-encrypted). Steps 1 to 4 can all be undone; step 5 cannot.
@@ -208,15 +211,17 @@ governor, the governor's controllers empty, and the module hash ==
 ## The second governor
 
 The git canister (docs/CANISTER_SPLIT.md, `34koz-jyaaa-aaaab-ahejq-cai`)
-has a governor of its own: `3hps4-taaaa-aaaab-ahela-cai`, a second
-instance of the same module (`a71ff65d...641f`, the artifact this one
-runs, installed again rather than rebuilt), with the git canister as
-its target and the same approvers and threshold, 1 of 2, from init. It
-was put in place on 2026-11-16 by the split's step 15 the way this one
-was: installed, its controller removed, one trial upgrade through it
-with the operator still a controller (proposal 1, the module the git
-canister already ran), then the handover. Certified since: the git
-canister's controllers `[3hps4...]`, the governor's `[]`. After an
+has a governor of its own: since 2026-11-29 `eba6u-dqaaa-aaaab-ahgaa-cai`
+("The handover of 2026-11-29", below). The first was
+`3hps4-taaaa-aaaab-ahela-cai`, a second instance of the module 7kkwl
+ran (`a71ff65d...641f`, installed again rather than rebuilt), with the
+git canister as its target and the same approvers and threshold, 1 of
+2, from init. It was put in place on 2026-11-16 by the split's step 15
+the way the first was: installed, its controller removed, one trial
+upgrade through it with the operator still a controller (proposal 1,
+the module the git canister already ran), then the handover. Certified
+from then: the git canister's controllers `[3hps4...]`, the governor's
+`[]`. After an
 upgrade it asks the git canister for `ic-git#git`, which the git
 canister asks the authority to publish; before the cut (step 16.4) the
 authority did not take that message, so the trial's record publish
@@ -225,7 +230,8 @@ cut, published the first `ic-git#git` record (2026-11-16, Sepolia tx
 `0x8cd09003...de7c`). Proposal 3 (2026-11-17) was its first real
 release, v0.3.12, proposal 4 the next, v0.3.13, proposal 5 v0.3.14,
 proposal 6 v0.3.15 (both 2026-11-18), proposal 7 v0.3.16
-(2026-11-22) and proposal 8 v0.3.17 (2026-11-29). `tools/governor.sh`
+(2026-11-22) and proposal 8 v0.3.17 (2026-11-29), its last release
+before its handover, proposal 9. `tools/governor.sh`
 names the governor it was run for in the next-step hints it prints: a
 vote cast without `GOVERNOR=` goes to ic-git's governor, which has no
 such proposal and says so.
@@ -235,3 +241,41 @@ The clients pin it beside this one (`DEFAULTS.gitGovernor`);
 `tools/governor.sh` drives it with `GOVERNOR=git_governor`, the name
 `canister_ids.json` holds it under. It has no feed yet: its `proposals`
 and `log` are the public record.
+
+## The handover of 2026-11-29
+
+Both governors were replaced by governors installed from v0.3.17's
+build (`b404b94e...8a7d`, `governor-26ecced.wasm.gz`, which CI built to
+the same bytes), with the ingress filter and `cycle_balance` ("Its
+cycles"): `egbya-oiaaa-aaaab-ahgaq-cai` for ic-git and
+`eba6u-dqaaa-aaaab-ahgaa-cai` for the git canister, each with the
+approvers and threshold of the one it replaced, 1 of 2. Each went the
+way the first was put in place, with the operator's key between the old
+governor and the new, so a trial could run while the key could still
+repair anything:
+
+1. The new governor created with 2T cycles and installed with its
+   target, approvers and threshold; then its only controller removed.
+2. The old governor's Handover named the operator's key, `3kq6u-...`,
+   the target's only controller (3hps4's proposal 9, 7kkwl's proposal
+   12), on one approval. The old governor is inert since: its `info`
+   says `handed_over_to`, and it takes no change.
+3. The key added the new governor as a second controller, and the new
+   governor's proposal 1 installed the module the target already ran
+   and published its record (`ic-git#git`, Sepolia block 12240136;
+   `ic-git#canister`, block 12240167).
+4. The key set the new governor as the target's only controller, its
+   last act as one. For ic-git, `feed_set_governor` then pointed the
+   feed at it.
+
+The git canister went first. Neither canister checks the other's
+controllers once the authority has named its git canister
+(`peer::name_git`), and each canister's `registry_publish_canister`
+takes any controller, so the time under the key changed nothing else.
+A `propose` from someone who is not an approver now traps in
+`inspect_message`, before the governor pays for it. The old governors
+keep their cycles and answer reads, and nothing can change them. The
+clients pin the new two (`DEFAULTS.governor`, `DEFAULTS.gitGovernor`);
+a client from before those pins judges both canisters ungoverned
+(warned, never blocked) until it updates. `tools/governor.sh` names
+them `governor` and `git_governor`, as it named the old two.
