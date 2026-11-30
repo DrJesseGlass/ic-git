@@ -809,6 +809,7 @@ dependencies = [
  "ic-http-certification",
  "ic-multisig",
  "ic-stable-structures",
+ "miniz_oxide",
  "serde",
  "serde_json",
  "sha1",

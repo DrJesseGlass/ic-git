@@ -212,10 +212,10 @@ the push would be charged is more than the cover has left; an object
 being deflated counts what it has come to so far. The work since the
 last check may take the charge past the cover by that much: the
 authority then finds the fee more than the balance, and the push is
-refused and charged what the balance holds. A zlib stream longer than
-any deflate of its content need be is stored deflated afresh, so that
-no later read pays for its padding again, and the walks that run after
-a push is charged (the approval walk of a votes-gated site) read a
+refused and charged what the balance holds. Every object is stored
+with a zlib stream deflated here, never the client's (Operator notes,
+"Stored streams"), so no later read pays for a padded stream's padding
+again, and the walks that run after a push is charged (the approval walk of a votes-gated site) read a
 commit's tree and parent lines, not its message. A push is charged the
 push base and the larger of its bytes' price and its read's cost, at a
 cycle an instruction (the price on a subnet of 13 nodes; a larger one
@@ -1216,6 +1216,28 @@ depends on them.
   `failed_gas_transfers` by what its ledger shows. `set_gas_ledger`
   names a gas ledger other than the chain's ck ledger (the local e2e
   names a stand-in); a balance stays on the ledger it was deposited on.
+- Stored streams (audit item 6): an object's stored value carries the
+  zlib stream a fetch sends git, as it is. Until 2026-11 a pack's whole
+  entries were stored with the stream the client sent, and the inflate
+  here (flate2's, a stream at a time) reads a match that reaches back
+  past the start of the output as zeros, where zlib refuses the stream
+  ("invalid distance too far back"). Such an object was taken in, its
+  oid computed over the zeros, and every clone of a repo that held it
+  failed in git, for good: the first value stored for an oid is the one
+  kept, and the oid of a file that is built (an app's wasm) is known
+  before it is pushed, so anyone could push it first, to a repo of their
+  own. Now every object is stored with a stream deflated here.
+  `restream_objects` (operators) repairs what was stored before: it
+  walks the store a page at a time, from `(null)` and then after the oid
+  each page names as `next`, until a page names none, and gives each
+  object whose stream zlib refuses (by miniz's inflate into one buffer,
+  which agrees with zlib where the streaming inflate does not) a stream
+  deflated here, of the content the store reads in it. A page lists the
+  objects it restreamed, and those whose stream does not inflate even
+  here to content of their oid, left as they are. Run it once after the
+  release that brings it. It changes no stream git accepts, since a
+  fetch being streamed is rebuilt from the stored streams a chunk at a
+  time.
 - `charge_rent_now` runs a rent tick on demand; the timer runs hourly and is
   re-armed on every upgrade.
 - Existing repos (`evm-demo`, `registry`, `ic-git`) are ownerless and exempt.

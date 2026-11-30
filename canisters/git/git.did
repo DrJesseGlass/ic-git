@@ -60,6 +60,13 @@ type Cursor = record { kind : Kind; after : opt blob };
 type Record = record { kind : Kind; key : blob; value : blob };
 type Page = record { records : vec Record; next : opt Cursor };
 type ResultPage = variant { Ok : Page; Err : text };
+type Restreamed = record {
+  checked : nat64;
+  restreamed : vec text;
+  unreadable : vec text;
+  next : opt text;
+};
+type ResultRestreamed = variant { Ok : Restreamed; Err : text };
 type Digest = record { done : bool; records : nat64; bytes : nat64; sha256 : opt text };
 type ResultDigest = variant { Ok : Digest; Err : text };
 type ImportStatus = record {
@@ -181,6 +188,9 @@ service : (InitArg) -> {
   // admin API (authorized principals only)
   put_object : (text, blob) -> (ResultText);
   set_ref : (text, text, text) -> (Result);
+  // the repair of stored streams git refuses (operators): a page at a
+  // time, from the first object, then after the oid each page names
+  restream_objects : (opt text) -> (ResultRestreamed);
   dead_push_tokens : () -> (vec text) query;
   purge_dead_push_token : (text) -> (Result);
 

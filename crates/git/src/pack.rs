@@ -554,9 +554,10 @@ impl Prepared {
             .map(|(oid, value)| {
                 // Another push may have stored it since `prepare`, and the
                 // first value is the one kept: the same object, but its
-                // zlib stream may differ (a client's, or deflated here),
-                // and a fetch being streamed is rebuilt from the stored
-                // streams chunk by chunk, so one must not change under it.
+                // zlib stream may differ (one stored before 2026-11 may be
+                // the client's), and a fetch being streamed is rebuilt from
+                // the stored streams chunk by chunk, so one must not change
+                // under it.
                 if let Some(value) = value {
                     if !store::has_object(&oid) {
                         store::put_stored(oid, value);
@@ -625,19 +626,11 @@ pub fn read(data: &[u8], meter: &mut Meter) -> Result<Prepared, String> {
         let entry_start = pos;
         let (type_code, size, p) = parse_entry_header(data, pos)?;
         pos = p;
-        let (object_type, content, zlib) = match type_code {
+        let (object_type, content) = match type_code {
             1..=4 => {
                 let (content, consumed) = inflate_entry(data, pos, size, &mut work)?;
-                // The wire zlib stream is what the store keeps, as it is,
-                // unless it is longer than any deflate of the content need
-                // be (store::zlib_bound): blocks that hold nothing cost
-                // inflating them thousands of instructions a byte, and every
-                // later read of the object (a push's checks, a fetch) would
-                // pay that again. Such a stream is deflated here afresh.
-                let zlib = data.get(pos..pos + consumed).ok_or("truncated pack entry")?;
                 pos += consumed;
-                let zlib = (consumed <= store::zlib_bound(content.len())).then_some(zlib);
-                (ObjectType::from_pack_code(type_code).unwrap(), content, zlib)
+                (ObjectType::from_pack_code(type_code).unwrap(), content)
             }
             OFS_DELTA | REF_DELTA => {
                 let base_oid = if type_code == OFS_DELTA {
@@ -663,7 +656,7 @@ pub fn read(data: &[u8], meter: &mut Meter) -> Result<Prepared, String> {
                         .ok_or_else(|| format!("delta base {} missing", store::oid_hex(&base_oid)))??,
                 };
                 inflated += base.len() as u64;
-                (base_type, apply_delta_metered(&base, &delta, &mut work)?, None)
+                (base_type, apply_delta_metered(&base, &delta, &mut work)?)
             }
             t => return Err(format!("unsupported pack entry type {t}")),
         };
@@ -675,10 +668,12 @@ pub fn read(data: &[u8], meter: &mut Meter) -> Result<Prepared, String> {
         let value = if held.contains_key(&oid) || store::has_object(&oid) {
             None
         } else {
-            let value = match zlib {
-                Some(zlib) => store::stored_value_zlib(object_type, content.len(), zlib),
-                None => store::stored_value_metered(object_type, &content, &mut work, &storing)?,
-            };
+            // Deflated here, a whole entry's as a delta's: the store serves
+            // its stream to git as it is, and the one the client sent may
+            // inflate here and not in git (store::sound_zlib), or be padded
+            // with blocks that hold nothing, which every later read would
+            // pay for again.
+            let value = store::stored_value_metered(object_type, &content, &mut work, &storing)?;
             stored_bytes.set(stored_bytes.get() + value.len() as u64);
             held.insert(oid, objects.len());
             Some(value)
@@ -923,9 +918,8 @@ mod tests {
 
     /// A stream padded with blocks that hold nothing is read a step of
     /// input at a time, each step asked about, though it makes nothing;
-    /// and it is stored deflated afresh, so no later read pays for the
-    /// padding again. A stream of the length a deflate makes is stored as
-    /// it came.
+    /// and it is stored deflated afresh, as every entry is, so no later
+    /// read pays for the padding again.
     #[test]
     fn a_padded_stream_is_read_in_steps_and_stored_afresh() {
         let content = b"padded, and then some";
@@ -940,13 +934,42 @@ mod tests {
         assert!(steps.len() > zlib.len() / (4 << 10) && steps.iter().all(|n| *n <= 4 << 10), "{} steps", steps.len());
         let prepared = prepare(&pack_of_stream(ObjectType::Blob as u8, content.len() as u64, &zlib)).unwrap();
         let value = prepared.objects[0].1.clone().unwrap();
-        assert!(value.len() - 5 <= store::zlib_bound(content.len()), "{}", value.len());
-        assert_eq!(store::parse_stored(&value), (ObjectType::Blob, content.to_vec()));
-        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        std::io::Write::write_all(&mut enc, b"as it came").unwrap();
-        let honest = enc.finish().unwrap();
-        let prepared = prepare(&pack_of_stream(ObjectType::Blob as u8, 10, &honest)).unwrap();
-        assert_eq!(&prepared.objects[0].1.as_ref().unwrap()[5..], honest.as_slice());
+        assert_eq!(value, store::stored_value(ObjectType::Blob, content));
+    }
+
+    /// A whole entry is stored with a stream deflated here, never the
+    /// client's, however sound: here one of another level.
+    #[test]
+    fn a_whole_entry_is_stored_deflated_here() {
+        let content = b"as it came, as it came, as it came";
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+        std::io::Write::write_all(&mut enc, content).unwrap();
+        let sent = enc.finish().unwrap();
+        let prepared = prepare(&pack_of_stream(ObjectType::Blob as u8, content.len() as u64, &sent)).unwrap();
+        let value = prepared.objects[0].1.clone().unwrap();
+        assert_ne!(&value[5..], sent.as_slice());
+        assert_eq!(value, store::stored_value(ObjectType::Blob, content));
+    }
+
+    /// A stream with a match that reaches back past the start of the
+    /// output (made by hand: a copy of three bytes from one back, before
+    /// any byte, then "hello"). The inflate here reads the three as zeros
+    /// and zlib refuses the stream, so stored as it came, its object would
+    /// fail every fetch in git; it is stored with a stream deflated here,
+    /// of what it was read as, the content its oid is computed over.
+    #[test]
+    fn a_stream_git_refuses_is_stored_as_git_reads_it() {
+        let sent = hex::decode("780103828cd49c9c7c00062f0215").unwrap();
+        let content = b"\0\0\0hello";
+        assert!(!store::sound_zlib(&sent, content.len()));
+        let oid = store::oid_of(ObjectType::Blob, content);
+        let prepared = prepare(&pack_of_stream(ObjectType::Blob as u8, content.len() as u64, &sent)).unwrap();
+        assert_eq!(prepared.store(), vec![oid]);
+        let stored = store::get_object_stored(&oid).unwrap();
+        assert!(store::sound_zlib(stored.zlib(), content.len()));
+        assert_eq!(stored.content(), content);
+        let fetched = build_pack(&[(oid, ObjectType::Blob)]);
+        assert_eq!(&fetched[12 + 1..fetched.len() - 20], stored.zlib());
     }
 
     /// An empty entry inflates nothing, and is asked about all the same:
@@ -1137,31 +1160,27 @@ mod tests {
         assert_eq!(prepare(&pack).unwrap().stored_bytes(), 0);
     }
 
-    /// Two pushes read before either is stored: the object keeps the
-    /// stream that was stored first.
+    /// A push read before the object is stored by another way: the
+    /// object keeps the stream that was stored first, here one at another
+    /// compression level (a client's, as one stored before 2026-11 may
+    /// be), not the one the push would store.
     #[test]
     fn an_object_stored_meanwhile_keeps_its_first_stream() {
         let content = b"overlap overlap overlap overlap overlap overlap".repeat(20);
         let oid = store::oid_of(ObjectType::Blob, &content);
-        // The same object as a whole entry at another compression level,
-        // so its stream differs from the one the store would deflate.
-        let mut pack = Vec::new();
-        pack.extend_from_slice(b"PACK");
-        pack.extend_from_slice(&2u32.to_be_bytes());
-        pack.extend_from_slice(&1u32.to_be_bytes());
-        push_entry_header(&mut pack, ObjectType::Blob as u8, content.len() as u64);
-        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut enc, &content).unwrap();
-        pack.extend_from_slice(&enc.finish().unwrap());
-        let digest: [u8; 20] = Sha1::digest(&pack).into();
-        pack.extend_from_slice(&digest);
-
-        let late = prepare(&pack).unwrap();
+        let late = prepare(&pack_of_stream(ObjectType::Blob as u8, content.len() as u64, &enc.finish().unwrap())).unwrap();
         assert!(late.stored_bytes() > 0);
-        store::put_object(ObjectType::Blob, &content);
-        let first = store::get_object_stored(&oid).unwrap().zlib().to_vec();
+        let mut first = vec![ObjectType::Blob as u8];
+        first.extend_from_slice(&(content.len() as u32).to_le_bytes());
+        let mut enc = flate2::write::ZlibEncoder::new(first, flate2::Compression::none());
+        std::io::Write::write_all(&mut enc, &content).unwrap();
+        let first = enc.finish().unwrap();
+        assert_ne!(first, store::stored_value(ObjectType::Blob, &content));
+        store::put_stored(oid, first.clone());
         assert_eq!(late.store(), vec![oid]);
-        assert_eq!(store::get_object_stored(&oid).unwrap().zlib(), first.as_slice());
+        assert_eq!(store::get_object_stored(&oid).unwrap().zlib(), &first[5..]);
     }
 
     #[test]

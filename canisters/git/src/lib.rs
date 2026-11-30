@@ -731,6 +731,16 @@ fn set_ref(repo: String, refname: String, oid_hex: String) -> Result<(), String>
     Ok(())
 }
 
+/// One page of the repair of stored streams git refuses (operators;
+/// store::restream_page): from the first object with no oid, then after
+/// the oid each page names as its `next`, until a page names none.
+#[ic_cdk::update(guard = "is_admin")]
+fn restream_objects(after: Option<String>) -> Result<store::Restreamed, String> {
+    transfer::check_unfrozen()?;
+    let after = after.map(|a| store::parse_oid(&a)).transpose()?;
+    Ok(store::restream_page(after.as_ref(), store::RESTREAM_PAGE))
+}
+
 // --- the move to the git canister (docs/CANISTER_SPLIT.md, step 13) ---------
 //
 // The freeze, the paged export and its digest, as the combined canister
