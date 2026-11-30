@@ -5,15 +5,18 @@ Human-readable companion to `verified.json` (the machine-readable record that
 any row yourself: REPRODUCIBLE_BUILD.md. What a row does and does not prove:
 the "Residual assumptions" and "Trusting trust" sections of the same file.
 
-Canister: `umobs-yiaaa-aaaab-agyrq-cai`. Controller since 2026-10-14: the
-governor `7kkwl-baaaa-aaaab-ag6rq-cai` alone (below, "The governor").
-Since the cut of 2026-11-16 (docs/CANISTER_SPLIT.md, step 16) it runs
-the authority build: the registry's publisher, the accounts, votes and
-deploys, and a redirect for the old site and remote URLs. The git
-canister `34koz-jyaaa-aaaab-ahejq-cai`, controlled since 2026-11-16 by
-its own governor `3hps4-taaaa-aaaab-ahela-cai` alone, holds the objects
-and serves every site; it has its own table and section below ("The git
-canister"), and `verified.json` records it under `git_canister`.
+Canister: `umobs-yiaaa-aaaab-agyrq-cai`. Controller since 2026-11-29: the
+governor `egbya-oiaaa-aaaab-ahgaq-cai` alone, in place of
+`7kkwl-baaaa-aaaab-ag6rq-cai`, its governor from 2026-10-14 (below, "The
+governor handover" and "The governor"). Since the cut of 2026-11-16
+(docs/CANISTER_SPLIT.md, step 16) it runs the authority build: the
+registry's publisher, the accounts, votes and deploys, and a redirect
+for the old site and remote URLs. The git canister
+`34koz-jyaaa-aaaab-ahejq-cai`, controlled since 2026-11-29 by its own
+governor `eba6u-dqaaa-aaaab-ahgaa-cai` alone (`3hps4-taaaa-aaaab-ahela-cai`
+from 2026-11-16), holds the objects and serves every site; it has its
+own table and section below ("The git canister"), and `verified.json`
+records it under `git_canister`.
 
 | Date | Commit | Tag | Module hash (sha256 of the wasm) | On-chain match | Independent rebuilds |
 |---|---|---|---|---|---|
@@ -36,6 +39,48 @@ canister"), and `verified.json` records it under `git_canister`.
 | 2026-11-16 | `ef7722f` | `v0.3.11` | `f90c5c03faf3877b7bf73329a0ab3f207bfbf9aecbef6bed94c103c5e2127225` (gz) | MATCH, 2026-11-16 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 43924565432](https://github.com/DrJesseGlass/ic-git/actions/runs/43924565432), identical hash; installed by governor proposal 9 |
 | 2026-11-22 | `cd03f5c` | `v0.3.16` | `f41c5716eb2d9a7547deb4c31b81e21b72cb6e319313e5bbd302ba097ed119b7` (gz) | MATCH, 2026-11-22 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 45063265055](https://github.com/DrJesseGlass/ic-git/actions/runs/45063265055), identical hash; installed by governor proposal 10 |
 | 2026-11-29 | `26ecced` | `v0.3.17` | `d88726c337f08e50691fe55dc3961a0053349790c0ccd125faaab15a5346480c` (gz) | MATCH, 2026-11-29 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46302078459](https://github.com/DrJesseGlass/ic-git/actions/runs/46302078459), identical hash; installed by governor proposal 11 |
+
+## The governor handover -- 2026-11-29
+
+Both canisters changed governors, so that each is governed by code with
+an ingress filter. The first two ran `a71ff65d...641f`, which takes any
+signed message and pays for it, so anyone could drain either for free,
+and a governor that runs dry takes every upgrade of its canister with
+it (docs/GOVERNOR.md, "Its cycles"). Their successors run v0.3.17's
+governor, `b404b94e...8a7d` (gz; raw `5e2b37e9...3db6`), from the same
+container run as the release (CI
+[run 46302078459](https://github.com/DrJesseGlass/ic-git/actions/runs/46302078459),
+byte for byte), with the same approvers (the operator's key and the
+offline backup) at 1 of 2:
+
+| Canister | Governor until 2026-11-29 | Its handover | Governor since | Trial upgrade, record |
+|---|---|---|---|---|
+| git canister `34koz` | `3hps4-taaaa-aaaab-ahela-cai` | proposal 9 | `eba6u-dqaaa-aaaab-ahgaa-cai` | proposal 1, `97851473...00cb`; `ic-git#git` tx `0xc09ed9dc...b98e`, block 12240136 |
+| ic-git `umobs` | `7kkwl-baaaa-aaaab-ag6rq-cai` | proposal 12 | `egbya-oiaaa-aaaab-ahgaq-cai` | proposal 1, `d88726c3...480c`; `ic-git#canister` tx `0x3359c138...7cfc`, block 12240167 |
+
+Each went the way the first was put in place. The new governor was
+created with 2T cycles and installed, its certified module hash and
+`info` checked, then its only controller removed. The old governor's
+Handover made the operator's key the target's only controller, the key
+added the new governor beside itself, and the new governor's first
+proposal installed the module the target already ran and published its
+record. Then the key set the new governor as the only controller. For
+ic-git, `feed_set_governor` named `egbya`. The git canister went first.
+
+Right after, `tools/check-module-hash.sh`, reading this record, found
+both canisters controlled by their new governors alone, each governor
+on `b404b94e...8a7d` with no controllers, and for the first time read
+the governors' own cycles: 1,490.3 G (`egbya`) and 1,494.4 G (`eba6u`).
+A `propose` from the anonymous principal traps in each new governor's
+`inspect_message`, the filter, before the governor pays for it. The old
+two report `handed_over_to` the operator's key and take no change. The
+clients' pins (`DEFAULTS.governor`, `DEFAULTS.gitGovernor`) name the
+new governors from this commit, and the extensions and the loader carry
+them from their next releases. Until then a client judges both
+canisters ungoverned, with a warning, never blocked.
+`tools/vectors/read_state_governed.json` was captured again after the
+handover, so `tools/certified-test.mjs` checks the new pin against the
+certified state of umobs and `egbya`.
 
 ## v0.3.17, both canisters -- 2026-11-29
 

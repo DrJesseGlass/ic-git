@@ -17,7 +17,7 @@
 //     record, and unreadable when its certificate fails -- and only the
 //     approved and system and ungoverned ones are allowed; and ic-git under
 //     its governor (tools/vectors/read_state_governed.json, captured after
-//     the handover) is approved only when the governor is the pinned one --
+//     the handover of 2026-11-29) is approved only when the governor is the pinned one --
 //     no controllers, the pinned module -- and ic-git runs what
 //     ic-git#canister records, warned (never blocked) otherwise;
 //   - with --live: umobs and the ICP ledger verify against mainnet now, and
@@ -298,7 +298,7 @@ for (const id of [UMOBS, LEDGER]) {
 
 // --- ic-git under its governor (docs/GOVERNOR.md)
 {
-  const GOV = '7kkwl-baaaa-aaaab-ag6rq-cai';
+  const GOV = 'egbya-oiaaa-aaaab-ahgaq-cai';
   const umobs = governed[UMOBS], gov = governed[GOV];
   assert.deepEqual(umobs.controllers, [GOV]); assert.deepEqual(gov.controllers, []);
   const fetchFor = tamper => async (url) => {
@@ -311,17 +311,17 @@ for (const id of [UMOBS, LEDGER]) {
   };
   const word = h => h.padEnd(64, '0');
   const registry = rec => ({ request: async ({ method }) => method === 'eth_chainId' ? '0xaa36a7'
-    : rec ? '0x' + word('018bf4d5b2749492ecac0b94a5752a047f844767') + rec + (1_700_000_000).toString(16).padStart(64, '0') : '0x' + '0'.repeat(192) });
+    : rec ? '0x' + word('26eccedb7eb21ad56df001bf3d37124a28d72105') + rec + (1_700_000_000).toString(16).padStart(64, '0') : '0x' + '0'.repeat(192) });
   const base = { now: Math.max(umobs.time, gov.time) + 1000, providerOnly: true, providerName: 'stub', canisters: [UMOBS] };
   const judge = extra => Verifier.checkBackends('r', { ...base, fetch: fetchFor(), provider: registry(umobs.moduleHash), ...extra }).then(r => [r, r.backends[0]]);
 
   let [r, b] = await judge({});
   assert.equal(b.kind, 'approved'); assert.ok(r.ok && !r.warn); assert.equal(r.warning, '');
-  assert.match(b.detail, /governed by its governor 7kkwl.*recorded build of commit 018bf4d5b274/);
+  assert.match(b.detail, /governed by its governor egbya.*recorded build of commit 26eccedb7eb2/);
   pass('ic-git under the pinned, immutable governor, running what ic-git#canister records: approved');
 
   [r, b] = await judge({ provider: registry('11'.repeat(32)) });
-  assert.equal(b.kind, 'governed'); assert.ok(r.ok && r.warn); assert.match(b.detail, /runs module eb61f0e1.*records 11111111/);
+  assert.equal(b.kind, 'governed'); assert.ok(r.ok && r.warn); assert.match(b.detail, /runs module d88726c3.*records 11111111/);
   assert.match(r.warning, /record does not name yet \(umobs\)/);
   [r, b] = await judge({ provider: registry(null) });
   assert.equal(b.kind, 'governed'); assert.match(b.detail, /holds no ic-git#canister record/);
@@ -330,11 +330,11 @@ for (const id of [UMOBS, LEDGER]) {
   pass('...with the record behind, absent or unreadable: governed, allowed and warned, never blocked');
 
   [r, b] = await judge({ governor: { id: GOV, module: '00'.repeat(32) } });
-  assert.equal(b.kind, 'ungoverned'); assert.ok(r.ok && r.warn); assert.match(b.detail, /governor runs module a71ff65d.*not the recorded 00000000/);
+  assert.equal(b.kind, 'ungoverned'); assert.ok(r.ok && r.warn); assert.match(b.detail, /governor runs module b404b94e.*not the recorded 00000000/);
   [r, b] = await judge({ fetch: fetchFor(GOV) });
   assert.equal(b.kind, 'ungoverned'); assert.match(b.detail, /governor's state could not be certified/);
   [r, b] = await judge({ governor: { id: 'aaaaa-aa', module: gov.moduleHash } });
-  assert.equal(b.kind, 'ungoverned'); assert.match(b.detail, /not governed: controlled by 7kkwl/);
+  assert.equal(b.kind, 'ungoverned'); assert.match(b.detail, /not governed: controlled by egbya/);
   pass('...a governor running another module, one whose state cannot be certified, or one that is not the pinned id: ungoverned');
 
   // The git canister (docs/CANISTER_SPLIT.md, step 14) is judged as
@@ -348,12 +348,12 @@ for (const id of [UMOBS, LEDGER]) {
   const asGit = { canister: 'aaaaa-aa', git: UMOBS, gitGovernor: { id: GOV, module: gov.moduleHash } };
   [r, b] = await judge({ ...asGit, provider: byKey('ic-git#git', umobs.moduleHash) });
   assert.equal(b.kind, 'approved'); assert.ok(r.ok && !r.warn);
-  assert.match(b.detail, /governed by its governor 7kkwl.*recorded build of commit 018bf4d5b274/);
+  assert.match(b.detail, /governed by its governor egbya.*recorded build of commit 26eccedb7eb2/);
   [r, b] = await judge({ ...asGit, provider: byKey('ic-git#canister', umobs.moduleHash) });
   assert.equal(b.kind, 'governed'); assert.match(b.detail, /holds no ic-git#git record/);
   pass('the git canister under its pinned governor, running what ic-git#git records: approved; ic-git#canister is not its record');
   [r, b] = await judge({ ...asGit, gitGovernor: null, provider: byKey('ic-git#git', umobs.moduleHash) });
-  assert.equal(b.kind, 'ungoverned'); assert.ok(r.ok && r.warn); assert.match(b.detail, /not governed: controlled by 7kkwl/);
+  assert.equal(b.kind, 'ungoverned'); assert.ok(r.ok && r.warn); assert.match(b.detail, /not governed: controlled by egbya/);
   [r, b] = await judge({ ...asGit, gitGovernor: { id: GOV, module: '00'.repeat(32) }, provider: byKey('ic-git#git', umobs.moduleHash) });
   assert.equal(b.kind, 'ungoverned'); assert.match(b.detail, /not the recorded 00000000/);
   pass('...with no governor pinned for it, or one running another module: ungoverned');
