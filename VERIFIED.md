@@ -40,6 +40,41 @@ records it under `git_canister`.
 | 2026-11-22 | `cd03f5c` | `v0.3.16` | `f41c5716eb2d9a7547deb4c31b81e21b72cb6e319313e5bbd302ba097ed119b7` (gz) | MATCH, 2026-11-22 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 45063265055](https://github.com/DrJesseGlass/ic-git/actions/runs/45063265055), identical hash; installed by governor proposal 10 |
 | 2026-11-29 | `26ecced` | `v0.3.17` | `d88726c337f08e50691fe55dc3961a0053349790c0ccd125faaab15a5346480c` (gz) | MATCH, 2026-11-29 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46302078459](https://github.com/DrJesseGlass/ic-git/actions/runs/46302078459), identical hash; installed by governor proposal 11 |
 
+## v0.3.18, the git canister -- 2026-11-30
+
+Audit item 6 (#214). A pack's whole entries were stored with the zlib
+stream the client sent, and a fetch serves the stored stream as it is.
+The inflate here reads a match that reaches back past the start of the
+output as zeros, where zlib, and so git, refuses the stream ("invalid
+distance too far back"): such an object was taken in under the oid of
+those zeros, and every clone of a repo that held it failed in git, for
+good, since the first value stored for an oid is the one kept. Every
+object a push brings is now stored with a stream deflated here, and
+`restream_objects`, an operator's walk of the store, gives any stored
+stream git refuses one deflated here (docs/TENANCY.md, Operator notes,
+"Stored streams").
+
+The pinned container built `e203942`, the merge of #214, to
+`9b9b45a1...ca3f` (gz; raw `85c278b5...86de`) for the git canister;
+CI built the tag on a GitHub Actions x86_64 runner
+([run 46483087564](https://github.com/DrJesseGlass/ic-git/actions/runs/46483087564))
+and agreed byte for byte on every module. The authority built to
+`c9a3b429...9a68` (raw `ba43618b...f3a2`), changed from v0.3.17 by
+#213's ic-cdk-timers bump alone; nothing installs it, and umobs keeps
+v0.3.17. The combined build, the rollback artifact, built to
+`d41a7e57...0e53`. Git governor eba6u's proposal 2, its first release,
+one chunk, was executed by one approval; the new code had the
+authority publish `ic-git#git` (commit `e203942`, this module hash) in
+Sepolia tx `0xdc691edd...591d`, block 12245176. The e2e passed on
+`e203942` on its first run, combined 443/0 (with the upgrade from
+v0.3.17) and split 344/0.
+
+Right after, the operator ran the walk: one page, 2,723 objects
+checked, none restreamed, none unreadable, none too large, so no
+stream git refuses was ever stored. `tools/check-module-hash.sh` found
+the module hash above on chain, eba6u as the git canister's only
+controller, and cycles at 936.3 G.
+
 ## The governor handover -- 2026-11-29
 
 Both canisters changed governors, so that each is governed by code with
@@ -425,6 +460,7 @@ sites are read from and keeps v0.3.8.
 | 2026-11-18 | `2f0e0f0` | `v0.3.15` | `60cef0fb28beff3b69ca838529e1a8e604c80016ebe07eb2324856e53bbf8c93` (gz) | MATCH, 2026-11-18 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 44225760148](https://github.com/DrJesseGlass/ic-git/actions/runs/44225760148), identical hash; installed by git governor proposal 6 |
 | 2026-11-22 | `cd03f5c` | `v0.3.16` | `e78d773634fec54c727690611ede2c4a3b263dfdd908b284858dcafa3634b211` (gz) | MATCH, 2026-11-22 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 45063265055](https://github.com/DrJesseGlass/ic-git/actions/runs/45063265055), identical hash; installed by git governor proposal 7 |
 | 2026-11-29 | `26ecced` | `v0.3.17` | `97851473ca6062fb088382d44b1d45f0e88f03db9ca49f88754675c2568000cb` (gz) | MATCH, 2026-11-29 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46302078459](https://github.com/DrJesseGlass/ic-git/actions/runs/46302078459), identical hash; installed by git governor proposal 8 |
+| 2026-11-30 | `e203942` | `v0.3.18` | `9b9b45a142876f89b49dbdc8d91b1efcf8394a0f128b87ae9632274918d9ca3f` (gz) | MATCH, 2026-11-30 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46483087564](https://github.com/DrJesseGlass/ic-git/actions/runs/46483087564), identical hash; installed by git governor eba6u's proposal 2 |
 
 The pinned container built `28288c9`, the merge of #135, to
 `d5b5bba7...49a7` (gz; raw `f25d202c...98fd`) for the git canister;
