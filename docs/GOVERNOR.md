@@ -231,7 +231,8 @@ cut, published the first `ic-git#git` record (2026-11-16, Sepolia tx
 release, v0.3.12, proposal 4 the next, v0.3.13, proposal 5 v0.3.14,
 proposal 6 v0.3.15 (both 2026-11-18), proposal 7 v0.3.16
 (2026-11-22) and proposal 8 v0.3.17 (2026-11-29), its last release
-before its handover, proposal 9. `tools/governor.sh`
+before its handover, proposal 9. Its successor's first release was
+eba6u's proposal 2, v0.3.18 (2026-11-30). `tools/governor.sh`
 names the governor it was run for in the next-step hints it prints: a
 vote cast without `GOVERNOR=` goes to ic-git's governor, which has no
 such proposal and says so.

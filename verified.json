@@ -160,6 +160,10 @@
         {
           "date": "2026-11-29",
           "what": "handover: the git canister's controllers set to [eba6u-dqaaa-aaaab-ahgaa-cai] by the operator's key, its last act as a controller; certified controllers of the git canister [governor], of the governor []; cycle_balance 1,494.4 G. A propose from the anonymous principal traps in inspect_message, before the governor pays for it"
+        },
+        {
+          "date": "2026-11-30",
+          "what": "proposal 2 installed v0.3.18 (e203942, 9b9b45a1...ca3f; every object stored with a stream deflated here and the restream_objects repair, #214, audit item 6) and published ic-git#git (tx 0xdc691edd...591d, block 12245176)"
         }
       ],
       "policy": {
@@ -550,6 +554,44 @@
           "note": "git governor proposal 8 (967.7 G cycles read before), staged in one chunk, one approval executed it; the new code had the authority, still v0.3.16, publish ic-git#git (commit 26ecced, this module hash) in Sepolia tx 0x03636db6b2907f22d1d73a7705482c43162a8926bf0e517a8a485ca0857a6cb1, block 12238840. Installed before the authority: a git canister from before it has no set_cover, so the new authority's covers would wait on it. Until the authority followed, about 21 minutes later, its push policies named no payer, and pushes were taken as before, their reads stopped at 30B instructions. cycle_balance read 959.8 G after both installs. What this module brings: a push is taken in only on its payer's cover, its pack's read is metered and paid for, and a push refused once taken in pays (#210); a push never takes a gated site back (#205); a bare site URL redirects and no site loads in a frame (#206). The console and loader of #207 are in this source and not in the pages served, which come from the repos held here. The e2e passed on 26ecced with no failure on its first run, combined 436/0 (with the upgrade from v0.3.16) and split 337/0"
         },
         "wasm_sha256": "01a325dd098f52dafa53abf24a1249a5fadbf7efb3528415b75c3b5c3bdc21a7"
+      },
+      {
+        "commit": "e203942a6cd951d9ecaf9cdf2231467e5efc3893",
+        "tag": "v0.3.18",
+        "module_hash": "9b9b45a142876f89b49dbdc8d91b1efcf8394a0f128b87ae9632274918d9ca3f",
+        "recipe": {
+          "dockerfile": "Dockerfile.build",
+          "platform": "linux/amd64",
+          "rustc": "1.94.1",
+          "dfx": "0.31.0",
+          "base_image": "rust:1.94.1-slim-bookworm",
+          "base_image_digest": "sha256:cf9dd0ec73e75f827fe59123fff9dc65af1a1c8363c3c31ee8d7f8ad0b6a5fb2",
+          "artifact": "git_canister.wasm.gz (gzip -9 -n of the raw module; the on-chain hash is of the compressed bytes)"
+        },
+        "builders": [
+          {
+            "who": "deployer (DrJesseGlass)",
+            "lineage": "pinned-container",
+            "host": "macOS arm64 (colima), linux/amd64 image under emulation",
+            "date": "2026-11-30",
+            "check": "built at e203942, the merge of #214: git canister 9b9b45a1...ca3f (raw 85c278b5...86de); authority c9a3b429...9a68 (raw ba43618b...f3a2) and combined d41a7e57...0e53 (raw ed7d3e32...2f14, the rollback artifact), neither installed"
+          },
+          {
+            "who": "GitHub Actions (independent runner)",
+            "lineage": "pinned-container",
+            "host": "ubuntu-24.04 x86_64 native, workflow reproducible-build.yml (tag push trigger)",
+            "run": "https://github.com/DrJesseGlass/ic-git/actions/runs/46483087564",
+            "date": "2026-11-30",
+            "check": "identical hashes for every module"
+          }
+        ],
+        "deployed": {
+          "date": "2026-11-30",
+          "on_chain_match": "match",
+          "checked_by": "dfx canister info after the install: Module hash 0x9b9b45a1...ca3f, Controllers eba6u-dqaaa-aaaab-ahgaa-cai",
+          "note": "git governor eba6u's proposal 2, its first release, staged in one chunk, one approval executed it; the new code had the authority publish ic-git#git (commit e203942, this module hash) in Sepolia tx 0xdc691edd17f29fd53d2dd09d61754b2b233f236c48d8df36a133eec5d527591d, block 12245176. cycle_balance read 942.3 G after the install. What this module brings (audit item 6, #214): every object a push brings is stored with a zlib stream deflated here, never the client's, which the inflate here could read where git refuses it (a match reaching back past the start of the output), breaking every clone of the object for good; and restream_objects, an operator's walk of the store that gives any stored stream git refuses one deflated here. Run once right after the install, as the operator: one page, 2,723 objects checked, none restreamed, none unreadable, none too large, so no stream git refuses was ever stored. The authority, umobs, keeps v0.3.17. The e2e passed on e203942 on its first run, combined 443/0 (with the upgrade from v0.3.17) and split 344/0"
+        },
+        "wasm_sha256": "85c278b5cb75175e68821c565921370766fb71c95680594699e2c805f52386de"
       }
     ]
   },
