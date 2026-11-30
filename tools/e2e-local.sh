@@ -599,6 +599,7 @@ expect "  ...and cloned by git, whole" "$(flat "$(git clone -q -b zlib "http://$
 RESTREAMED=$(flat "$(ic "$OP" restream_objects '(null)')")
 expect "the walk of the store finds no stream git refuses" "$RESTREAMED" 'restreamed = vec \{\}'
 expect "  ...nor one it cannot read" "$RESTREAMED" 'unreadable = vec \{\}'
+expect "  ...nor one too large to read" "$RESTREAMED" 'too_large = vec \{\}'
 expect "  ...in one page" "$RESTREAMED" 'next = null'
 ic "$TEN" set_require_signed_push '("e2e-app", true)' >/dev/null
 expect "signed pushes required again" "$(waited 20 "$NOPACK" 'requires signed pushes')" 'requires signed pushes'

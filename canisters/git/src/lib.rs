@@ -738,7 +738,8 @@ fn set_ref(repo: String, refname: String, oid_hex: String) -> Result<(), String>
 fn restream_objects(after: Option<String>) -> Result<store::Restreamed, String> {
     transfer::check_unfrozen()?;
     let after = after.map(|a| store::parse_oid(&a)).transpose()?;
-    Ok(store::restream_page(after.as_ref(), store::RESTREAM_PAGE))
+    let mut more = || ic_cdk::api::instruction_counter() < store::RESTREAM_INSTRUCTIONS;
+    Ok(store::restream_page(after.as_ref(), store::RESTREAM_PAGE, &mut more))
 }
 
 // --- the move to the git canister (docs/CANISTER_SPLIT.md, step 13) ---------

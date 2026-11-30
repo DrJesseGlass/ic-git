@@ -215,7 +215,12 @@ authority then finds the fee more than the balance, and the push is
 refused and charged what the balance holds. Every object is stored
 with a zlib stream deflated here, never the client's (Operator notes,
 "Stored streams"), so no later read pays for a padded stream's padding
-again, and the walks that run after a push is charged (the approval walk of a votes-gated site) read a
+again. It is deflated at zlib's default level, as git deflates, so it
+stores about what the client's stream would have: measured, some 600
+instructions a byte of source or wasm, and up to 2,200 for content of a
+few letters (20 billion for the 12.9 MB of two letters a request of 2
+MiB can bring), all part of the read the push pays for. The walks that
+run after a push is charged (the approval walk of a votes-gated site) read a
 commit's tree and parent lines, not its message. A push is charged the
 push base and the larger of its bytes' price and its read's cost, at a
 cycle an instruction (the price on a subnet of 13 nodes; a larger one
@@ -1232,9 +1237,15 @@ depends on them.
   each page names as `next`, until a page names none, and gives each
   object whose stream zlib refuses (by miniz's inflate into one buffer,
   which agrees with zlib where the streaming inflate does not) a stream
-  deflated here, of the content the store reads in it. A page lists the
-  objects it restreamed, and those whose stream does not inflate even
-  here to content of their oid, left as they are. Run it once after the
+  deflated here, at the fastest level, of the content the store reads in
+  it. A page lists the objects it restreamed, and those whose stream
+  does not inflate even here to content of their oid, left as they are.
+  It stops between objects once it has taken 10 billion instructions,
+  so that with the object it is on it stays within a message (one object
+  of 64 MiB takes at most about 7 billion at that level, measured, where
+  zlib's default level took up to 20 billion for 12.9 MB of two
+  letters), and names without reading any object of more than 64 MiB,
+  which only a push before 2026-11 could store. Run it once after the
   release that brings it. It changes no stream git accepts, since a
   fetch being streamed is rebuilt from the stored streams a chunk at a
   time.

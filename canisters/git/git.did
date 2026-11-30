@@ -64,6 +64,7 @@ type Restreamed = record {
   checked : nat64;
   restreamed : vec text;
   unreadable : vec text;
+  too_large : vec text;
   next : opt text;
 };
 type ResultRestreamed = variant { Ok : Restreamed; Err : text };

@@ -247,10 +247,15 @@ pub fn oid_of(object_type: ObjectType, content: &[u8]) -> Oid {
 /// The value the store keeps for an object: type, inflated size, and
 /// zlib(content), deflated here.
 pub fn stored_value(object_type: ObjectType, content: &[u8]) -> Vec<u8> {
+    stored_value_at(object_type, content, Compression::default())
+}
+
+/// `stored_value`, deflated at `level`.
+fn stored_value_at(object_type: ObjectType, content: &[u8], level: Compression) -> Vec<u8> {
     let mut value = Vec::with_capacity(5 + content.len() / 2);
     value.push(object_type as u8);
     value.extend_from_slice(&(content.len() as u32).to_le_bytes());
-    let mut enc = ZlibEncoder::new(value, Compression::default());
+    let mut enc = ZlibEncoder::new(value, level);
     enc.write_all(content).expect("in-memory write");
     enc.finish().expect("in-memory finish")
 }
@@ -640,33 +645,72 @@ pub fn clear_tokens() {
 // streams a chunk at a time, so an object's stream must not change under
 // it: only a stream git refuses is replaced, and a fetch that carries one
 // fails already.
+//
+// What a page costs, measured (canbench, 2026-11, in instructions):
+// checking a sound stream is its inflate, 15 to 80 a byte (an object of
+// 64 MiB, under 2 billion); restreaming one is an inflate, a SHA-1 (40 a
+// byte) and a deflate. At zlib's default level the deflate alone took up
+// to 2,200 a byte, 20 billion for the 12.9 MB of two letters a push of
+// 2 MiB brings, so a stream is deflated here at the fastest level, at
+// most 250 a byte: of the contents measured, at most 7 billion for an
+// object of 64 MiB, and each step's worst a byte together come to 24
+// billion. A page stops between objects once it has taken 10 billion,
+// so with the object it is on it stays under a message's 40 billion. An
+// object of more than 64 MiB (pack::MAX_OBJECT), which only a push
+// before 2026-11 stored, is named and not read.
 
 /// The most content a page of `restream_page` checks, inflated: a few
 /// billion instructions. A page is one object at least.
 pub const RESTREAM_PAGE: usize = 128 << 20;
 
+/// The instructions a page may have taken when it stops between two
+/// objects, leaving the rest of a message's 40 billion to the object it
+/// is on (above). A page that went past them would trap, undo its
+/// repairs and say nothing of where to go on, and the next call would
+/// trap the same.
+pub const RESTREAM_INSTRUCTIONS: u64 = 10_000_000_000;
+
 /// A page of the walk (`restream_page`), oids in hex.
 #[derive(candid::CandidType, serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Restreamed {
-    /// How many objects the page checked.
+    /// How many objects the page went through.
     pub checked: u64,
     /// Those whose stream git refuses, now stored with one deflated here.
     pub restreamed: Vec<String>,
     /// Those whose stream does not inflate here either, to content of
     /// their oid: left as they are.
     pub unreadable: Vec<String>,
+    /// Those of more content than an object may have (pack::MAX_OBJECT),
+    /// stored before there was a most: not read, since one may take more
+    /// than a message holds; left as they are.
+    pub too_large: Vec<String>,
     /// The oid the next page starts after; none once the walk is done.
     pub next: Option<String>,
 }
 
 /// One page of the walk, the objects after `after` (or from the first)
-/// whose content comes to `budget` bytes.
-pub fn restream_page(after: Option<&Oid>, budget: usize) -> Restreamed {
+/// whose content comes to `budget` bytes, asking `more` before each
+/// object after the first whether to go on (in the canister, whether the
+/// page's instructions are still under RESTREAM_INSTRUCTIONS); where it
+/// stops, the next page starts.
+pub fn restream_page(after: Option<&Oid>, budget: usize, more: &mut dyn FnMut() -> bool) -> Restreamed {
     let stated = |v: &Vec<u8>| v.get(1..5).map_or(0, |n| u32::from_le_bytes(n.try_into().unwrap()) as usize);
     let values = OBJECTS.with(|o| page(&o.borrow(), from(after), budget, |_| true, |_, v| stated(v).max(1)));
-    let mut out = Restreamed { checked: values.len() as u64, ..Restreamed::default() };
+    let mut out = Restreamed::default();
+    let mut last: Option<Oid> = None;
+    let mut stopped = false;
     for (oid, value) in &values {
+        if last.is_some() && !more() {
+            stopped = true;
+            break;
+        }
+        last = Some(*oid);
+        out.checked += 1;
         let len = stated(value);
+        if len as u64 > crate::pack::MAX_OBJECT {
+            out.too_large.push(oid_hex(oid));
+            continue;
+        }
         if value.len() >= 5 && sound_zlib(&value[5..], len) {
             continue;
         }
@@ -678,18 +722,20 @@ pub fn restream_page(after: Option<&Oid>, budget: usize) -> Restreamed {
             None => out.unreadable.push(oid_hex(oid)),
         }
     }
-    let last = values.last().map(|(oid, _)| *oid);
-    out.next = last.filter(|l| OBJECTS.with(|o| o.borrow().range((Bound::Excluded(*l), Bound::Unbounded)).next().is_some())).map(|l| oid_hex(&l));
+    out.next = last
+        .filter(|l| stopped || OBJECTS.with(|o| o.borrow().range((Bound::Excluded(*l), Bound::Unbounded)).next().is_some()))
+        .map(|l| oid_hex(&l));
     out
 }
 
-/// `value` with a stream deflated here, of the content the store reads in
-/// it: when that is `len` bytes and hashes to `oid`.
+/// `value` with a stream deflated here at the fastest level, of the
+/// content the store reads in it: when that is `len` bytes and hashes to
+/// `oid`.
 fn restreamed(oid: &Oid, value: &[u8], len: usize) -> Option<Vec<u8>> {
     let object_type = ObjectType::from_pack_code(*value.first()?)?;
     let mut content = Vec::with_capacity(len);
     ZlibDecoder::new(value.get(5..)?).take(len as u64 + 1).read_to_end(&mut content).ok()?;
-    (content.len() == len && compute_oid(object_type, &content) == *oid).then(|| stored_value(object_type, &content))
+    (content.len() == len && compute_oid(object_type, &content) == *oid).then(|| stored_value_at(object_type, &content, Compression::fast()))
 }
 
 // --- schema version ----------------------------------------------------------
@@ -785,8 +831,9 @@ mod tests {
     /// byte: a sound client's stream, a sound one whose content is not its
     /// oid's (the walk reads streams, not oids), and one git refuses whose
     /// content is not its oid's either, which it names. It goes a page at
-    /// a time and says where the next starts, until the last; walked
-    /// again, it finds nothing new.
+    /// a time and says where the next starts, until the last, whether a
+    /// page ends at its budget or where it is told to stop between two
+    /// objects; walked again, it finds nothing new.
     #[test]
     fn the_walk_restreams_what_git_refuses_and_nothing_else() {
         let poisoned = oid_of(ObjectType::Blob, READ_HERE);
@@ -811,32 +858,54 @@ mod tests {
         let broken = oid_of(ObjectType::Blob, b"hello");
         put_stored(broken, as_sent(ObjectType::Blob, READ_HERE.len(), &hex::decode(TOO_FAR_BACK).unwrap()));
         kept.push((broken, get_object_stored(&broken).unwrap().zlib().to_vec()));
+        // One that says it is more than an object may be: the stream
+        // git refuses, under a length past the most.
+        let large = oid_of(ObjectType::Blob, b"large");
+        put_stored(large, as_sent(ObjectType::Blob, crate::pack::MAX_OBJECT as usize + 1, &hex::decode(TOO_FAR_BACK).unwrap()));
+        kept.push((large, get_object_stored(&large).unwrap().zlib().to_vec()));
 
         let mut walked = Restreamed::default();
         let mut after = None;
         let mut pages = 0;
+        let mut asked = 0;
+        // Told to stop at every third object it asks about.
+        let mut more = || {
+            asked += 1;
+            asked % 3 != 0
+        };
         loop {
-            let page = restream_page(after.as_ref(), 200);
+            let page = restream_page(after.as_ref(), 200, &mut more);
             pages += 1;
             walked.checked += page.checked;
             walked.restreamed.extend(page.restreamed);
             walked.unreadable.extend(page.unreadable);
+            walked.too_large.extend(page.too_large);
             match page.next {
                 Some(next) => after = Some(parse_oid(&next).unwrap()),
                 None => break,
             }
         }
         assert!(pages > 3, "{pages} pages");
-        assert_eq!(walked.checked, 24);
-        assert_eq!((walked.restreamed, walked.unreadable), (vec![oid_hex(&poisoned)], vec![oid_hex(&broken)]));
+        assert_eq!(walked.checked, 25);
+        assert_eq!(
+            (walked.restreamed, walked.unreadable, walked.too_large),
+            (vec![oid_hex(&poisoned)], vec![oid_hex(&broken)], vec![oid_hex(&large)])
+        );
         let stored = get_object_stored(&poisoned).unwrap();
         assert!(sound_zlib(stored.zlib(), READ_HERE.len()));
+        assert_eq!(stored.zlib(), &stored_value_at(ObjectType::Blob, READ_HERE, Compression::fast())[5..]);
         assert_eq!(get_object_parsed(&poisoned), Some((ObjectType::Blob, READ_HERE.to_vec())));
         for (oid, zlib) in &kept {
             assert_eq!(get_object_stored(oid).unwrap().zlib(), zlib.as_slice());
         }
-        let again = restream_page(None, usize::MAX);
-        assert_eq!((again.checked, again.restreamed.len(), again.unreadable.len(), again.next), (24, 0, 1, None));
+        // Told to stop at once: one object, and where the next starts.
+        let first = restream_page(None, usize::MAX, &mut || false);
+        assert_eq!(first.checked, 1);
+        let second = restream_page(Some(&parse_oid(first.next.as_ref().unwrap()).unwrap()), 1, &mut || true);
+        assert_eq!(second.checked, 1);
+        assert!(second.next.is_some() && second.next != first.next);
+        let again = restream_page(None, usize::MAX, &mut || true);
+        assert_eq!((again.checked, again.restreamed.len(), again.unreadable.len(), again.next), (25, 0, 1, None));
     }
 
     /// A commit's parents are read off its first lines, the same as a
