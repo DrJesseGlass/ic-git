@@ -114,6 +114,11 @@ type Pricing = record {
   float_target_txs : opt nat32;
   float_floor_txs : opt nat32;
   float_margin_txs : opt nat32;
+  // the most push fees one owner is charged in an hour, an allowance that
+  // comes back evenly over the hour (docs/TENANCY.md, "Money"); at least
+  // the most one push can be charged. Optional on the way in (null keeps
+  // the default), always given on the way out
+  push_fees_per_hour : opt nat64;
 };
 type Stranded = record { who : principal; amount : nat64; error : text; at_ns : nat64 };
 type GasAccount = record {

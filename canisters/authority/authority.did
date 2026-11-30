@@ -111,6 +111,11 @@ type Pricing = record {
   float_target_txs : opt nat32;
   float_floor_txs : opt nat32;
   float_margin_txs : opt nat32;
+  // the most push fees one owner is charged in an hour, an allowance that
+  // comes back evenly over the hour (docs/TENANCY.md, "Money"); at least
+  // the most one push can be charged. Optional on the way in (null keeps
+  // the default), always given on the way out
+  push_fees_per_hour : opt nat64;
 };
 // The git canister's funding (docs/CANISTER_SPLIT.md, phase 3 step 12d).
 type TopUp = record { at_ns : nat64; cycles : nat64; balance_before : opt nat64 };

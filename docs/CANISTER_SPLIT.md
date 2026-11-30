@@ -498,7 +498,10 @@ The steps in one canister:
    asked from an update call, so it can await.
    What shipped:
    - `RepoMeta` gains `label`. `tenancy::create_repo` records the label
-     `check_new_repo` returns.
+     `check_new_repo` returns. Since audit item 7 (2026-11) it makes the
+     label from the name, refuses a reply that gives another, and refuses
+     a label a repo or a reservation of its own holds
+     (`tenancy::label_holder`).
    - `tenancy::adopt_repos`, run by `post_upgrade` over the git side's
      repos and the labels they hold (`store::held_label`), gives a repo
      created before tenancy an ownerless record and a repo created
@@ -1528,9 +1531,14 @@ governed.
 What a compromised git canister can then do: withhold or delay deploys,
 and serve wrong bytes on `/site/` -- which the extensions catch, because
 the authority signs a site record only for bytes proven to be in an
-approved commit. What it cannot do: install unapproved code into a
-governed backend, or make the registry attest bytes a commit does not
-contain.
+approved commit. It can also charge owners for pushes nobody made, but
+no charge for more than a push comes to, and no owner more than the
+hour's allowance of push fees (2T by default; docs/TENANCY.md, "Money";
+2026-11, audit item 7). What it cannot do: install unapproved code into
+a governed backend, make the registry attest bytes a commit does not
+contain, or have a repo announced in the name service under another
+repo's label, which the authority makes from the name and keeps unique
+itself (audit item 7).
 
 The cost: the authority is larger than the signer section 3 first planned. It keeps
 tenancy, accounts, app-canister management and the deploy queue, about
