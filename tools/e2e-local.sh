@@ -24,7 +24,9 @@
 #
 # Covered: ICP deposit through the CMC; a push its owner's balance does
 # not cover, refused at the advertisement and before it is taken in, and
-# one refused once taken in charged for its bytes; the push-certificate nonce; signed
+# one refused once taken in charged for its bytes; a blob whose zlib stream
+# git refuses, stored with one git reads, cloned whole, and the store's
+# walk for such streams; the push-certificate nonce; signed
 # pushes (bound token unsigned, wrong key, unbound before and after
 # require_signed_push, GPG-signed with an unbound token); token listing and
 # revoke by id; the operator guard on the EVM, Solana and seeding calls;
@@ -560,6 +562,45 @@ BAL=$(ten_balance)
 expect "a pack whose read would outrun the message is stopped, not trapped" "$(curl -s -m 300 -u "ic:$CTOK" --data-binary @"$WORK/bomb.bin" "http://$HOST/e2e-app.git/git-receive-pack" | tr -d '\0' | tr '\n' ' ' | head -c 300)" 'unpack the push takes more than [0-9]+ instructions to read and check.*push it in parts'
 expect "  ...and charged for its read, not its bytes" "$(PAID=$((BAL - $(ten_balance))); [ "$PAID" -gt 20000000000 ] && [ "$PAID" -lt 40000000000 ] && echo "paid $PAID")" '^paid '
 refuse "  ...and nothing of it is stored" "$(git ls-remote "http://$HOST/e2e-app.git" 2>&1)" 'refs/heads/(bomb|probe)'
+# A blob whose zlib stream starts with a copy from before the start of
+# the output (audit item 6): the inflate here reads those bytes as zeros,
+# and zlib, and so git, refuses the stream ("invalid distance too far
+# back"). Until 2026-11 a whole entry was stored with the stream as it
+# came, so its oid was taken and every clone of a repo that held it
+# failed in git, for good. Now every object is stored with a stream
+# deflated here.
+# The commit's oid and the blob's.
+ZLIB=$(python3 - "$WORK/zlib.pack" "$WORK/zlib.bin" <<'PY'
+import hashlib, struct, sys, zlib
+def hdr(t, size):
+    b = []; c = (t << 4) | (size & 15); size >>= 4
+    while size:
+        b.append(c | 0x80); c = size & 0x7F; size >>= 7
+    return bytes(b + [c])
+def obj(kind, data):
+    return hashlib.sha1(b"%s %d\0" % (kind, len(data)) + data).digest()
+blob = b"\0\0\0hello"
+# A copy of three bytes from one back, then "hello", in a fixed block.
+sent = bytes.fromhex("780103828cd49c9c7c00062f0215")
+tree = b"100644 f\0" + obj(b"blob", blob)
+commit = b"tree %s\nauthor e2e <e2e@localhost> 1 +0000\ncommitter e2e <e2e@localhost> 1 +0000\n\nzlib\n" % obj(b"tree", tree).hex().encode()
+body = b"PACK" + struct.pack(">II", 2, 3) + hdr(1, len(commit)) + zlib.compress(commit) + hdr(2, len(tree)) + zlib.compress(tree) + hdr(3, len(blob)) + sent
+pack = body + hashlib.sha1(body).digest()
+open(sys.argv[1], "wb").write(pack)
+line = b"%s %s refs/heads/zlib\0 report-status\n" % (b"0" * 40, obj(b"commit", commit).hex().encode())
+open(sys.argv[2], "wb").write(b"%04x" % (len(line) + 4) + line + b"0000" + pack)
+print(obj(b"commit", commit).hex(), obj(b"blob", blob).hex())
+PY
+)
+git init -q --bare "$WORK/zlib-check"
+expect "a stream git refuses, as git reads it" "$(git -C "$WORK/zlib-check" index-pack --stdin <"$WORK/zlib.pack" 2>&1)" 'invalid distance too far back'
+expect "  ...pushed, is taken" "$(curl -s -u "ic:$CTOK" --data-binary @"$WORK/zlib.bin" "http://$HOST/e2e-app.git/git-receive-pack" | tr -d '\0' | tr '\n' ' ')" 'unpack ok.*ok refs/heads/zlib'
+expect "  ...and cloned by git, whole" "$(flat "$(git clone -q -b zlib "http://$HOST/e2e-app.git" "$WORK/zlib-clone" 2>&1; git -C "$WORK/zlib-clone" fsck --strict 2>&1; git -C "$WORK/zlib-clone" rev-parse HEAD; git -C "$WORK/zlib-clone" hash-object f)")" "^$ZLIB\$"
+RESTREAMED=$(flat "$(ic "$OP" restream_objects '(null)')")
+expect "the walk of the store finds no stream git refuses" "$RESTREAMED" 'restreamed = vec \{\}'
+expect "  ...nor one it cannot read" "$RESTREAMED" 'unreadable = vec \{\}'
+expect "  ...nor one too large to read" "$RESTREAMED" 'too_large = vec \{\}'
+expect "  ...in one page" "$RESTREAMED" 'next = null'
 ic "$TEN" set_require_signed_push '("e2e-app", true)' >/dev/null
 expect "signed pushes required again" "$(waited 20 "$NOPACK" 'requires signed pushes')" 'requires signed pushes'
 ic "$TEN" revoke_push_token "(\"$CTOK\")" >/dev/null

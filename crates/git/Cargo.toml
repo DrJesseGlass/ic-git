@@ -24,6 +24,10 @@ ic-multisig = { version = "0.2", features = ["candid"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# The whole-buffer inflate, which refuses a match reaching before the start
+# of the output, as zlib does and the streaming one (flate2's) does not
+# (store::sound_zlib). The crate flate2 builds, with the features it asks for.
+miniz_oxide = { version = "0.9", features = ["simd"] }
 sha1 = "0.10"
 sha2 = "0.10"
 hex = { version = "0.4", features = ["serde"] }
