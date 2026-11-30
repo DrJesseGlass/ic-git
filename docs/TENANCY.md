@@ -245,14 +245,25 @@ under 4 MiB (the git crate's pack tests measure it). And no owner is
 charged more for pushes than `push_fees_per_hour` allows, 2T by
 default: an allowance their push fees spend, each fee coming back
 evenly over the hour after it, so at most 2T at once and 2T an hour
-after that. A push whose fee is more than what is left is refused as
-`[remote rejected]`, with how many minutes until it fits, and nothing
-is stored; a push refused for anything else pays no more than what is
-left. The allowance must be at least the most one push can be charged
-(1.38T at the default prices), so every push fits in an hour; a table
-under that is refused, and one stored before is held to that much. It
-is kept on the heap: an upgrade gives every
-owner the whole of it again.
+after that. The allowance must be at least the most one push can be
+charged (1.38T at the default prices), so every push fits in an hour;
+a table under that is refused, and one stored before is held to that
+much.
+
+The git canister holds the allowance as part of what an owner's
+balance covers: the cover it hears is the lesser of the two, so it
+takes in no push the allowance would not pay for, and refuses one as
+it refuses a push over the balance (`insufficient balance for push`),
+uncharged and unread. It counts what pushes spend of the cover, and
+not what comes back of the allowance, so the authority writes the
+cover again whenever the allowance holds a charge back, an hour after
+that, when it is whole, and at the hourly rent tick for every owner
+whose allowance is not whole (allowances are kept in stable memory, so
+an upgrade forgets none). A push read on a cover written before the
+allowance, or since spent, and over what is left, is refused as
+`[remote rejected]` with how long the allowance takes to come back for
+it, nothing stored, and charged as a push over the balance is: for its
+request and its read, up to what is left.
 
 A push the git canister takes in and then refuses is charged for its
 request's bytes, which the cover was found to pay for, and its read as

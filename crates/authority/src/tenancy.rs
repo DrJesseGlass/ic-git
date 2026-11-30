@@ -202,6 +202,7 @@ pub fn set_pricing(p: Pricing) {
 pub fn arm_rent_timer() {
     ic_cdk_timers::set_timer_interval(std::time::Duration::from_secs(3600), || async {
         let _ = charge_rent_all();
+        refresh_allowance_covers(now_ns());
         let _ = crate::funding::top_up_git().await;
     });
 }
@@ -263,10 +264,17 @@ fn count_charged(named: Option<Principal>, fee: u64) {
 }
 
 /// What a principal's balance covers, as the git side holds it to refuse
-/// a push nobody would pay for (`Cover`).
+/// a push nobody would pay for (`Cover`): the balance, and no more than
+/// what is left of the hour's push fees (`push_allowance`, audit item 7),
+/// so the git side takes in no push the allowance would not pay for
+/// either. The git side counts what is charged off it, and not what comes
+/// back of the allowance: the cover is written again when the allowance
+/// holds a charge back, an hour after, and at the hourly tick while it is
+/// not whole (`refresh_allowance_covers`).
 pub fn cover_of(p: &Principal) -> Cover {
     let pr = pricing();
-    Cover::of(balance(p), pushes_charged(p), pr.push_base, pr.push_per_byte)
+    let pays = balance(p).min(push_allowance(p, push_fees_per_hour(&pr), now_ns()));
+    Cover::of(pays, pushes_charged(p), pr.push_base, pr.push_per_byte)
 }
 
 /// The git side charges a push to the repo and names `named` as paying,
@@ -1841,21 +1849,32 @@ pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
     let (hourly, now) = (push_fees_per_hour(&p), now_ns());
     let left = push_allowance(&owner, hourly, now);
     if c.refused {
-        let take = fee.min(balance(&owner)).min(left);
+        let balance = balance(&owner);
+        let take = fee.min(balance).min(left);
         if take > 0 {
             debit(&owner, take, "a refused push")?;
             set_push_allowance(&owner, left - take, now);
             crate::funding::earn(take);
+        }
+        // The git side counts the whole fee off the cover: one the
+        // allowance held back would leave it short of what the balance
+        // still pays for, and the allowance spent is a cover to hear of.
+        if take < fee.min(balance) {
+            allowance_held_back(&owner, c.payer);
         }
     } else {
         if m.delinquent {
             return Err(format!("repo {repo} is behind on storage rent; deposit cycles to resume"));
         }
         if fee > left {
-            let ns = ((fee - left) as u128 * HOUR_NS as u128).div_ceil(hourly.max(1) as u128);
-            let minutes = ns.div_ceil(60_000_000_000);
+            // The git side read it on a cover the allowance no longer
+            // pays for (one written before the allowance, or since spent).
+            // It charges the push as refused, its request and read, up to
+            // what is left: the wait is from an allowance spent.
+            allowance_held_back(&owner, c.payer);
+            let minutes = (fee as u128 * 60).div_ceil(hourly.max(1) as u128);
             return Err(format!(
-                "repo {repo}'s owner has been charged the push fees an hour allows ({hourly} cycles, push_fees_per_hour); this push's fee of {fee} cycles fits again in {minutes} minutes"
+                "repo {repo}'s owner has been charged the push fees an hour allows ({hourly} cycles, push_fees_per_hour); this push's fee of {fee} cycles fits again within {minutes} minutes"
             ));
         }
         debit(&owner, fee, "push")?;
@@ -1871,36 +1890,71 @@ pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
 
 const HOUR_NS: u64 = 3_600_000_000_000;
 
-thread_local! {
-    /// Each owner's push allowance as last spent (`push_allowance`): what
-    /// was left, and when. An owner charged nothing for an hour has it
-    /// whole, as one with no entry does, and their entry is dropped. On
-    /// the heap: an upgrade, which only the governor makes, gives every
-    /// owner the whole of it again.
-    static PUSH_ALLOWANCE: std::cell::RefCell<BTreeMap<Principal, (u64, u64)>> =
-        const { std::cell::RefCell::new(BTreeMap::new()) };
+/// Each owner's push allowance as last spent (`push_allowance`): what was
+/// left, and when, under this prefix and the owner's principal. An owner
+/// with no entry has it whole. The hourly tick drops an entry once it is
+/// whole again (`refresh_allowance_covers`).
+const ALLOWANCE: &str = "tenancy:push-allowance:";
+
+fn allowance_key(owner: &Principal) -> String {
+    format!("{ALLOWANCE}{owner}")
 }
 
 /// What `owner` may still be charged for pushes at `now`, of an hourly
 /// allowance of `hourly`: that, less what pushes were charged, each charge
 /// given back evenly over the hour after it.
 fn push_allowance(owner: &Principal, hourly: u64, now: u64) -> u64 {
-    PUSH_ALLOWANCE.with(|a| match a.borrow().get(owner) {
+    match crate::kv::get_json::<(u64, u64)>(&allowance_key(owner)) {
         None => hourly,
-        Some(&(left, at)) => {
+        Some((left, at)) => {
             let back = hourly as u128 * now.saturating_sub(at) as u128 / HOUR_NS as u128;
             (left as u128 + back).min(hourly as u128) as u64
         }
-    })
+    }
 }
 
 /// Record what `owner` has `left` of the allowance at `now`.
 fn set_push_allowance(owner: &Principal, left: u64, now: u64) {
-    PUSH_ALLOWANCE.with(|a| {
-        let mut a = a.borrow_mut();
-        a.retain(|_, (_, at)| now.saturating_sub(*at) < HOUR_NS);
-        a.insert(*owner, (left, now));
+    crate::kv::set_json(&allowance_key(owner), &(left, now));
+}
+
+/// The allowance held a charge back: the git side's cover of the owner,
+/// and of the payer it named if another, is written again now, at what
+/// is left, and an hour from now, when it is whole.
+fn allowance_held_back(owner: &Principal, named: Option<Principal>) {
+    for p in std::iter::once(*owner).chain(named.filter(|n| n != owner)) {
+        crate::mirrors::mark_cover(&p);
+        mark_cover_in_an_hour(p);
+    }
+}
+
+#[cfg(not(any(test, feature = "testing")))]
+fn mark_cover_in_an_hour(p: Principal) {
+    ic_cdk_timers::set_timer(std::time::Duration::from_nanos(HOUR_NS), async move {
+        crate::mirrors::mark_cover(&p);
     });
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn mark_cover_in_an_hour(_: Principal) {}
+
+/// At the hourly tick: write again the cover of every owner whose
+/// allowance has been spent since it was last whole, since the git side
+/// counts what is spent of a cover and not what comes back, and forget
+/// the allowances whole again. A timer set by `allowance_held_back` does
+/// not outlive an upgrade; this does.
+pub fn refresh_allowance_covers(now: u64) {
+    let hourly = push_fees_per_hour(&pricing());
+    for key in crate::kv::keys_with_prefix(ALLOWANCE) {
+        let Ok(owner) = Principal::from_text(&key[ALLOWANCE.len()..]) else {
+            crate::kv::remove(&key);
+            continue;
+        };
+        if push_allowance(&owner, hourly, now) >= hourly {
+            crate::kv::remove(&key);
+        }
+        crate::mirrors::mark_cover(&owner);
+    }
 }
 
 /// Charge a deploy-queue action (an IC install, an EVM deploy or publish).
@@ -2595,9 +2649,14 @@ mod tests {
     /// What the git side asks to charge is checked as far as this side
     /// can (audit item 7): no charge for more bytes, or a longer read,
     /// than a push comes to, and no owner charged more for pushes than
-    /// the hour's allowance, which comes back evenly over the hour.
+    /// the hour's allowance, which comes back evenly over the hour. The
+    /// cover the git side holds is no more than the allowance, and is
+    /// written again whenever the allowance holds a charge back, and at
+    /// the hourly tick until it is whole.
     #[test]
     fn push_charges_are_bounded_and_so_is_their_rate() {
+        use crate::mirrors;
+        let marked = |who: &Principal| mirrors::covers_pending().contains(who);
         let start = 1_000 * HOUR_NS;
         set_test_now(start);
         let (owner, other) = (p(36), p(37));
@@ -2625,13 +2684,24 @@ mod tests {
         let (most, hourly) = (max_push_fee(&pr), pr.push_fees_per_hour.unwrap());
         assert_eq!(hourly, DEFAULT_PUSH_FEES_PER_HOUR);
         assert!(most < hourly && hourly < 2 * most, "{most} {hourly}");
+        // The git side hears of the allowance as the cover: the balance
+        // is more, so the cover is the allowance.
+        assert_eq!(cover_of(&owner).cycles, Cover::rounded(hourly));
+        run(mirrors::flush_all());
         charge("t-drain", at(MAX_CHARGED_BYTES, 0)).unwrap();
         assert_eq!(balance(&owner), before - most);
+        assert!(!marked(&owner), "a charge the allowance pays: the git side counts it as this side does");
+        assert_eq!(cover_of(&owner).cycles, Cover::rounded(hourly - most));
         let e = charge("t-drain", at(MAX_CHARGED_BYTES, 0)).unwrap_err();
-        assert!(e.contains("fits again in 24 minutes"), "{e}");
+        assert!(e.contains("fits again within 42 minutes"), "{e}");
         assert_eq!(balance(&owner), before - most);
+        assert!(marked(&owner), "a cover the allowance does not pay for: written again");
+        run(mirrors::flush_all());
+        // The git side charges the push as refused: what is left pays.
         charge("t-drain", PushCharge { refused: true, ..at(MAX_CHARGED_BYTES, 0) }).unwrap();
         assert_eq!(balance(&owner), before - hourly, "the rest of the hour's allowance");
+        assert!(marked(&owner), "held back: the git side counted the whole fee");
+        assert_eq!(cover_of(&owner).cycles, 0);
         assert!(charge("t-drain", at(0, 0)).is_err(), "not even the base fee");
         // Another owner's allowance is theirs.
         charge("t-other", at(MAX_CHARGED_BYTES, 0)).unwrap();
@@ -2641,12 +2711,17 @@ mod tests {
         assert_eq!(push_allowance(&owner, hourly, now_ns()), hourly / 2);
         assert!(charge("t-drain", at(MAX_CHARGED_BYTES, 0)).is_err());
         charge("t-drain", at(1_000, 0)).unwrap();
-        // An hour after an owner's last charge it is whole, and their
-        // entry is gone with the next charge of anyone's.
+        // An hour after an owner's last charge it is whole. The hourly
+        // tick writes the cover of each owner whose allowance was spent,
+        // and forgets those whole again.
         set_test_now(start + 2 * HOUR_NS);
         assert_eq!(push_allowance(&owner, hourly, now_ns()), hourly);
         charge("t-other", at(1_000, 0)).unwrap();
-        PUSH_ALLOWANCE.with(|a| assert_eq!(a.borrow().keys().collect::<Vec<_>>(), vec![&other]));
+        run(mirrors::flush_all());
+        refresh_allowance_covers(now_ns());
+        assert!(marked(&owner) && marked(&other));
+        assert_eq!(crate::kv::keys_with_prefix(ALLOWANCE), vec![allowance_key(&other)]);
+        assert_eq!(cover_of(&owner).cycles, Cover::rounded(hourly));
         charge("t-drain", at(MAX_CHARGED_BYTES, 0)).unwrap();
 
         // A table whose allowance is under the largest push is refused,
