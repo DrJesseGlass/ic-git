@@ -147,7 +147,8 @@ Done 2026-10-11 to 14 with `7kkwl-baaaa-aaaab-ag6rq-cai`, ic-git's
 only controller until 2026-11-29, with two approvers at 1 of 2 (the
 operator's key and an offline backup). Since then its successor,
 `egbya-oiaaa-aaaab-ahgaq-cai`, with the same approvers and threshold, is
-ic-git's only controller ("The handover of 2026-11-29", below).
+ic-git's only controller ("The handover of 2026-11-29", below); its
+first release was its proposal 2, v0.3.19 (2026-12-02).
 VERIFIED.md, "The governor", has the record. The steps, for a successor
 or a rehearsal:
 
