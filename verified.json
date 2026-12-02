@@ -49,6 +49,10 @@
       {
         "date": "2026-11-29",
         "what": "handover: umobs controllers set to [egbya-oiaaa-aaaab-ahgaq-cai] by the operator's key, its last act as a controller; certified controllers of umobs [governor], of the governor []; feed_set_governor names it; cycle_balance 1,490.3 G. A propose from the anonymous principal traps in inspect_message, before the governor pays for it"
+      },
+      {
+        "date": "2026-12-02",
+        "what": "proposal 2, its first release, installed v0.3.19 into umobs (ed1b9af, b17498c3...19e7; audit item 7, #216: push charges bounded and limited to an hourly allowance, repo labels made by the authority) and published ic-git#canister (tx 0x1d13a243...3595, block 12257924)"
       }
     ],
     "policy": {
@@ -1284,6 +1288,44 @@
         "note": "governor proposal 11 (1,017.8 G cycles read before), staged in two chunks, one approval executed it; the new code published ic-git#canister (commit 26ecced, this module hash) in Sepolia tx 0x3d3823f46db5fb25ed322a62926ee3ccd49e71b6e4c25b5ab986442f7f905bf5, block 12238945. It went in after the git canister's proposal 8, whose set_cover its covers need. Right after, get_mirrors_pending was empty: the git canister had taken every mirror write, the first covers with them. cycle_balance read 973.6 G after both installs. The operator's gas_float_refresh then read the EOA 0x6Ad88e005f96B18e8B1C76A9Da85Fa8efA2C848a at 437576830586429805 wei on Sepolia, against a target of 0.1 ETH, a floor of 0.05 ETH and a margin of 0.001 ETH (1,000, 500 and 10 transactions at 100,000 gas and the 1 gwei fee cap, no receipt measured yet), and tools/check-module-hash.sh's float check passed. The first release of the authority since v0.3.16: tenants hold a gas balance in the chain's ck asset and pay their EVM transactions from it, and the EOA's float is sized, checked and refilled (#197 to #200, #204); the refill cannot be held off and post_upgrade makes no call (#202); a push is charged for its read and its payer's cover is written to the git canister (#210). The e2e passed on 26ecced with no failure on its first run, combined 436/0 (with the upgrade from v0.3.16) and split 337/0"
       },
       "wasm_sha256": "528d4eb5154882e086c82971bb75f1db27baf893f1f1c86aaae1b8416b87971c"
+    },
+    {
+      "commit": "ed1b9af7c9e4f04bfc5bb5de55d165354f0c859d",
+      "tag": "v0.3.19",
+      "module_hash": "b17498c359ab18864f2b7415ebb344457d2fd76c53f442435cda85f5545a19e7",
+      "recipe": {
+        "dockerfile": "Dockerfile.build",
+        "platform": "linux/amd64",
+        "rustc": "1.94.1",
+        "dfx": "0.31.0",
+        "base_image": "rust:1.94.1-slim-bookworm",
+        "base_image_digest": "sha256:cf9dd0ec73e75f827fe59123fff9dc65af1a1c8363c3c31ee8d7f8ad0b6a5fb2",
+        "artifact": "authority_canister.wasm.gz (gzip -9 -n of the raw module; the on-chain hash is of the compressed bytes)"
+      },
+      "builders": [
+        {
+          "who": "deployer (DrJesseGlass)",
+          "lineage": "pinned-container",
+          "host": "macOS arm64 (colima), linux/amd64 image under emulation",
+          "date": "2026-12-01",
+          "check": "built at ed1b9af, the merge of #216: authority b17498c3...19e7 (raw 72e7c225...c63c); combined 8cbc2804...a37e (raw 4869110b...e3e5, the rollback artifact, not installed); the git canister to 9b9b45a1...ca3f and the governor to b404b94e...8a7d, the modules 34koz and both governors already run"
+        },
+        {
+          "who": "GitHub Actions (independent runner)",
+          "lineage": "pinned-container",
+          "host": "ubuntu-24.04 x86_64 native, workflow reproducible-build.yml (tag push trigger)",
+          "run": "https://github.com/DrJesseGlass/ic-git/actions/runs/46753743802",
+          "date": "2026-12-01",
+          "check": "identical hashes for every module"
+        }
+      ],
+      "deployed": {
+        "date": "2026-12-02",
+        "on_chain_match": "match",
+        "checked_by": "dfx canister info after the install: Module hash 0xb17498c3...19e7, Controllers egbya-oiaaa-aaaab-ahgaq-cai",
+        "note": "governor egbya's proposal 2, its first release (875.9 G cycles read before), staged in two chunks, one approval executed it; the new code published ic-git#canister (commit ed1b9af, this module hash) in Sepolia tx 0x1d13a24313c603e4bf8ff8f5f674373466cee81911bd17177f2f6d8f461e3595, block 12257924. Right after, cycle_balance read 844.9 G, get_mirrors_pending was empty, get_pricing gave push_fees_per_hour opt 2T (the table on mainnet is the default) and the candid metadata had the field. The git canister keeps v0.3.18: its module built to the same bytes. What this module brings (audit item 7, #216): a push charge the git canister asks for more bytes or a longer read than any push comes to (264 MiB, 40 billion cycles) is refused; no owner is charged more push fees than push_fees_per_hour, an allowance that comes back evenly over the hour, and the cover the git canister holds is no more than what is left of it, written again when the allowance holds a charge back, an hour after, and at the hourly tick; and a repo's label is made from its name here, a git reply that gives another refused, and one a repo or reservation holds refused. The e2e passed on #216's tree: combined 446/0 (with the upgrade from v0.3.18) on cf95f71, whose tree ed1b9af is, and split 347/0 on ed1b9af itself, on its second run: the first, on cf95f71, stopped after 80 checks when the Mac slept on battery with its lid closed (a push answered 503, then a stale certificate), which caffeinate does not hold off"
+      },
+      "wasm_sha256": "72e7c225da367b2489c9c5fb386a6982af6409081c176e3eb1887799e68cc63c"
     }
   ]
 }

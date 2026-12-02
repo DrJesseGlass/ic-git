@@ -39,6 +39,50 @@ records it under `git_canister`.
 | 2026-11-16 | `ef7722f` | `v0.3.11` | `f90c5c03faf3877b7bf73329a0ab3f207bfbf9aecbef6bed94c103c5e2127225` (gz) | MATCH, 2026-11-16 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 43924565432](https://github.com/DrJesseGlass/ic-git/actions/runs/43924565432), identical hash; installed by governor proposal 9 |
 | 2026-11-22 | `cd03f5c` | `v0.3.16` | `f41c5716eb2d9a7547deb4c31b81e21b72cb6e319313e5bbd302ba097ed119b7` (gz) | MATCH, 2026-11-22 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 45063265055](https://github.com/DrJesseGlass/ic-git/actions/runs/45063265055), identical hash; installed by governor proposal 10 |
 | 2026-11-29 | `26ecced` | `v0.3.17` | `d88726c337f08e50691fe55dc3961a0053349790c0ccd125faaab15a5346480c` (gz) | MATCH, 2026-11-29 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46302078459](https://github.com/DrJesseGlass/ic-git/actions/runs/46302078459), identical hash; installed by governor proposal 11 |
+| 2026-12-02 | `ed1b9af` | `v0.3.19` | `b17498c359ab18864f2b7415ebb344457d2fd76c53f442435cda85f5545a19e7` (gz) | MATCH, 2026-12-02 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46753743802](https://github.com/DrJesseGlass/ic-git/actions/runs/46753743802), identical hash; installed by governor egbya's proposal 2 |
+
+## v0.3.19, the authority -- 2026-12-02
+
+Audit item 7 (#216). The authority took two things on the git
+canister's word that it can check itself. It charged a repo's owner
+whatever bytes and read the git canister named, and every charge funds
+the git canister; and it recorded the repo label the git canister gave,
+which the name service announces each install under. Now a charge for
+more than any push comes to (264 MiB, or a read of 40 billion cycles)
+is refused; no owner is charged more push fees than
+`push_fees_per_hour`, a new field of the pricing table (2T by default),
+an allowance that comes back evenly over the hour; the cover the git
+canister holds of an owner is no more than what is left of it, so the
+git canister reads no push the allowance would not pay for; and a
+repo's label is made from its name here, a git reply that gives another
+refused, as is a label a repo or a reservation already holds
+(docs/TENANCY.md, "Money").
+
+The pinned container built `ed1b9af`, the merge of #216, to
+`b17498c3...19e7` (gz; raw `72e7c225...c63c`) for the authority; CI
+built the tag on a GitHub Actions x86_64 runner
+([run 46753743802](https://github.com/DrJesseGlass/ic-git/actions/runs/46753743802))
+and agreed byte for byte on every module. The git canister built to
+`9b9b45a1...ca3f`, the module 34koz runs, and the governor to
+`b404b94e...8a7d`, the one both governors run: nothing of either
+changed, and 34koz keeps v0.3.18. The combined build, the rollback
+artifact, built to `8cbc2804...a37e`. Governor egbya's proposal 2, its
+first release, two chunks, was executed by one approval; the new code
+published `ic-git#canister` (commit `ed1b9af`, this module hash) in
+Sepolia tx `0x1d13a243...3595`, block 12257924. The e2e passed on
+#216's tree: combined 446/0 (with the upgrade from v0.3.18) on
+`cf95f71`, whose tree `ed1b9af` is, and split 347/0 on `ed1b9af`
+itself, on its second run. The first split run, on `cf95f71`, stopped
+after 80 checks when the Mac slept on battery with its lid closed (a
+push answered 503, then a stale certificate), which caffeinate does not
+hold off.
+
+Right after, umobs held 844.9 G cycles (875.9 G before the proposal),
+had no mirror write pending, and `get_pricing` gave
+`push_fees_per_hour = opt 2T`: the table on mainnet is the default.
+`tools/check-module-hash.sh` found the module hash above on chain,
+egbya as umobs' only controller, both canisters and both governors
+above their floors, and the gas float covered.
 
 ## v0.3.18, the git canister -- 2026-11-30
 
