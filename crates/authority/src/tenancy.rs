@@ -456,6 +456,7 @@ fn save_meta(repo: &str, m: &RepoMeta) {
     }
     if was.as_ref().map(|w| (w.1, &w.2)) != Some((votes, &approvers)) {
         crate::mirrors::mark(repo, Mirror::Approved);
+        note_approved_set(repo, m);
     }
 }
 
@@ -531,10 +532,148 @@ fn approved_keys(repo: &str, m: &RepoMeta) -> Option<Vec<String>> {
 
 /// Does the commit under this ballot key reach the threshold?
 fn key_reaches(repo: &str, pol: &Policy, key: &str) -> bool {
+    key_subject(key).is_some_and(|s| count_subject(repo, pol, &s).reached)
+}
+
+/// The ballot subject a commit's ballot key names.
+fn key_subject(key: &str) -> Option<Subject> {
     key.strip_prefix("commit:")
         .and_then(|h| hex::decode(h).ok())
         .and_then(|h| <[u8; 32]>::try_from(h).ok())
-        .is_some_and(|h| count_subject(repo, pol, &Subject::new("commit", h)).reached)
+        .map(|h| Subject::new("commit", h))
+}
+
+// --- the order a vote-gated repo deploys in -------------------------------------
+//
+// The git side names the commit each deploy job is for. Its own rule
+// moves the served site forward only, along its line, and back only when
+// the voters withdraw an approval (docs/TENANCY.md, "Votes"); a git
+// canister that broke that rule could still name any approved commit,
+// one approved long before the one the app runs included, and until
+// 2026-12 this side would install it: approval was all it checked
+// (audit item 7). So a vote-gated repo deploys its approved commits in
+// the order they were approved, by this side's own record of the
+// approved set, the commits the git side is sent (`approved_keys`): when
+// each one entered it, and whether a deploy of it has started since. A
+// commit approved before one that has deployed since does not deploy
+// while that one stays approved. The voters' way back is the git side's
+// fallback, as before: withdrawing the newer approval takes it out of
+// the set. A commit that leaves the set and is approved again enters it
+// anew.
+
+/// A commit in a vote-gated repo's approved set: when it entered the set,
+/// on this side's clock, and the commit, once a deploy of it has started.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Entered {
+    at_ns: u64,
+    deployed: Option<String>,
+}
+
+fn entered_key(repo: &str) -> String {
+    format!("votes:entered:{repo}")
+}
+
+/// The repo's approved set as it entered, by ballot key; `None` for a
+/// repo that requires no votes. A repo with none written (from before
+/// the record, or gated since) starts from its ballots: each commit
+/// entered when its ballots, in the order they were cast, reached the
+/// threshold (`replayed_at`), and the commit the app runs counts as
+/// deployed.
+fn entered(repo: &str, m: &RepoMeta) -> Option<BTreeMap<String, Entered>> {
+    if m.required_votes == 0 {
+        return None;
+    }
+    if let Some(set) = crate::kv::get_json(&entered_key(repo)) {
+        return Some(set);
+    }
+    let pol = policy(m);
+    let running = crate::deploy::running(repo).and_then(|c| Some((subject(&parse_oid(&c).ok()?).key(), c)));
+    let keys = approved_keys(repo, m)?;
+    Some(
+        keys.into_iter()
+            .map(|key| {
+                let at_ns = replayed_at(repo, &pol, &key);
+                let deployed = running.as_ref().filter(|(k, _)| *k == key).map(|(_, c)| c.clone());
+                (key, Entered { at_ns, deployed })
+            })
+            .collect(),
+    )
+}
+
+/// When the ballots under this key reached the threshold, counted in the
+/// order they were cast: each approver's latest ballot, which is what the
+/// store keeps, so a threshold lost and reached again by ballots since
+/// replaced reads as reached at the first. 0 when they do not reach it.
+fn replayed_at(repo: &str, pol: &Policy, key: &str) -> u64 {
+    let Some(subj) = key_subject(key) else { return 0 };
+    let mut ballots = VoteStore { repo }.load(&subj);
+    ballots.sort_by_key(|a| a.at_ns);
+    let mut at = None;
+    for i in 1..=ballots.len() {
+        let t = ic_multisig::tally_checked(pol, &subj, &Ballots::assume_checked(&subj, ballots[..i].to_vec()));
+        at = if t.reached { at.or(Some(ballots[i - 1].at_ns)) } else { None };
+    }
+    at.unwrap_or(0)
+}
+
+/// The approved set may have changed: a ballot, or a change of the
+/// threshold or the voters. A commit that entered it enters now; one that
+/// left it leaves the record, its deploy too, so if it is approved again
+/// it enters anew.
+fn note_approved_set(repo: &str, m: &RepoMeta) {
+    let (Some(was), Some(keys)) = (entered(repo, m), approved_keys(repo, m)) else {
+        crate::kv::remove(&entered_key(repo));
+        return;
+    };
+    let now = now_ns();
+    let set: BTreeMap<String, Entered> = keys
+        .into_iter()
+        .map(|key| {
+            let e = was.get(&key).cloned().unwrap_or(Entered { at_ns: now, deployed: None });
+            (key, e)
+        })
+        .collect();
+    crate::kv::set_json(&entered_key(repo), &set);
+}
+
+/// May a deploy of this commit start, as far as its order goes? Always
+/// for a repo that requires no votes. For one that does, the commit must
+/// be in the approved set, and approved no earlier than every commit in
+/// it a deploy has started for. The caller has checked that it is
+/// approved (`approved`).
+pub fn deploy_in_order(repo: &str, commit_hex: &str) -> Result<(), String> {
+    let Some(set) = meta(repo).and_then(|m| entered(repo, &m)) else { return Ok(()) };
+    let oid = parse_oid(commit_hex)?;
+    let Some(this) = set.get(&subject(&oid).key()) else {
+        return Err(format!(
+            "refused: the ballots on {commit_hex} reach the threshold, but it is not among the approved commits this side counts, \
+             which are what the git side is sent and all a vote-gated repo deploys; a ballot on it counts it again"
+        ));
+    };
+    let newest = set
+        .values()
+        .filter_map(|e| Some((e.at_ns, e.deployed.as_ref()?)))
+        .max();
+    match newest {
+        Some((at, newer)) if at > this.at_ns => Err(format!(
+            "refused: {commit_hex} was approved before {newer}, which has deployed since and is still approved, \
+             and a vote-gated repo deploys its approved commits in the order they were approved; \
+             withdrawing the approval of {newer} lets it deploy, and so does approving {commit_hex} again once it has left the approved set"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// A deploy of the commit has started. In a vote-gated repo's approved
+/// set it counts as deployed from now on, so a commit approved before it
+/// no longer deploys while it stays approved (`deploy_in_order`).
+pub fn deploy_started(repo: &str, commit_hex: &str) {
+    let Some(mut set) = meta(repo).and_then(|m| entered(repo, &m)) else { return };
+    let Ok(oid) = parse_oid(commit_hex) else { return };
+    if let Some(e) = set.get_mut(&subject(&oid).key()) {
+        e.deployed = Some(commit_hex.to_string());
+        crate::kv::set_json(&entered_key(repo), &set);
+    }
 }
 
 // --- the commits whose ballots are counted ----------------------------------------
@@ -1766,6 +1905,7 @@ pub async fn cast_ballot(
         .map(|t| ungated(t, &m))
         .map_err(|e| e.to_string())?;
     count_in(repo, &m, &key, now_ns(), standings.as_ref());
+    note_approved_set(repo, &m);
     // The write asks the git side to retry the served commit's deploy
     // (mirrors::mark_ballot): the site and the app follow the approvals
     // there (phase 3, step 9).
@@ -2786,6 +2926,99 @@ mod tests {
         assert!(repo_info("t-signed").unwrap().require_signed_push);
         set_require_signed_push("t-signed", &alice, false, false).unwrap();
         assert!(!crate::mirror::requires_signed_push("t-signed"));
+    }
+
+    /// A vote-gated repo deploys its approved commits in the order they
+    /// were approved, whatever commit the git side names: not one approved
+    /// before a commit that has deployed since and is still approved.
+    #[test]
+    fn a_gated_repo_deploys_in_the_order_of_its_approvals() {
+        let (alice, v) = (p(51), p(52));
+        credit(&alice, 10_000_000_000);
+        create_repo("t-order", &alice, false).unwrap();
+        let c1 = store::commit_file_for_tests("t-order", "f", b"one", None);
+        let c2 = store::commit_file_for_tests("t-order", "f", b"two", Some(c1));
+        let c3 = store::commit_file_for_tests("t-order", "f", b"three", Some(c2));
+        let [c1, c2, c3] = [c1, c2, c3].map(|c| store::oid_hex(&c));
+        add_member("t-order", &alice, false, v, Role::Voter).unwrap();
+        set_required_votes("t-order", &alice, false, 1).unwrap();
+        let at = |s: u64| set_test_now(1_800_000_000_000_000_000 + s * 1_000_000_000);
+        let in_order = |c: &str| deploy_in_order("t-order", c);
+        let set = || crate::kv::get_json::<BTreeMap<String, Entered>>(&entered_key("t-order")).unwrap_or_default();
+
+        // c1, then c3, approved, and c1 deployed: both may deploy.
+        at(1);
+        vote("t-order", &alice, &c1, true).unwrap();
+        at(2);
+        vote("t-order", &alice, &c3, true).unwrap();
+        deploy_started("t-order", &c1);
+        assert!(in_order(&c1).is_ok() && in_order(&c3).is_ok());
+        // c3 deployed: c1, approved before it, no longer may.
+        deploy_started("t-order", &c3);
+        let e = in_order(&c1).unwrap_err();
+        assert!(e.contains(&format!("{c1} was approved before {c3}, which has deployed since")), "{e}");
+        assert!(in_order(&c3).is_ok(), "the commit deployed may deploy again");
+        // The order is the approvals', not the line: c2, below c3 but
+        // approved after it, may.
+        at(3);
+        vote("t-order", &v, &c2, true).unwrap();
+        assert!(in_order(&c2).is_ok());
+
+        // Withdrawing c3 takes it out of the set, and c1 may deploy again,
+        // as the git side falls back to it.
+        at(4);
+        vote("t-order", &alice, &c3, false).unwrap();
+        assert!(in_order(&c1).is_ok());
+        deploy_started("t-order", &c1);
+        // Approved again, c3 enters anew and has not deployed since: c1
+        // may still deploy, until c3 does.
+        at(5);
+        vote("t-order", &alice, &c3, true).unwrap();
+        assert!(in_order(&c1).is_ok());
+        deploy_started("t-order", &c3);
+        assert!(in_order(&c1).is_err());
+        // A threshold none of them reach takes them all out; lowered
+        // again, they enter at that moment, with no order among them.
+        at(6);
+        set_required_votes("t-order", &alice, false, 2).unwrap();
+        assert!(set().is_empty());
+        at(7);
+        set_required_votes("t-order", &alice, false, 1).unwrap();
+        let s = set();
+        assert_eq!(s.len(), 3);
+        assert!(s.values().all(|e| e.at_ns == 1_800_000_007_000_000_000 && e.deployed.is_none()));
+        deploy_started("t-order", &c3);
+        assert!(in_order(&c1).is_ok());
+
+        // A commit the ballots approve but this side no longer counts (one
+        // past the end of the list) is not in the set the git side is sent.
+        let k1 = subject(&parse_oid(&c1).unwrap()).key();
+        let list: Vec<Counted> = counted("t-order").into_iter().filter(|c| c.key != k1).collect();
+        crate::kv::set_json(&counted_key("t-order"), &list);
+        at(8);
+        vote("t-order", &v, &c2, true).unwrap();
+        assert!(approved("t-order", &c1));
+        let e = in_order(&c1).unwrap_err();
+        assert!(e.contains("not among the approved commits this side counts"), "{e}");
+        // A ballot on it counts it again: it enters now.
+        vote("t-order", &alice, &c1, true).unwrap();
+        assert!(in_order(&c1).is_ok());
+
+        // A repo from before the record starts from its ballots, replayed:
+        // c2 (approved at 8) and c1 (at 8, its approval cast again) after
+        // c3 (at 5).
+        crate::kv::remove(&entered_key("t-order"));
+        deploy_started("t-order", &c2);
+        assert!(in_order(&c1).is_ok() && in_order(&c2).is_ok());
+        assert!(in_order(&c3).unwrap_err().contains(&format!("{c3} was approved before {c2}")));
+        let s = set();
+        assert_eq!(s.len(), 3);
+        assert_eq!(s.values().filter(|e| e.deployed.is_some()).count(), 1);
+
+        // A repo that requires no votes deploys in whatever order.
+        set_required_votes("t-order", &alice, false, 0).unwrap();
+        assert!(in_order(&c3).is_ok());
+        assert!(crate::kv::get_json::<BTreeMap<String, Entered>>(&entered_key("t-order")).is_none());
     }
 
     #[test]

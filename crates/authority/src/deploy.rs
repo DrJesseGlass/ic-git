@@ -776,6 +776,13 @@ async fn run(repo: &str, commit_oid: Oid, job: Job, force: bool) -> DeployStatus
         put_status(repo, &st);
         return st;
     }
+    // ...and deploys its approved commits in the order they were approved,
+    // whatever commit the git side names (tenancy::deploy_in_order).
+    if let Err(e) = crate::tenancy::deploy_in_order(repo, &st.commit) {
+        st.message = e;
+        put_status(repo, &st);
+        return st;
+    }
     let pricing = crate::tenancy::pricing();
     // A governed repo's install into its app canister is recorded on chain
     // as <repo>#app (docs/GOVERNANCE.md, section 3): one EVM action, charged
@@ -803,6 +810,11 @@ async fn run(repo: &str, commit_oid: Oid, job: Job, force: bool) -> DeployStatus
             return st;
         }
     };
+    // Counted as started in the message that checked its order, before
+    // the first await: deploy_now runs beside the queue, and a deploy
+    // counted only once it installed would let an older commit through
+    // while this one installs.
+    crate::tenancy::deploy_started(repo, &st.commit);
 
     put_status(
         repo,
@@ -1120,6 +1132,37 @@ mod tests {
         let st = futures::executor::block_on(run_now("released", commit, job));
         assert!(!st.ok);
         assert!(st.message.contains("refused"), "{}", st.message);
+    }
+
+    /// The queue holds a vote-gated repo to the order of its approvals
+    /// (tenancy::deploy_in_order): a job for a commit approved before one
+    /// that has deployed since is refused, and nothing is charged.
+    #[test]
+    fn a_gated_repo_is_not_rolled_back_to_an_older_approval() {
+        use futures::executor::block_on;
+        // A ballot reaches the git side, which submits the approved
+        // commit's job back to this side.
+        ic_git_git::to_authority::set_test_side(Some(std::rc::Rc::new(crate::for_git::Authority)));
+        let owner = Principal::from_slice(&[81; 8]);
+        crate::tenancy::credit(&owner, 10_000_000_000);
+        crate::tenancy::test_repo("rollback");
+        block_on(crate::tenancy::transfer_repo("rollback", &owner, true, owner)).unwrap();
+        set_config("rollback", "aaaaa-aa".into(), "app.wasm".into()).unwrap();
+        block_on(crate::tenancy::set_required_votes("rollback", &owner, false, 1)).unwrap();
+        let old = store::commit_file_for_tests("rollback", "app.wasm", b"\0asm\x01\0\0\0", None);
+        let new = store::commit_file_for_tests("rollback", "app.wasm", b"\0asm\x01\0\0\0\0", Some(old));
+        for (s, c) in [(1, old), (2, new)] {
+            crate::clock::set_test_now(1_800_000_000_000_000_000 + s);
+            block_on(crate::tenancy::vote("rollback", &owner, &oid_hex(&c), true)).unwrap();
+        }
+        crate::tenancy::deploy_started("rollback", &oid_hex(&new));
+        let before = crate::tenancy::balance(&owner);
+        let st = block_on(run_now("rollback", old, resolve("rollback", &old)));
+        assert!(!st.ok);
+        assert!(st.message.contains("was approved before"), "{}", st.message);
+        assert_eq!(get_status("rollback").unwrap().message, st.message);
+        assert_eq!(crate::tenancy::balance(&owner), before, "nothing is charged");
+        ic_git_git::to_authority::set_test_side(None);
     }
 
     /// A queued job keeps the config and bytes it was queued with, and a
