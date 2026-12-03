@@ -41,6 +41,42 @@ records it under `git_canister`.
 | 2026-11-29 | `26ecced` | `v0.3.17` | `d88726c337f08e50691fe55dc3961a0053349790c0ccd125faaab15a5346480c` (gz) | MATCH, 2026-11-29 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46302078459](https://github.com/DrJesseGlass/ic-git/actions/runs/46302078459), identical hash; installed by governor proposal 11 |
 | 2026-12-02 | `ed1b9af` | `v0.3.19` | `b17498c359ab18864f2b7415ebb344457d2fd76c53f442435cda85f5545a19e7` (gz) | MATCH, 2026-12-02 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46753743802](https://github.com/DrJesseGlass/ic-git/actions/runs/46753743802), identical hash; installed by governor egbya's proposal 2 |
 | 2026-12-03 | `6492639` | `v0.3.20` | `10c77f4bf5e13bf4d5cf87f35ce4306c7477d0c7772e81a24f1049c2dde240e5` (gz) | MATCH, 2026-12-03 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47031479944](https://github.com/DrJesseGlass/ic-git/actions/runs/47031479944), identical hash; installed by governor egbya's proposal 3 |
+| 2026-12-03 | `fdfb282` | `v0.3.21` | `9832119ee4d5cc9079a620b7f76c7bf41b40bf55d4cd434601e7f880e798a699` (gz) | MATCH, 2026-12-03 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47146287475](https://github.com/DrJesseGlass/ic-git/actions/runs/47146287475), identical hash; installed by governor egbya's proposal 4 |
+
+## v0.3.21, the authority -- 2026-12-03
+
+An audit medium (#221). The git side numbers its outbox items (deploy
+jobs, the feed's push events) and the authority takes each number once,
+by one mark of the newest it took. The cut copied no outbox: the git
+canister numbered from 1 while umobs kept the mark its in-process git
+side had left, so the git canister's items up to it were answered as
+taken and dropped. The mark is now the named git canister's own
+(docs/CANISTER_SPLIT.md, step 13). Neither number could be read on
+mainnet, but before the install the tips of evm-demo, registry and
+ic-vote were still the commits they last deployed (ic-vote's from
+2026-11-13, before the cut): no deploy job or feed event was lost.
+
+The pinned container built `fdfb282`, the merge of #221, to
+`9832119e...a699` (gz; raw `e52131fc...8c23`) for the authority; CI
+built the tag on a GitHub Actions x86_64 runner
+([run 47146287475](https://github.com/DrJesseGlass/ic-git/actions/runs/47146287475))
+and agreed byte for byte on every module. The git canister and the
+governor built to the modules of v0.3.20's build, which neither runs:
+34koz keeps v0.3.18 and both governors `b404b94e...8a7d`. The combined
+build, the rollback artifact, built to `23df99f5...48c0`. Governor
+egbya's proposal 4, two chunks, was executed by one approval; the new
+code published `ic-git#canister` (commit `fdfb282`, this module hash)
+in Sepolia tx `0x475a7238...acb2`, block 12264194. The e2e passed on
+#221's tree (`a4fafe3`, the tree `fdfb282` is), each the first run:
+combined 447/0, with a new check that a push at the copy after the cut
+reaches the authority's feed (on the old code it is the one failure,
+446/1), and split 347/0.
+
+Right after, umobs held 767.5 G cycles (799.6 G before the proposal)
+and had no mirror write pending. `tools/check-module-hash.sh` found the
+module hash above on chain, egbya as umobs' only controller, both
+canisters and both governors above their floors, and the gas float
+covered.
 
 ## v0.3.20, the authority -- 2026-12-03
 
