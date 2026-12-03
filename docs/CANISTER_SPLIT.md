@@ -730,7 +730,8 @@ The steps in one canister:
       `submit_job`.
     - What remains the git canister's word, by design: which commit is
       the release (bounded by the approval check when votes are
-      required; decision 6.5.4 when they are not), and which file of
+      required, and since 2026-12 by the order of the approvals;
+      decision 6.5.4 when they are not), and which file of
       that commit is the site's entrypoint, since the site config lives
       on the git side (step 12c moves the decision -- who may set it --
       to the authority, and the config stays where the serving is).
@@ -1538,7 +1539,12 @@ hour's allowance of push fees (2T by default; docs/TENANCY.md, "Money";
 a governed backend, make the registry attest bytes a commit does not
 contain, or have a repo announced in the name service under another
 repo's label, which the authority makes from the name and keeps unique
-itself (audit item 7).
+itself (audit item 7), or roll a vote-gated repo's app back to a commit
+approved before one it has deployed since and that is still approved
+(2026-12; docs/TENANCY.md, "Votes"). It can still deploy an approved
+commit approved after the one the app runs, though it lies below it:
+the authority keeps the order of the approvals, and only the git
+canister sees the line.
 
 The cost: the authority is larger than the signer section 3 first planned. It keeps
 tenancy, accounts, app-canister management and the deploy queue, about

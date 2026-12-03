@@ -688,6 +688,30 @@ running it, and `deploy_now` deploys the approved commit, not the tip.
 Pushes do not retry, so a deploy that keeps failing is not charged again
 on every push.
 
+The authority holds the deploys to a direction of its own, whatever
+commit the git side names: a vote-gated repo deploys its approved
+commits in the order they were approved. It records when each commit
+enters the approved set it sends the git side, and when a deploy of one
+starts. A deploy of a commit that entered the set before another that
+has deployed since, and is still in the set, is refused, with that as
+its status and nothing charged. Until 2026-12 approval was all the
+authority checked, so a git canister that broke its own rule could
+install any approved commit over a newer one (audit item 7). The
+voters' way back is unchanged: withdrawing the newer approval takes
+that commit out of the set. A commit that leaves the set (its approvals
+withdrawn, or the threshold raised past them) and is approved again
+enters it anew. The order is the approvals', not the line's, which only
+the git side sees: a commit approved after the one deployed may deploy
+though it lies below it, and one approved before it may not though it
+lies above, as when a branch's tip is approved before the commit under
+it and the deploy branch then moves to the tip; that tip deploys once
+it has left the set and been approved again. Commits that enter the set
+at once (the threshold lowered) have no order among them. A repo
+approved before the record starts from its ballots: each commit entered
+when its ballots, in the order they were cast, reached the threshold,
+and the commits it last installed and last deployed on its chain, as
+its deploy history says, count as deployed.
+
 Setting `k` above 0 on a live site takes the site down until a commit is
 approved, so approve the tip right after. Setting it back to 0 serves the
 tip and deploys it if the held pushes never did. `evm_registry_publish_site`
