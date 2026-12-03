@@ -40,6 +40,46 @@ records it under `git_canister`.
 | 2026-11-22 | `cd03f5c` | `v0.3.16` | `f41c5716eb2d9a7547deb4c31b81e21b72cb6e319313e5bbd302ba097ed119b7` (gz) | MATCH, 2026-11-22 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 45063265055](https://github.com/DrJesseGlass/ic-git/actions/runs/45063265055), identical hash; installed by governor proposal 10 |
 | 2026-11-29 | `26ecced` | `v0.3.17` | `d88726c337f08e50691fe55dc3961a0053349790c0ccd125faaab15a5346480c` (gz) | MATCH, 2026-11-29 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46302078459](https://github.com/DrJesseGlass/ic-git/actions/runs/46302078459), identical hash; installed by governor proposal 11 |
 | 2026-12-02 | `ed1b9af` | `v0.3.19` | `b17498c359ab18864f2b7415ebb344457d2fd76c53f442435cda85f5545a19e7` (gz) | MATCH, 2026-12-02 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46753743802](https://github.com/DrJesseGlass/ic-git/actions/runs/46753743802), identical hash; installed by governor egbya's proposal 2 |
+| 2026-12-03 | `6492639` | `v0.3.20` | `10c77f4bf5e13bf4d5cf87f35ce4306c7477d0c7772e81a24f1049c2dde240e5` (gz) | MATCH, 2026-12-03 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47031479944](https://github.com/DrJesseGlass/ic-git/actions/runs/47031479944), identical hash; installed by governor egbya's proposal 3 |
+
+## v0.3.20, the authority -- 2026-12-03
+
+Audit item 7, its third gap (#219). The git canister names the commit
+each deploy job is for, and the authority checked only that the commit
+was approved, so a git canister that broke its own forward-only rule
+could install any approved commit over a newer one. Now a vote-gated
+repo deploys its approved commits in the order they were approved: the
+authority records when each commit enters the approved set it sends the
+git canister, and which have started deploying, and refuses, uncharged,
+a deploy of a commit that entered before one that has deployed since
+and is still approved. Withdrawing the newer approval is the way back,
+as before. A repo from before the record starts from its ballots,
+replayed in the order they were cast, and from what its deploy history
+says it last installed and deployed on its chain (docs/TENANCY.md,
+"Votes").
+
+The pinned container built `6492639`, the merge of #219, to
+`10c77f4b...40e5` (gz; raw `9a9cbb12...56ec`) for the authority; CI
+built the tag on a GitHub Actions x86_64 runner
+([run 47031479944](https://github.com/DrJesseGlass/ic-git/actions/runs/47031479944))
+and agreed byte for byte on every module. The git canister built to
+`e1aa21ca...44eb` and the governor to `ccafac73...2c51`, which neither
+34koz nor the governors run: their code is unchanged since v0.3.19, and
+only the lockfile moved them (`pin-project-lite` 0.2.17, which was
+yanked, to 0.2.19). Neither is installed: 34koz keeps v0.3.18 and both
+governors `b404b94e...8a7d`. The combined build, the rollback artifact,
+built to `85cb787b...68dc`. Governor egbya's proposal 3, two chunks,
+was executed by one approval; the new code published `ic-git#canister`
+(commit `6492639`, this module hash) in Sepolia tx `0xbd7d92f4...349e`,
+block 12261289. The e2e passed on #219's tree twice, each run the first
+of its kind: combined 446/0 (with the upgrade from v0.3.19) and split
+347/0 on `1688647`, and again on `4c84649`, whose tree `6492639` is.
+
+Right after, umobs held 805.7 G cycles (837.5 G before the proposal)
+and had no mirror write pending. `tools/check-module-hash.sh` found the
+module hash above on chain, egbya as umobs' only controller, both
+canisters and both governors above their floors, and the gas float
+covered.
 
 ## v0.3.19, the authority -- 2026-12-02
 

@@ -53,6 +53,10 @@
       {
         "date": "2026-12-02",
         "what": "proposal 2, its first release, installed v0.3.19 into umobs (ed1b9af, b17498c3...19e7; audit item 7, #216: push charges bounded and limited to an hourly allowance, repo labels made by the authority) and published ic-git#canister (tx 0x1d13a243...3595, block 12257924)"
+      },
+      {
+        "date": "2026-12-03",
+        "what": "proposal 3 installed v0.3.20 into umobs (6492639, 10c77f4b...40e5; audit item 7, #219: a vote-gated repo deploys its approved commits in the order they were approved) and published ic-git#canister (tx 0xbd7d92f4...349e, block 12261289)"
       }
     ],
     "policy": {
@@ -1326,6 +1330,44 @@
         "note": "governor egbya's proposal 2, its first release (875.9 G cycles read before), staged in two chunks, one approval executed it; the new code published ic-git#canister (commit ed1b9af, this module hash) in Sepolia tx 0x1d13a24313c603e4bf8ff8f5f674373466cee81911bd17177f2f6d8f461e3595, block 12257924. Right after, cycle_balance read 844.9 G, get_mirrors_pending was empty, get_pricing gave push_fees_per_hour opt 2T (the table on mainnet is the default) and the candid metadata had the field. The git canister keeps v0.3.18: its module built to the same bytes. What this module brings (audit item 7, #216): a push charge the git canister asks for more bytes or a longer read than any push comes to (264 MiB, 40 billion cycles) is refused; no owner is charged more push fees than push_fees_per_hour, an allowance that comes back evenly over the hour, and the cover the git canister holds is no more than what is left of it, written again when the allowance holds a charge back, an hour after, and at the hourly tick; and a repo's label is made from its name here, a git reply that gives another refused, and one a repo or reservation holds refused. The e2e passed on #216's tree: combined 446/0 (with the upgrade from v0.3.18) on cf95f71, whose tree ed1b9af is, and split 347/0 on ed1b9af itself, on its second run: the first, on cf95f71, stopped after 80 checks when the Mac slept on battery with its lid closed (a push answered 503, then a stale certificate), which caffeinate does not hold off"
       },
       "wasm_sha256": "72e7c225da367b2489c9c5fb386a6982af6409081c176e3eb1887799e68cc63c"
+    },
+    {
+      "commit": "6492639f057c8f59605247ecc46e4a80bc75e1fa",
+      "tag": "v0.3.20",
+      "module_hash": "10c77f4bf5e13bf4d5cf87f35ce4306c7477d0c7772e81a24f1049c2dde240e5",
+      "recipe": {
+        "dockerfile": "Dockerfile.build",
+        "platform": "linux/amd64",
+        "rustc": "1.94.1",
+        "dfx": "0.31.0",
+        "base_image": "rust:1.94.1-slim-bookworm",
+        "base_image_digest": "sha256:cf9dd0ec73e75f827fe59123fff9dc65af1a1c8363c3c31ee8d7f8ad0b6a5fb2",
+        "artifact": "authority_canister.wasm.gz (gzip -9 -n of the raw module; the on-chain hash is of the compressed bytes)"
+      },
+      "builders": [
+        {
+          "who": "deployer (DrJesseGlass)",
+          "lineage": "pinned-container",
+          "host": "macOS arm64 (colima), linux/amd64 image under emulation",
+          "date": "2026-12-02",
+          "check": "built at 6492639, the merge of #219: authority 10c77f4b...40e5 (raw 9a9cbb12...56ec); combined 85cb787b...68dc (raw 315b94f3...0b3f, the rollback artifact, not installed); the git canister to e1aa21ca...44eb and the governor to ccafac73...2c51, not installed: their code is unchanged since v0.3.19 and only Cargo.lock moved them (pin-project-lite 0.2.17, yanked, to 0.2.19), so 34koz keeps v0.3.18 and both governors b404b94e...8a7d"
+        },
+        {
+          "who": "GitHub Actions (independent runner)",
+          "lineage": "pinned-container",
+          "host": "ubuntu-24.04 x86_64 native, workflow reproducible-build.yml (tag push trigger)",
+          "run": "https://github.com/DrJesseGlass/ic-git/actions/runs/47031479944",
+          "date": "2026-12-03",
+          "check": "identical hashes for every module"
+        }
+      ],
+      "deployed": {
+        "date": "2026-12-03",
+        "on_chain_match": "match",
+        "checked_by": "dfx canister info after the install: Module hash 0x10c77f4b...40e5, Controllers egbya-oiaaa-aaaab-ahgaq-cai",
+        "note": "governor egbya's proposal 3 (837.5 G cycles read before), staged in two chunks, one approval executed it; the new code published ic-git#canister (commit 6492639, this module hash) in Sepolia tx 0xbd7d92f499b9723af16c095ac98e9a585ce22a2d1b8212922459e6a04efe349e, block 12261289, status 1. Right after, cycle_balance read 805.7 G and get_mirrors_pending was empty. What this module brings (audit item 7, its third gap, #219): the authority records when each commit of a vote-gated repo enters the approved set it sends the git canister, and which have started deploying, and refuses, uncharged, a deploy of a commit that entered before one that has deployed since and is still approved, whatever commit the git canister names; a repo from before the record starts from its ballots, replayed in the order they were cast, and from what its deploy history says it last installed and deployed on its chain, and keeps the record from then on. The e2e passed on #219's tree twice, each run the first of its kind: combined 446/0 (with the upgrade from v0.3.19) and split 347/0 on 1688647, and again on 4c84649, whose tree 6492639 is"
+      },
+      "wasm_sha256": "9a9cbb12e5679a1c62df166fac333419fcda6fc695d4311514a9b419509156ec"
     }
   ]
 }
