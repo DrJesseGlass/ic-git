@@ -709,7 +709,8 @@ it has left the set and been approved again. Commits that enter the set
 at once (the threshold lowered) have no order among them. A repo
 approved before the record starts from its ballots: each commit entered
 when its ballots, in the order they were cast, reached the threshold,
-and the commit the app runs counts as deployed.
+and the commits it last installed and last deployed on its chain, as
+its deploy history says, count as deployed.
 
 Setting `k` above 0 on a live site takes the site down until a commit is
 approved, so approve the tip right after. Setting it back to 0 serves the

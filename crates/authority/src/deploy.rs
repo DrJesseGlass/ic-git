@@ -1017,6 +1017,18 @@ pub fn is_live(repo: &str, commit_hex: &str, wasm_target: Option<&str>, evm_conf
     wasm && evm
 }
 
+/// The commits the repo last installed and last deployed on its chain,
+/// as its deploy history and its chain's deploy status say. Only a leg
+/// that ran writes either, so a job refused before it runs changes
+/// neither, unlike the deploy status (`running`), which every refusal
+/// overwrites. A vote-gated repo from before the order of its approvals
+/// starts from these (tenancy::deploy_in_order).
+pub fn last_deployed(repo: &str) -> Vec<String> {
+    let installed = latest_install(repo).map(|r| r.commit);
+    let on_chain = get_evm_status(repo).filter(|s| s.ok).map(|s| s.commit);
+    installed.into_iter().chain(on_chain).collect()
+}
+
 fn in_queue(jobs: &[DeployJob], repo: &str, commit_hex: &str) -> bool {
     jobs.iter().any(|j| j.repo == repo && j.commit == commit_hex)
 }
@@ -1134,27 +1146,35 @@ mod tests {
         assert!(st.message.contains("refused"), "{}", st.message);
     }
 
+    /// A configured repo requiring one vote, its owner, and two commits
+    /// of a module, `old` approved before `new`. The ballots reach the git
+    /// side, which submits each approved commit's job back to this side:
+    /// the caller sets the test side back to `None` when done.
+    fn gated_with_two_approvals(repo: &str, seed: u8) -> (Principal, Oid, Oid) {
+        use futures::executor::block_on;
+        ic_git_git::to_authority::set_test_side(Some(std::rc::Rc::new(crate::for_git::Authority)));
+        let owner = Principal::from_slice(&[seed; 8]);
+        crate::tenancy::credit(&owner, 10_000_000_000);
+        crate::tenancy::test_repo(repo);
+        block_on(crate::tenancy::transfer_repo(repo, &owner, true, owner)).unwrap();
+        set_config(repo, "aaaaa-aa".into(), "app.wasm".into()).unwrap();
+        block_on(crate::tenancy::set_required_votes(repo, &owner, false, 1)).unwrap();
+        let old = store::commit_file_for_tests(repo, "app.wasm", b"\0asm\x01\0\0\0", None);
+        let new = store::commit_file_for_tests(repo, "app.wasm", b"\0asm\x01\0\0\0\0", Some(old));
+        for (s, c) in [(1, old), (2, new)] {
+            crate::clock::set_test_now(1_800_000_000_000_000_000 + s);
+            block_on(crate::tenancy::vote(repo, &owner, &oid_hex(&c), true)).unwrap();
+        }
+        (owner, old, new)
+    }
+
     /// The queue holds a vote-gated repo to the order of its approvals
     /// (tenancy::deploy_in_order): a job for a commit approved before one
     /// that has deployed since is refused, and nothing is charged.
     #[test]
     fn a_gated_repo_is_not_rolled_back_to_an_older_approval() {
         use futures::executor::block_on;
-        // A ballot reaches the git side, which submits the approved
-        // commit's job back to this side.
-        ic_git_git::to_authority::set_test_side(Some(std::rc::Rc::new(crate::for_git::Authority)));
-        let owner = Principal::from_slice(&[81; 8]);
-        crate::tenancy::credit(&owner, 10_000_000_000);
-        crate::tenancy::test_repo("rollback");
-        block_on(crate::tenancy::transfer_repo("rollback", &owner, true, owner)).unwrap();
-        set_config("rollback", "aaaaa-aa".into(), "app.wasm".into()).unwrap();
-        block_on(crate::tenancy::set_required_votes("rollback", &owner, false, 1)).unwrap();
-        let old = store::commit_file_for_tests("rollback", "app.wasm", b"\0asm\x01\0\0\0", None);
-        let new = store::commit_file_for_tests("rollback", "app.wasm", b"\0asm\x01\0\0\0\0", Some(old));
-        for (s, c) in [(1, old), (2, new)] {
-            crate::clock::set_test_now(1_800_000_000_000_000_000 + s);
-            block_on(crate::tenancy::vote("rollback", &owner, &oid_hex(&c), true)).unwrap();
-        }
+        let (owner, old, new) = gated_with_two_approvals("rollback", 81);
         crate::tenancy::deploy_started("rollback", &oid_hex(&new));
         let before = crate::tenancy::balance(&owner);
         let st = block_on(run_now("rollback", old, resolve("rollback", &old)));
@@ -1162,6 +1182,37 @@ mod tests {
         assert!(st.message.contains("was approved before"), "{}", st.message);
         assert_eq!(get_status("rollback").unwrap().message, st.message);
         assert_eq!(crate::tenancy::balance(&owner), before, "nothing is charged");
+        ic_git_git::to_authority::set_test_side(None);
+    }
+
+    /// A vote-gated repo with no record of its approved set (one from
+    /// before the order) starts from what its deploy history says it
+    /// installed. A refused job overwrites the deploy status and never the
+    /// history, so no refused job, an unapproved commit's or the older
+    /// approval's own, clears the way for the older approval.
+    #[test]
+    fn a_repo_from_before_the_order_starts_from_its_install_history() {
+        use futures::executor::block_on;
+        let (_, old, new) = gated_with_two_approvals("legacy-order", 91);
+        let cfg = crate::configs::get("legacy-order").wasm.unwrap();
+        let installed = DeployStatus {
+            commit: oid_hex(&new),
+            ok: true,
+            message: "installed".into(),
+            wasm_len: 9,
+            wasm_sha256: "00".into(),
+        };
+        put_status("legacy-order", &installed);
+        record("legacy-order", &cfg, &installed);
+        crate::tenancy::forget_entered("legacy-order");
+        let unapproved = store::commit_file_for_tests("legacy-order", "app.wasm", b"\0asm\x01\0\0\0\0\0", Some(new));
+        let st = block_on(run_now("legacy-order", unapproved, resolve("legacy-order", &unapproved)));
+        assert!(st.message.contains("awaiting voter approval"), "{}", st.message);
+        assert_eq!(running("legacy-order"), None, "the refusal took the deploy status");
+        for _ in 0..2 {
+            let st = block_on(run_now("legacy-order", old, resolve("legacy-order", &old)));
+            assert!(st.message.contains(&format!("was approved before {}", oid_hex(&new))), "{}", st.message);
+        }
         ic_git_git::to_authority::set_test_side(None);
     }
 

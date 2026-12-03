@@ -577,8 +577,13 @@ fn entered_key(repo: &str) -> String {
 /// repo that requires no votes. A repo with none written (from before
 /// the record, or gated since) starts from its ballots: each commit
 /// entered when its ballots, in the order they were cast, reached the
-/// threshold (`replayed_at`), and the commit the app runs counts as
-/// deployed.
+/// threshold (`replayed_at`). The commits it last installed and last
+/// deployed on its chain count as deployed, as its deploy history says
+/// (`deploy::last_deployed`), which no refused job writes; the deploy
+/// status would not do, since every refusal overwrites it, and a
+/// refused job would leave the next one nothing deployed to be held to.
+/// The record is written as soon as it is made, so it is fixed from then
+/// on.
 fn entered(repo: &str, m: &RepoMeta) -> Option<BTreeMap<String, Entered>> {
     if m.required_votes == 0 {
         return None;
@@ -587,17 +592,26 @@ fn entered(repo: &str, m: &RepoMeta) -> Option<BTreeMap<String, Entered>> {
         return Some(set);
     }
     let pol = policy(m);
-    let running = crate::deploy::running(repo).and_then(|c| Some((subject(&parse_oid(&c).ok()?).key(), c)));
-    let keys = approved_keys(repo, m)?;
-    Some(
-        keys.into_iter()
-            .map(|key| {
-                let at_ns = replayed_at(repo, &pol, &key);
-                let deployed = running.as_ref().filter(|(k, _)| *k == key).map(|(_, c)| c.clone());
-                (key, Entered { at_ns, deployed })
-            })
-            .collect(),
-    )
+    let deployed: Vec<(String, String)> = crate::deploy::last_deployed(repo)
+        .into_iter()
+        .filter_map(|c| Some((subject(&parse_oid(&c).ok()?).key(), c)))
+        .collect();
+    let set: BTreeMap<String, Entered> = approved_keys(repo, m)?
+        .into_iter()
+        .map(|key| {
+            let at_ns = replayed_at(repo, &pol, &key);
+            let deployed = deployed.iter().find(|(k, _)| *k == key).map(|(_, c)| c.clone());
+            (key, Entered { at_ns, deployed })
+        })
+        .collect();
+    crate::kv::set_json(&entered_key(repo), &set);
+    Some(set)
+}
+
+/// A repo from before the record, for tests: forget it.
+#[cfg(test)]
+pub fn forget_entered(repo: &str) {
+    crate::kv::remove(&entered_key(repo));
 }
 
 /// When the ballots under this key reached the threshold, counted in the
@@ -3007,7 +3021,7 @@ mod tests {
         // A repo from before the record starts from its ballots, replayed:
         // c2 (approved at 8) and c1 (at 8, its approval cast again) after
         // c3 (at 5).
-        crate::kv::remove(&entered_key("t-order"));
+        forget_entered("t-order");
         deploy_started("t-order", &c2);
         assert!(in_order(&c1).is_ok() && in_order(&c2).is_ok());
         assert!(in_order(&c3).unwrap_err().contains(&format!("{c3} was approved before {c2}")));
