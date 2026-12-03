@@ -1015,7 +1015,14 @@ The two canisters:
     - **What is not copied.** The push-certificate seed is a secret, and
       the git canister makes its own: a nonce lives for minutes. The
       mirrors are not copied either: the authority rewrites them at the
-      cut.
+      cut. Nor is the outbox: the git canister numbers its own from 1.
+      The authority keeps the mark of the items it took per git side, so
+      the one the in-process git side left does not cover the git
+      canister's; until 2026-12 one mark served both, and the git
+      canister's items up to it were answered as taken and dropped (an
+      audit medium; on mainnet no repo with votes or a deploy config was
+      pushed to between the cut and the fix, so what was dropped was
+      pushes the feed does not tell of).
     - **The import.** The git canister pulls the pages with its own update
       calls, so what it gets is what umobs replied, through consensus.
     - **The check.** Each side computes a digest of its copy, record

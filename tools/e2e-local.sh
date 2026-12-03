@@ -1558,6 +1558,16 @@ expect "16.5 the copy thaws" "$(call "$OP" copy unfreeze)" 'Ok'
 commit site/g.txt g after-cut
 expect "  ...and takes a signed push, same token, new remote" "$(signed "http://ic:$BOUND@$C.raw.localhost:$PORT/e2e-app.git")" 'main -> main'
 expect "  ...the push does not move the gated site" "$(served_at "$CSITE")" "^${CUT_SITE%% *} ${CUT_SITE#* }"
+# The copy numbers its outbox from 1, as a git side does; the authority
+# keeps a mark per git side, so the push's event reaches its feed rather
+# than reading as an item the combined canister took long ago.
+AFTER_CUT=$(git -C "$W" rev-parse HEAD)
+AFEED="http://$G.raw.localhost:$PORT/feed/e2e-app"
+for _ in $(seq 1 30); do
+  curl -s "$AFEED" | grep -q "$AFTER_CUT on refs/heads/main" && break
+  sleep 1
+done
+expect "  ...and the authority hears of it: its feed has the push awaiting votes" "$(flat "$(curl -s "$AFEED")")" "$AFTER_CUT on refs/heads/main needs"
 expect "  ...the authority creates repos there now" "$(auth "$OP" create_repo '("after-cut")')" 'Ok'
 expect "  ...which the copy holds" "$(call "$OP" copy list_repos --query)" '"after-cut"'
 # 16.6: umobs answers the old URLs with a permanent redirect to the same

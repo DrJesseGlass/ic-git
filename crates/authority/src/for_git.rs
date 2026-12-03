@@ -8,7 +8,7 @@
 //! The outbox items (`submit_job`, `notify`) carry the git side's sequence
 //! number and arrive in order, so one high-water mark says which have been
 //! taken: one that arrives again, after a lost answer, is answered and not
-//! acted on.
+//! acted on. The mark is the sending git side's own (`inbox_key`).
 //!
 //! Over messages (phase 3, step 12b) a job arrives in chunks: `stage_job`
 //! keeps each until the `submit_job` that names them (`submit_staged`),
@@ -59,8 +59,21 @@ pub async fn publish_git_record(
     Ok(Published { tx_hash: out.tx_hash })
 }
 
-/// The newest outbox item taken.
-const INBOX_KEY: &str = "inbox:last";
+/// The newest outbox item taken, from the git side that numbered it. Each
+/// git side numbers its own outbox from 1, and the cut copied no outbox
+/// (docs/CANISTER_SPLIT.md, step 13): the git canister started at 1 while
+/// this canister kept the mark its in-process git side had left. Until
+/// 2026-12 that one mark served both, so the git canister's items up to
+/// it read as taken and were answered and dropped, deploy jobs with them
+/// (audit, a medium). The named git canister's mark is its own; the
+/// plain key is the one-canister build's, whose git side is in-process
+/// and names no git canister.
+fn inbox_key() -> String {
+    match crate::peer::GIT.get() {
+        Some(git) => format!("inbox:last:{git}"),
+        None => "inbox:last".to_string(),
+    }
+}
 
 /// The chunks of the one item being staged.
 struct Staging {
@@ -75,7 +88,7 @@ thread_local! {
 
 /// Was outbox item `seq` taken?
 pub fn taken(seq: u64) -> bool {
-    let last: u64 = crate::kv::get_json(INBOX_KEY).unwrap_or(0);
+    let last: u64 = crate::kv::get_json(&inbox_key()).unwrap_or(0);
     seq <= last
 }
 
@@ -84,7 +97,7 @@ fn take(seq: u64) -> bool {
     if taken(seq) {
         return false;
     }
-    crate::kv::set_json(INBOX_KEY, &seq);
+    crate::kv::set_json(&inbox_key(), &seq);
     true
 }
 
@@ -232,6 +245,28 @@ mod tests {
         assert!(take(2));
         assert!(!take(1));
         assert!(take(5), "a gap: the outbox dropped an item that no longer decoded");
+    }
+
+    /// The git canister the cut named numbers its outbox from 1, under a
+    /// mark of its own: the one the in-process git side left (here 40)
+    /// takes nothing of it.
+    #[test]
+    fn the_git_canister_has_a_mark_of_its_own() {
+        assert!(take(40), "the one-canister build's in-process git side");
+        assert!(taken(1) && taken(40));
+        crate::peer::GIT.set(Principal::from_slice(&[9; 10]));
+        assert!(!taken(1), "the git canister's first item");
+        let pushed = Event::Pushed {
+            repo: "r".into(),
+            branch: "refs/heads/main".into(),
+            tip_before: None,
+            tip: "0".repeat(40),
+        };
+        assert!(futures::executor::block_on(Authority.notify(1, pushed)).is_ok());
+        assert!(taken(1));
+        assert!(!take(1), "again, after a lost answer");
+        assert!(take(2));
+        assert!(!taken(41));
     }
 
     /// A submit names chunks it staged: one missing refuses the submit
