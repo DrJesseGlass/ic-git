@@ -1379,9 +1379,17 @@ expect "no approval before the module is staged" "$(gov "$OP" vote "($U1 : nat64
 expect "a non-approver cannot stage" "$(gov "$TEN" stage "($U1 : nat64, 0 : nat64, blob \"\\00\")")" 'only an approver'
 expect "a chunk at the wrong offset is refused" "$(gov "$OP" stage "($U1 : nat64, 7 : nat64, blob \"\\00\")")" 'expected offset 0'
 expect "the module is staged in chunks, hash matching" "$(flat "$(stage "$OP" "$U1" "$GZ")")" "ready = true.*staged_sha256 = \"$GZ_SHA\"|staged_sha256 = \"$GZ_SHA\".*ready = true"
+# A chain config whose RPC canister, the governor, answers none of the
+# chain's calls: every publish fails before anything is sent, so the
+# target keeps its record and tries it again (own_records).
+expect "the target is given a chain whose RPC canister answers nothing" "$(call "$OP" ruled evm_set_config "(\"$GOV\", \"dfx_test_key\", 11155111 : nat64, vec {})")" 'Ok'
+expect "  ...and a registry" "$(call "$OP" ruled evm_set_registry '("0x00000000000000000000000000000000000000aa")')" 'Ok'
 OUT=$(flat "$(gov "$OP" vote "($U1 : nat64, variant { Approve }, null)")")
 expect "1 of 1 approves: executed in the same call" "$OUT" "reached = true.*Ok = \"upgraded $R to $GZ_SHA"
-expect "  ...the target asked the new code to publish its record (no registry here)" "$OUT" 'record not published'
+expect "  ...the target asked the new code to publish its record, which failed and is kept" "$OUT" 'record not published: .*tried again in 60 s until it lands'
+PEND=$(flat "$(call "$OP" ruled registry_pending_records --query)")
+expect "  ...the record kept names the voted module" "$PEND" "module_sha256 = \"$GZ_SHA\""
+expect "  ...after one failed try" "$PEND" 'failed_tries = 1 : nat32'
 expect "  ...the IC reports the voted module" "$(cd "$WORK" && dfx canister info "$R" --identity "$OP" 2>&1)" "Module hash: 0x$GZ_SHA"
 expect "  ...and the target's state survived" "$(call "$OP" ruled get_repo_info '("kept")' --query)" 'opt record'
 expect "  ...and it is logged with its ballot" "$(flat "$(gov "$OP" log '(0 : nat64, 100 : nat32)' --query)")" "id = $U1 : nat64.*outcome = \"executed: upgraded"
@@ -1412,6 +1420,9 @@ expect "  ...the policy change" "$(flat "$GFEED")" 'policy 2 of 3'
 expect "  ...the objection with its reason" "$(flat "$GFEED")" 'object proposal.*Reason: rebuild did not match yet'
 expect "  ...and the module is unchanged" "$(cd "$WORK" && dfx canister info "$R" --identity "$OP" 2>&1)" "Module hash: 0x$GZ_SHA"
 expect "the objector approves instead: 3 approvals, executed" "$(flat "$(gov "$V2" vote "($U2 : nat64, variant { Approve }, null)")")" "Ok = \"upgraded $R to $RAW_SHA"
+PEND=$(flat "$(call "$OP" ruled registry_pending_records --query)")
+expect "  ...and the record kept is the new module's" "$PEND" "module_sha256 = \"$RAW_SHA\""
+refuse "  ...as the upgrade dropped the old one's" "$PEND" "$GZ_SHA"
 
 # The next poll adds only what changed since: the approval that replaced
 # the objection, and the execution.

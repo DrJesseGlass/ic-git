@@ -27,6 +27,7 @@ pub mod ledger;
 pub mod mirrors;
 pub mod moved;
 pub mod names;
+pub mod own_records;
 pub mod peer;
 pub mod provenance;
 pub mod records;

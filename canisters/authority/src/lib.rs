@@ -16,7 +16,7 @@ use ic_git_compiler::{compile, interp, lang};
 use ic_git_common::httpjson::git_response;
 use ic_git_common::{httpjson, ingress, kv};
 // The authority (crates/authority).
-use ic_git_authority::{api_authority, apps, configs, deploy, evm, feed, fleet, for_git, funding, gas, icp, ledger, mirrors, moved, names, peer, provenance, refill, sol, tenancy, to_git};
+use ic_git_authority::{api_authority, apps, configs, deploy, evm, feed, fleet, for_git, funding, gas, icp, ledger, mirrors, moved, names, own_records, peer, provenance, refill, sol, tenancy, to_git};
 use ic_git_types::authority_side::{AuthoritySide, Published};
 use ic_git_types::side::Reply;
 use ic_git_types::wire;
@@ -95,7 +95,7 @@ fn post_upgrade() {
 /// got to.
 #[ic_cdk::update(guard = "is_admin")]
 async fn set_git_canister(git: candid::Principal) -> Result<(), String> {
-    peer::name_git(git, ic_cdk::api::canister_self(), canister_info, authority_of).await?;
+    peer::name_git(git, ic_cdk::api::canister_self(), peer::canister_info, authority_of).await?;
     // Marked before the first await: nothing is pending until it is, and
     // a poll of get_mirrors_pending in the top-up's window must not say
     // the git canister may thaw.
@@ -140,27 +140,6 @@ fn get_git_canister() -> Option<candid::Principal> {
 #[ic_cdk::query]
 fn cycle_balance() -> u64 {
     u64::try_from(ic_cdk::api::canister_cycle_balance()).unwrap_or(u64::MAX)
-}
-
-#[derive(candid::CandidType)]
-struct CanisterInfoArgs {
-    canister_id: candid::Principal,
-    num_requested_changes: Option<u64>,
-}
-
-/// The management canister's `canister_info`, as far as the rule reads
-/// it (ic_git_authority::peer::CanisterInfo).
-async fn canister_info(id: candid::Principal) -> Result<peer::CanisterInfo, String> {
-    ic_dev_kit_rs::intercanister::call(
-        candid::Principal::management_canister(),
-        "canister_info",
-        (CanisterInfoArgs {
-            canister_id: id,
-            num_requested_changes: None,
-        },),
-    )
-    .await
-    .map_err(|e| format!("canister_info of {id}: {e}"))
 }
 
 /// Guard: the caller is the git canister (peer::GIT).
@@ -215,7 +194,7 @@ async fn notify(m: wire::Notify) {
 /// `ic-git#canister` is.
 #[ic_cdk::update(guard = "from_git")]
 async fn publish_git_record(m: wire::PublishGitRecord) -> Result<Published, String> {
-    for_git::publish_git_record(&m.commit, &m.module_sha256, canister_info).await
+    for_git::publish_git_record(&m.commit, &m.module_sha256, peer::canister_info).await
 }
 
 /// Send `cycles` of this canister's own to the git canister (operators):
@@ -1355,7 +1334,9 @@ async fn evm_registry_publish_site(repo: String) -> Result<evm::TxOutcome, Strin
 /// Publish `ic-git#canister`: the commit this canister was built from and
 /// the sha256 of its installed module. A controller only -- the governor
 /// calls it right after it installs an upgrade (docs/GOVERNANCE.md,
-/// section 5). Paid by the canister, as no repo is being served.
+/// section 5). Paid by the canister, as no repo is being served. A
+/// publish that fails is kept and tried again until it lands
+/// (own_records), and the answer says so.
 #[ic_cdk::update]
 async fn registry_publish_canister(
     commit: String,
@@ -1365,7 +1346,15 @@ async fn registry_publish_canister(
         return Err("only a controller of this canister can publish its record".to_string());
     }
     let record = provenance::canister_record(&commit, &module_sha256)?;
-    provenance::publish(&record, None).await.map_err(|e| e.message)
+    own_records::ask(record, ic_git_authority::peer::canister_info).await
+}
+
+/// ic-git's own records whose publish has not landed (own_records): the
+/// last that each governor asked for, and why it waits. Public, as the
+/// records are.
+#[ic_cdk::query]
+fn registry_pending_records() -> Vec<own_records::PendingRecord> {
+    own_records::pending()
 }
 
 /// Publish a record asked of the git side, once the checks made before the

@@ -32,6 +32,28 @@ pub struct CanisterInfo {
     pub module_hash: Option<Vec<u8>>,
 }
 
+#[derive(candid::CandidType)]
+struct CanisterInfoArgs {
+    canister_id: Principal,
+    num_requested_changes: Option<u64>,
+}
+
+/// The management canister's `canister_info`, as far as this side reads
+/// it: the rule below, and the git canister's record (own_records), which
+/// names the module the IC holds for it.
+pub async fn canister_info(id: Principal) -> Result<CanisterInfo, String> {
+    ic_dev_kit_rs::intercanister::call(
+        Principal::management_canister(),
+        "canister_info",
+        (CanisterInfoArgs {
+            canister_id: id,
+            num_requested_changes: None,
+        },),
+    )
+    .await
+    .map_err(|e| format!("canister_info of {id}: {e}"))
+}
+
 /// The rule a git canister must meet before this side names it (phase 3,
 /// step 12c): it runs code, one canister alone controls it, and that
 /// canister runs code and has no controllers -- a governor

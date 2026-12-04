@@ -18,12 +18,23 @@ use ic_git_types::keys::{app_record_key, site_record_key};
 use ic_git_types::oid::{commit20, parse_oid, Oid};
 use sha2::Digest as _;
 
-/// The single exit point to the signing side. The error says whether the
-/// broadcast was attempted, which decides a refund. `payer` is whose gas
-/// balance pays the write's gas: the tenant whose repo it is, or `None`
-/// for ic-git's own records (docs/EVM_GAS.md, section 4).
+/// The exit point to the signing side for a repo's records. The error says
+/// whether the broadcast was attempted, which decides a refund. `payer` is
+/// whose gas balance pays the write's gas: the tenant whose repo it is, or
+/// `None` for an exempt repo's (docs/EVM_GAS.md, section 4).
 pub async fn publish(rec: &Record, payer: Option<Principal>) -> Result<TxOutcome, evm::SendError> {
-    let out = evm::registry_publish_record(&rec.key, &rec.commit, &rec.bundle, payer).await?;
+    send(rec, payer, evm::Turn::Next).await
+}
+
+/// The exit point for ic-git's own records (own_records), paid by the
+/// EOA's float, which take the send lock's reserved turn when they had to
+/// wait for it.
+pub async fn publish_own(rec: &Record) -> Result<TxOutcome, evm::SendError> {
+    send(rec, None, evm::Turn::Reserved).await
+}
+
+async fn send(rec: &Record, payer: Option<Principal>, turn: evm::Turn) -> Result<TxOutcome, evm::SendError> {
+    let out = evm::registry_publish_record(&rec.key, &rec.commit, &rec.bundle, payer, turn).await?;
     crate::feed::published(&rec.key, &hex::encode(rec.commit), &out.tx_hash);
     Ok(out)
 }
