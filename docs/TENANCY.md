@@ -344,7 +344,13 @@ is kept. Until 2026-11 it could be deleted like any other, and a delete
 and a create in one push replaced its history outright. Nothing but a
 push moves a ref, an operator's hand included, so what is pushed to the
 deploy branch stays in its history: a commit there is undone by a commit
-on top of it.
+on top of it. Until 2026-12 an operator's hand could (an audit medium):
+`set_ref` set any ref to any commit, with no fast-forward check, no feed
+entry and no deploy job, and an import could be run again into a git
+canister in service. `set_ref` and `put_object` are gone, and a git
+canister imports no more once it has thawed after an import
+(docs/CANISTER_SPLIT.md, step 13); a ref moves by a push, or by a voted
+upgrade, which is public.
 
 A push's checks cost what the push brings. Every command is checked for
 objects it reaches that the store does not hold, and an update for being
@@ -1215,14 +1221,24 @@ depends on them.
   `measure_compile`, `run_wasm`, `run_wat`: they compile and run what
   the caller sends on the canister's cycles, and until 2026-11 anyone
   could call them; a worker authorizes its coordinator for
-  `compile_module`), the legacy
-  `put_object`/`set_ref` seeding calls, and the EVM and Solana operator calls
+  `compile_module`), and the EVM and Solana operator calls
   (`evm_set_config`, `evm_send`, `evm_deploy`, `sol_set_config`, ...). Before
-  v0.3.1 the last three groups checked the allowlist alone, so a controller
-  not on the allowlist was refused there and nowhere else. The billing
+  v0.3.1 the bench, the EVM and Solana calls and the seeding calls that
+  wrote objects and refs by hand (`put_object`, `set_ref`; removed
+  2026-12, above) checked the allowlist alone, so a controller not on
+  the allowlist was refused there and nowhere else. The billing
   exemption had the same gap: a controller off the allowlist created repos
   free but was then billed for them (rent, pushes, deploy actions). It now
   uses the same rule, `tenancy::is_operator`.
+- Operators keep the allowlist: any operator may add a principal
+  (`authorize`) or remove one (`deauthorize`), though never the
+  anonymous principal and never the last one. So a stolen operator key
+  can add principals that outlast the key's rotation, until an operator
+  removes them. That stays for now (an audit medium, 2026-12): the one
+  operator key on umobs is also an approver of both governors, at 1 of
+  2, and a voted upgrade by that key can do more. Once the approvers
+  are more than the operators, the allowlist should change only by a
+  voted upgrade.
 - The ingress filter (`canister_inspect_message`, `ic_git_common::ingress`):
   a canister pays for each signed message it takes in, by its bytes,
   whether or not the call then does anything, so until 2026-11 anyone

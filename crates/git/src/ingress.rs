@@ -29,8 +29,6 @@ pub const RULES: &[(&str, Rule)] = &[
     // publishes is here; so is the export, which the importer, a
     // canister, reads besides them.
     ("registry_publish_canister", Operator),
-    ("put_object", Operator),
-    ("set_ref", Operator),
     ("restream_objects", Operator),
     ("freeze", Operator),
     ("unfreeze", Operator),
