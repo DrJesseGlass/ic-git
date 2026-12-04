@@ -82,8 +82,8 @@ fn post_upgrade() {
     // What this side has not yet told the authority: the outbox. It
     // survives in stable memory; its timer does not.
     outbox::resume();
-    // A canister that thawed with a whole import before the close was
-    // kept imports no more (transfer::import_closed).
+    // A canister that thawed after an import before the close was kept
+    // imports no more (transfer::import_closed).
     transfer::close_import_if_thawed();
     // The certification tree is heap state: from stable memory again,
     // as far as this message's budget goes, and the rest in their own.

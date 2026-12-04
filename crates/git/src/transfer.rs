@@ -35,11 +35,11 @@
 //! through the mirrors), so an import that starts over drops the tokens it
 //! holds first. `import_status` says how far it is; a page that could not
 //! be pulled stops the chain with its error on record, and `import_start`
-//! again resumes from the page it stopped at. A canister that thaws with
-//! a whole import on record is in service, and imports no more
-//! (`import_closed`): an import writes refs as the source holds them,
-//! whatever they held here, and only a push moves a ref
-//! (docs/TENANCY.md).
+//! again resumes from the page it stopped at, the canister frozen
+//! throughout. A canister that thaws after an import was started here is
+//! in service, and imports no more (`import_closed`): an import writes
+//! refs as the source holds them, whatever they held here, and only a
+//! push moves a ref (docs/TENANCY.md).
 //!
 //! **The digest.** `digest_step` folds the same walk into one hash, a page
 //! a step, so a store of any size is digested across messages: for each
@@ -67,6 +67,9 @@ const IMPORTER_KEY: &str = "transfer:importer";
 const DIGEST_KEY: &str = "transfer:digest";
 const IMPORT_KEY: &str = "transfer:import";
 const IMPORT_CLOSED_KEY: &str = "transfer:import_closed";
+/// Set by the first `import_start`, and kept: `import_reset` forgets the
+/// import's progress, not that one was started.
+const IMPORT_STARTED_KEY: &str = "transfer:import_started";
 
 /// Why a write is refused while the git side is frozen.
 pub const FROZEN: &str = "the git side is frozen for its move to the git canister (docs/CANISTER_SPLIT.md, step 16): \
@@ -121,7 +124,7 @@ pub fn freeze() -> Result<(), String> {
 
 /// Thaw it, and forget the digest, which was of the frozen store. Refused
 /// while an import runs here: it digests what it copied once it has it.
-/// A thaw with a whole import on record closes the import for good.
+/// A thaw after an import was started here closes the import for good.
 pub fn unfreeze() -> Result<(), String> {
     if import_running() {
         return Err("an import is running; it finishes frozen".to_string());
@@ -132,19 +135,24 @@ pub fn unfreeze() -> Result<(), String> {
     Ok(())
 }
 
-/// Does this canister import no more? It thawed with a whole import on
-/// record, so the copy is in service (2026-12, an audit medium): until
-/// then an operator could freeze it, import refs from any canister that
-/// named it as importer, and thaw, moving refs no push had moved.
+/// Does this canister import no more? It thawed after an import was
+/// started here, so the copy is in service (2026-12, an audit medium):
+/// until then an operator could freeze it, import refs from any canister
+/// that named it as importer, and thaw, moving refs no push had moved.
+/// Whole or stopped short, reset or not: an import resumes or starts over
+/// while the canister stays frozen, and a thaw puts what it copied in
+/// service.
 pub fn import_closed() -> bool {
     kv::get_json::<bool>(IMPORT_CLOSED_KEY).unwrap_or(false)
 }
 
-/// Close the import if this canister is thawed with a whole import on
-/// record: at a thaw, and in post_upgrade for a canister that thawed
-/// before the close was kept (the git canister, at the cut).
+/// Close the import if this canister is thawed after an import was
+/// started here: at a thaw, and in post_upgrade for a canister that
+/// thawed before the close was kept (the git canister, at the cut, whose
+/// import is still on record).
 pub fn close_import_if_thawed() {
-    if !frozen() && import_state().is_some_and(|s| s.copied) {
+    let started = kv::get_json::<bool>(IMPORT_STARTED_KEY).unwrap_or(false) || import_state().is_some();
+    if !frozen() && started {
         kv::set_json(IMPORT_CLOSED_KEY, &true);
     }
 }
@@ -550,10 +558,10 @@ pub fn import_status() -> Option<ImportStatus> {
 /// over, so a copy that did not match can be pulled again (the tokens
 /// dropped first; the rest is add-only). An import from another source is
 /// refused until `import_reset`, and every import once this canister has
-/// thawed with a whole one on record (`import_closed`).
+/// thawed after one was started (`import_closed`).
 pub fn import_start(source: Principal, me: Principal) -> Result<(), String> {
     if import_closed() {
-        return Err("this canister thawed with a whole import on record and is in service: it imports no more, \
+        return Err("this canister thawed after an import and is in service: it imports no more, \
                     since an import would move refs and only a push moves a ref"
             .to_string());
     }
@@ -598,6 +606,7 @@ pub fn import_start(source: Principal, me: Principal) -> Result<(), String> {
         None => fresh,
     };
     save_import(&st);
+    kv::set_json(IMPORT_STARTED_KEY, &true);
     arm_import();
     Ok(())
 }
@@ -880,22 +889,21 @@ mod tests {
         unfreeze().unwrap();
     }
 
-    /// A thaw with a whole import on record closes the import for good;
-    /// a thaw with one that stopped short does not, so it can resume.
+    /// While frozen, an import resumes and starts over as it always did;
+    /// the first thaw after it closes it for good.
     #[test]
-    fn a_thaw_after_a_whole_import_closes_it() {
+    fn a_thaw_after_an_import_closes_it() {
         freeze().unwrap();
         import_start(other(), me()).unwrap();
         assert!(!block_on(import_tick(async |_, _| Err("away".to_string()))));
         assert!(!import_status().unwrap().copied);
-        unfreeze().unwrap();
-        assert!(!import_closed(), "stopped short: not in service");
-        freeze().unwrap();
         import_start(other(), me()).unwrap();
         let empty = Page { records: vec![], next: None };
         while block_on(import_tick(async |_, _| Ok(empty.clone()))) {}
         assert!(import_status().unwrap().copied);
         assert!(!import_closed(), "frozen still: it may pull again");
+        import_start(other(), me()).unwrap();
+        while block_on(import_tick(async |_, _| Ok(empty.clone()))) {}
         unfreeze().unwrap();
         assert!(import_closed());
         freeze().unwrap();
@@ -903,15 +911,53 @@ mod tests {
         assert!(e.contains("imports no more") && e.contains("only a push moves a ref"), "{e}");
     }
 
-    /// A canister that thawed after a whole import before the close was
-    /// kept (the git canister, at the cut) is closed by its next upgrade;
-    /// one still frozen mid-cut is not.
+    /// A reset forgets the import's progress, not that it was started: a
+    /// thaw after it closes the import all the same, whole or stopped
+    /// short (Codex, #226).
+    #[test]
+    fn a_reset_before_the_thaw_does_not_keep_the_import_open() {
+        for whole in [true, false] {
+            std::thread::spawn(move || {
+                freeze().unwrap();
+                import_start(other(), me()).unwrap();
+                if whole {
+                    let empty = Page { records: vec![], next: None };
+                    while block_on(import_tick(async |_, _| Ok(empty.clone()))) {}
+                } else {
+                    assert!(!block_on(import_tick(async |_, _| Err("away".to_string()))));
+                }
+                import_reset().unwrap();
+                assert_eq!(import_status(), None);
+                unfreeze().unwrap();
+                assert!(import_closed(), "whole: {whole}");
+                freeze().unwrap();
+                assert!(import_start(other(), me()).unwrap_err().contains("imports no more"));
+            })
+            .join()
+            .unwrap();
+        }
+    }
+
+    /// A canister that never started an import is not closed by a thaw.
+    #[test]
+    fn a_thaw_without_an_import_closes_nothing() {
+        freeze().unwrap();
+        unfreeze().unwrap();
+        close_import_if_thawed();
+        assert!(!import_closed());
+    }
+
+    /// A canister that thawed after an import before the close was kept
+    /// (the git canister, at the cut, its import still on record) is
+    /// closed by its next upgrade; one still frozen mid-cut is not.
     #[test]
     fn an_upgrade_closes_a_canister_that_thawed_before() {
         freeze().unwrap();
         import_start(other(), me()).unwrap();
         let empty = Page { records: vec![], next: None };
         while block_on(import_tick(async |_, _| Ok(empty.clone()))) {}
+        // The code before kept no flag of its own: only the record.
+        kv::remove(IMPORT_STARTED_KEY);
         close_import_if_thawed();
         assert!(!import_closed(), "frozen: mid-cut");
         kv::remove(FROZEN_KEY);
@@ -1105,7 +1151,7 @@ mod tests {
             block_on(pages.run());
             assert_eq!(import_status().unwrap().digest, Some(expected.clone()));
             assert!(unfreeze().is_ok(), "nothing runs");
-            assert!(import_closed(), "thawed with a whole import: in service");
+            assert!(import_closed(), "thawed after an import: in service");
             freeze().unwrap();
             assert!(import_start(other(), me()).unwrap_err().contains("imports no more"));
             import_reset().unwrap();

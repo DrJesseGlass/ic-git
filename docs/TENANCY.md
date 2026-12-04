@@ -348,7 +348,7 @@ on top of it. Until 2026-12 an operator's hand could (an audit medium):
 `set_ref` set any ref to any commit, with no fast-forward check, no feed
 entry and no deploy job, and an import could be run again into a git
 canister in service. `set_ref` and `put_object` are gone, and a git
-canister imports no more once it has thawed with a whole import
+canister imports no more once it has thawed after an import
 (docs/CANISTER_SPLIT.md, step 13); a ref moves by a push, or by a voted
 upgrade, which is public.
 

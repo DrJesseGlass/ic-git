@@ -1029,12 +1029,14 @@ The two canisters:
       pushes the feed does not tell of).
     - **The import.** The git canister pulls the pages with its own update
       calls, so what it gets is what umobs replied, through consensus.
-      Once it thaws with a whole import on record it is in service and
-      imports no more (`transfer::import_closed`; 34koz is closed by its
-      first upgrade after 2026-12): an import writes refs as the source
-      holds them, and until then an operator could freeze the canister,
-      import from any canister that named it as importer, and thaw,
-      moving refs no push had moved (an audit medium).
+      An import resumes and starts over with the canister frozen
+      throughout; once it thaws after an import was started, whole or
+      not, reset or not, it is in service and imports no more
+      (`transfer::import_closed`; 34koz is closed by its first upgrade
+      after 2026-12): an import writes refs as the source holds them,
+      and until then an operator could freeze the canister, import from
+      any canister that named it as importer, and thaw, moving refs no
+      push had moved (an audit medium).
     - **The check.** Each side computes a digest of its copy, record
       count and a hash over the records in key order. The cut proceeds
       only when the two match.
