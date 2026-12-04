@@ -464,8 +464,6 @@ service : {
 
   // admin API (authorized principals only)
   create_repo : (text) -> (Result);
-  put_object : (text, blob) -> (ResultText);
-  set_ref : (text, text, text) -> (Result);
   // the repair of stored streams git refuses (operators): a page at a
   // time, from the first object, then after the oid each page names
   restream_objects : (opt text) -> (ResultRestreamed);

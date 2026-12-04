@@ -12,8 +12,8 @@ Design: [ARCHITECTURE.md](ARCHITECTURE.md). Built on
 **Status: milestone 3.** `git clone`, `ls-remote`, `fetch`/`pull`, and
 `git push` (token-authenticated, with thin-pack delta resolution,
 connectivity and fast-forward checks) all work with a stock git client.
-Deploy-on-main (m4) is next. `tools/seed-repo.sh` remains as a bulk-import
-convenience.
+Deploy-on-main (m4) is next. A push is the one way in: the admin calls
+that once seeded objects and refs by hand are gone.
 
 ## Quick start (local)
 
@@ -65,7 +65,6 @@ canisters/governor/     the governor: ic-git's only controller once handed
                         (docs/GOVERNOR.md; tools/governor.sh drives it)
 browser/index.html      the repo browser -- one self-contained page, served by
                         ic-git from its own repo (see "Repo browser")
-tools/seed-repo.sh      upload a local repo via the admin API (pre-m3 push)
 tools/reproducible-build.sh, tools/check-module-hash.sh
                         prove the deployed wasm is this source (REPRODUCIBLE_BUILD.md)
 tools/e2e-local.sh      end-to-end pass on a throwaway local replica, run
@@ -288,8 +287,8 @@ the previous release (`BASE_REF`, by default the newest tag) over state
 that release wrote, and the console's reads. It prints PASS or FAIL per check and exits
 non-zero on any failure; `KEEP=1` leaves the network up afterwards.
 
-Admin API calls (`put_object`, `set_ref`, and the EVM, Solana, pricing and
-other operator calls) are restricted to operators: each canister's controllers
+Admin API calls (the EVM, Solana, pricing and other operator calls) are
+restricted to operators: each canister's controllers
 and its admin allowlist. The deploying identity is put on the allowlist at
 init (`auth::init_with_caller`), and the allowlist survives upgrades via a
 stable snapshot. `create_repo` is open to any signed-in, funded caller (see

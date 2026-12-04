@@ -327,7 +327,8 @@ alone serves.
 1. **Skeleton + store** (done) - canister with candid admin API: put/get
    object, set ref, list refs.
 2. **Clone** (done) - pkt-line codec, ref advertisement, upload-pack with
-   streaming pack writer. Seed objects via `tools/seed-repo.sh`; `git clone`,
+   streaming pack writer. Seeded through the admin API then (`put_object`,
+   `set_ref` and `tools/seed-repo.sh`, all removed 2026-12); `git clone`,
    `git fetch`, and multi-chunk streamed packs verified against a local
    replica.
 3. **Push** (done) - receive-pack: pack indexer with delta resolution

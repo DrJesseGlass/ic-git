@@ -446,7 +446,11 @@ section "operator guard"
 expect "tenant: evm_set_config refused" "$(ic "$TEN" evm_set_config '("x", "dfx_test_key", 11155111 : nat64, vec {})')" 'is not an operator'
 expect "tenant: evm_set_fee_fallback refused" "$(ic "$TEN" evm_set_fee_fallback '(opt record { max_fee_gwei = 50 : nat64; tip_gwei = 2 : nat64 })')" 'is not an operator'
 expect "tenant: sol_send refused" "$(ic "$TEN" sol_send '("x", 1 : nat64)')" 'is not an operator'
-expect "tenant: put_object refused" "$(ic "$TEN" put_object '("blob", blob "x")')" 'is not an operator'
+expect "tenant: restream_objects refused" "$(ic "$TEN" restream_objects '(null)')" 'is not an operator'
+# Only a push moves a ref (docs/TENANCY.md): the seeding calls that wrote
+# objects and refs by hand are gone, an operator's included.
+expect "no call moves a ref by hand, an operator's included" "$(ic "$OP" set_ref "(\"e2e-app\", \"refs/heads/x\", \"$(printf '0%.0s' $(seq 40))\")")" 'takes no such call|has no update method'
+expect "  ...nor writes an object" "$(ic "$OP" put_object '("blob", blob "x")')" 'takes no such call|has no update method'
 # The build spike's bench compiles, links and runs what the caller sends,
 # on the canister's cycles with no one charged: updates and queries alike.
 expect "tenant: run_wat refused" "$(ic "$TEN" run_wat '("(module (func (export \"_start\") (loop br 0)))")')" 'is not an operator'
@@ -1128,8 +1132,7 @@ expect "a token cannot be minted" "$(ic "$TEN" create_push_token '("e2e-app", nu
 expect "a repo cannot be created" "$(ic "$TEN" create_repo '("while-frozen")')" 'frozen'
 expect "a site config cannot change" "$(ic "$TEN" set_site '("e2e-app", "site")')" 'frozen'
 expect "  ...nor its domains" "$(ic "$TEN" set_site_domains '("e2e-app", vec { "app.example" })')" 'frozen'
-expect "an operator cannot write an object" "$(ic "$OP" put_object '("blob", blob "x")')" 'frozen'
-expect "  ...nor a ref" "$(ic "$OP" set_ref "(\"e2e-app\", \"refs/heads/x\", \"$A4\")")" 'frozen'
+expect "an operator cannot repair stored streams" "$(ic "$OP" restream_objects '(null)')" 'frozen'
 expect "nothing was charged" "$(ic "$TEN" get_account "(principal \"$T\")")" "spent = $SPENT0 "
 expect "the site still serves" "$(served)" "^${FROZEN_SITE%% *} ${FROZEN_SITE#* }"
 expect "a fetch still works" "$(git ls-remote "http://$HOST/e2e-app.git" 2>&1)" 'refs/heads/main'
@@ -1566,6 +1569,7 @@ CSITE="http://$C.raw.localhost:$PORT/site/e2e-app/"
 expect "  ...so it serves the gated site's approved commit, not the tip" "$(served_at "$CSITE")" "^${CUT_SITE%% *} ${CUT_SITE#* }"
 # 16.5: the thaw, and a push with the same token at the new remote.
 expect "16.5 the copy thaws" "$(call "$OP" copy unfreeze)" 'Ok'
+expect "  ...and, in service, imports no more" "$(call "$OP" copy import_start "(principal \"$G\")")" 'imports no more'
 commit site/g.txt g after-cut
 expect "  ...and takes a signed push, same token, new remote" "$(signed "http://ic:$BOUND@$C.raw.localhost:$PORT/e2e-app.git")" 'main -> main'
 expect "  ...the push does not move the gated site" "$(served_at "$CSITE")" "^${CUT_SITE%% *} ${CUT_SITE#* }"

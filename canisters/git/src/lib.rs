@@ -28,7 +28,6 @@ use ic_dev_kit_rs::http::{
     StreamingCallbackToken, StreamingStrategy,
 };
 use smart_http::Service;
-use store::ObjectType;
 
 // --- lifecycle --------------------------------------------------------------
 
@@ -83,6 +82,9 @@ fn post_upgrade() {
     // What this side has not yet told the authority: the outbox. It
     // survives in stable memory; its timer does not.
     outbox::resume();
+    // A canister that thawed with a whole import before the close was
+    // kept imports no more (transfer::import_closed).
+    transfer::close_import_if_thawed();
     // The certification tree is heap state: from stable memory again,
     // as far as this message's budget goes, and the rest in their own.
     certify::rebuild(certify::IN_UPGRADE);
@@ -709,26 +711,10 @@ fn api_route(url: &str) -> HttpResponse {
 
 // --- candid admin API (guard = is_admin, see is_operator) --------------------
 
-/// Store an object from (type, content); returns the hex oid.
-#[ic_cdk::update(guard = "is_admin")]
-fn put_object(object_type: String, content: Vec<u8>) -> Result<String, String> {
-    transfer::check_unfrozen()?;
-    let object_type = ObjectType::parse(&object_type)?;
-    Ok(store::oid_hex(&store::put_object(object_type, &content)))
-}
-
 /// Canonical (inflated) object bytes: "<type> <len>\0" + content.
 #[ic_cdk::query]
 fn get_object(oid_hex: String) -> Option<Vec<u8>> {
     store::get_object(&store::parse_oid(&oid_hex).ok()?)
-}
-
-#[ic_cdk::update(guard = "is_admin")]
-fn set_ref(repo: String, refname: String, oid_hex: String) -> Result<(), String> {
-    transfer::check_unfrozen()?;
-    store::set_ref(&repo, &refname, store::parse_oid(&oid_hex)?)?;
-    certify::site_changed(&repo);
-    Ok(())
 }
 
 /// One page of the repair of stored streams git refuses (operators;
