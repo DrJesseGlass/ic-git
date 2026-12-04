@@ -42,6 +42,43 @@ records it under `git_canister`.
 | 2026-12-02 | `ed1b9af` | `v0.3.19` | `b17498c359ab18864f2b7415ebb344457d2fd76c53f442435cda85f5545a19e7` (gz) | MATCH, 2026-12-02 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46753743802](https://github.com/DrJesseGlass/ic-git/actions/runs/46753743802), identical hash; installed by governor egbya's proposal 2 |
 | 2026-12-03 | `6492639` | `v0.3.20` | `10c77f4bf5e13bf4d5cf87f35ce4306c7477d0c7772e81a24f1049c2dde240e5` (gz) | MATCH, 2026-12-03 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47031479944](https://github.com/DrJesseGlass/ic-git/actions/runs/47031479944), identical hash; installed by governor egbya's proposal 3 |
 | 2026-12-03 | `fdfb282` | `v0.3.21` | `9832119ee4d5cc9079a620b7f76c7bf41b40bf55d4cd434601e7f880e798a699` (gz) | MATCH, 2026-12-03 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47146287475](https://github.com/DrJesseGlass/ic-git/actions/runs/47146287475), identical hash; installed by governor egbya's proposal 4 |
+| 2026-12-04 | `6f27989` | `v0.3.22` | `29e78fc38878eb865478d8e0ed1087e4de54127aa02b9e9bd40166f19f298b84` (gz) | MATCH, 2026-12-04 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47396735419](https://github.com/DrJesseGlass/ic-git/actions/runs/47396735419), identical hash; installed by governor egbya's proposal 5 |
+
+## v0.3.22, the authority -- 2026-12-04
+
+An audit medium (#224). A governor asks its target once, right after an
+install, to publish the target's record, and a publish that failed was
+never tried again: a tenant's send holding the send lock at that moment,
+or an outcall the replicas did not agree on (proposal 5 of 2026-11-12,
+v0.3.8, below), left the registry naming the old module until the next
+install. The record is now kept in heap and tried again until it lands:
+the first wait a minute, doubling to an hour, about a day of tries. One
+that finds the lock held waits for it and takes the next turn, no other
+send starting before it. The git canister's record, which umobs
+publishes, is checked against the module the IC holds for it before
+every try. `registry_pending_records` lists what is kept.
+
+The pinned container built `6f27989`, the merge of #224, to
+`29e78fc3...8b84` (gz; raw `0278e096...fff0`) for the authority; CI
+built the tag on a GitHub Actions x86_64 runner
+([run 47396735419](https://github.com/DrJesseGlass/ic-git/actions/runs/47396735419))
+and agreed byte for byte on every module. The git canister and the
+governor built to the modules of v0.3.20's build, which neither runs:
+34koz keeps v0.3.18 and both governors `b404b94e...8a7d`. The combined
+build, the rollback artifact, built to `af3c6c57...a373`. Governor
+egbya's proposal 5, two chunks, was executed by one approval; the new
+code published `ic-git#canister` (commit `6f27989`, this module hash)
+on its first try, in Sepolia tx `0xae53df79...6eea`, block 12271251.
+The e2e passed on #224's tree (`e245af7`, the tree `6f27989` is), each
+the first run: combined 453/0, with new checks that a target whose
+publish fails keeps its record to try again and that an upgrade drops
+the old module's, and split 347/0.
+
+Right after, umobs held 720.4 G cycles (752.5 G before the proposal),
+had no mirror write pending and kept no record to try again.
+`tools/check-module-hash.sh` found the module hash above on chain,
+egbya as umobs' only controller, both canisters and both governors
+above their floors, and the gas float covered.
 
 ## v0.3.21, the authority -- 2026-12-03
 
