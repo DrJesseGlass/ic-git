@@ -61,6 +61,10 @@
       {
         "date": "2026-12-03",
         "what": "proposal 4 installed v0.3.21 into umobs (fdfb282, 9832119e...a699; an audit medium, #221: the authority keeps the mark of the outbox items it took per git side) and published ic-git#canister (tx 0x475a7238...acb2, block 12264194)"
+      },
+      {
+        "date": "2026-12-04",
+        "what": "proposal 5 installed v0.3.22 into umobs (6f27989, 29e78fc3...8b84; an audit medium, #224: ic-git's own registry record is kept and tried again until it lands) and published ic-git#canister (tx 0xae53df79...6eea, block 12271251)"
       }
     ],
     "policy": {
@@ -1410,6 +1414,44 @@
         "note": "governor egbya's proposal 4 (799.6 G cycles read before), staged in two chunks, one approval executed it; the new code published ic-git#canister (commit fdfb282, this module hash) in Sepolia tx 0x475a7238a1fcd1938186507c1ecf74d9607c445b511d10f46412e9aaf742acb2, block 12264194, status 1. Right after, cycle_balance read 767.5 G and get_mirrors_pending was empty. What this module brings (an audit medium, #221): the git canister numbers its outbox from 1, and the cut copied no outbox, while this canister kept the one mark of taken items its in-process git side had left, so the git canister's items up to it were answered as taken and dropped; the mark is now the named git canister's own. Before the install the tips of evm-demo, registry and ic-vote were still the commits they last deployed (ic-vote's from 2026-11-13, before the cut), so no deploy job or feed event was lost. The e2e passed on #221's tree (a4fafe3, the tree fdfb282 is), each the first run: combined 447/0 with the new check that a push at the copy after the cut reaches the authority's feed, which fails on the old code (446/1, that check the one failure), and split 347/0"
       },
       "wasm_sha256": "e52131fc7b5f3b3ef1d253cda539a5f76140fe239cba11a49e080b9ae5768c23"
+    },
+    {
+      "commit": "6f27989c1a009db4aeaadce21bb2f7b19cc5776b",
+      "tag": "v0.3.22",
+      "module_hash": "29e78fc38878eb865478d8e0ed1087e4de54127aa02b9e9bd40166f19f298b84",
+      "recipe": {
+        "dockerfile": "Dockerfile.build",
+        "platform": "linux/amd64",
+        "rustc": "1.94.1",
+        "dfx": "0.31.0",
+        "base_image": "rust:1.94.1-slim-bookworm",
+        "base_image_digest": "sha256:cf9dd0ec73e75f827fe59123fff9dc65af1a1c8363c3c31ee8d7f8ad0b6a5fb2",
+        "artifact": "authority_canister.wasm.gz (gzip -9 -n of the raw module; the on-chain hash is of the compressed bytes)"
+      },
+      "builders": [
+        {
+          "who": "deployer (DrJesseGlass)",
+          "lineage": "pinned-container",
+          "host": "macOS arm64 (colima), linux/amd64 image under emulation",
+          "date": "2026-12-04",
+          "check": "built at 6f27989, the merge of #224: authority 29e78fc3...8b84 (raw 0278e096...fff0); combined af3c6c57...a373 (raw 060c2c3b...c873, the rollback artifact, not installed); the git canister to e1aa21ca...44eb and the governor to ccafac73...2c51, as at v0.3.20, not installed: 34koz keeps v0.3.18 and both governors b404b94e...8a7d"
+        },
+        {
+          "who": "GitHub Actions (independent runner)",
+          "lineage": "pinned-container",
+          "host": "ubuntu-24.04 x86_64 native, workflow reproducible-build.yml (tag push trigger)",
+          "run": "https://github.com/DrJesseGlass/ic-git/actions/runs/47396735419",
+          "date": "2026-12-04",
+          "check": "identical hashes for every module"
+        }
+      ],
+      "deployed": {
+        "date": "2026-12-04",
+        "on_chain_match": "match",
+        "checked_by": "dfx canister info after the install: Module hash 0x29e78fc3...8b84, Controllers egbya-oiaaa-aaaab-ahgaq-cai",
+        "note": "governor egbya's proposal 5 (752.5 G cycles read before), the module 2,047,954 bytes and so staged in two chunks, one approval executed it; the new code published ic-git#canister (commit 6f27989, this module hash) on its first try in Sepolia tx 0xae53df7974762a6b424e4c0feea935b99353dc32d5e23e8913e298a264234eea, block 12271251, status 1. Right after, cycle_balance read 720.4 G, get_mirrors_pending was empty and registry_pending_records was empty. What this module brings (an audit medium, #224): the governor asks its target once for the target's record after an install, and a publish that failed (the send lock held by a tenant's send, an outcall the replicas did not agree on) was never tried again; the record is now kept in heap and tried again, the first wait a minute and doubling to an hour, about a day of tries, and one that finds the lock held takes the next turn, no other send starting before it. The git canister's record, which this canister publishes, is checked against the module the IC holds for it before every try. The e2e passed on #224's tree (e245af7, the tree 6f27989 is), each the first run: combined 453/0, with new checks that a target whose publish fails keeps its record to try again and that an upgrade drops the old module's, and split 347/0"
+      },
+      "wasm_sha256": "0278e0962892155e848da4922a8441d7aded2ad8920eb5053421089942d0fff0"
     }
   ]
 }
