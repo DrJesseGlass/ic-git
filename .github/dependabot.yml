@@ -56,6 +56,13 @@ updates:
         update-types: [version-update:semver-major]
       - dependency-name: k256
         update-types: [version-update:semver-minor]
+      # base64 stays at the version ic-http-certification uses (0.22, as of
+      # its 4.0.1): a bump of ours alone puts two base64s in the attested
+      # wasm, which deny.toml refuses (the 0.23.1 pull request, #194).
+      # At 0.x a minor bump is the breaking one. Lift this when
+      # ic-http-certification moves, and move ours in the same pull request.
+      - dependency-name: base64
+        update-types: [version-update:semver-minor, version-update:semver-major]
       # wasmi 2.0's instruction encoder compiles into one function past the
       # IC's complexity limit (IC0505), so the replica refuses to install the
       # module at all (crates/compiler/Cargo.toml). CI does not install, so
