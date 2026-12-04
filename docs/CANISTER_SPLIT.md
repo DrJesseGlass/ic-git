@@ -983,7 +983,10 @@ The two canisters:
       no keys, so it forwards the call (`publish_git_record`). The
       authority reads the git canister's module hash itself, with
       `canister_info`, publishes only if it matches, and writes it under a
-      new key in `ic_git_types::keys`, beside `CANISTER_KEY`.
+      new key in `ic_git_types::keys`, beside `CANISTER_KEY`. Since
+      2026-12 a publish that fails is kept and tried again, the module
+      read again before each try, as umobs' own record is
+      (`own_records`).
     - **Cycles.** The authority tops up the git canister from the rent it
       collects, on a timer, above a floor it reports in `/api/pricing`.
     - **Where the endpoints land.** They land where their state is, and a

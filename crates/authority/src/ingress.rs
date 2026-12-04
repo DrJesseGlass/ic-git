@@ -114,6 +114,7 @@ pub const RULES: &[(&str, Rule)] = &[
     ("get_mirrors_pending", Anyone),
     ("get_git_funding", Anyone),
     ("cycle_balance", Anyone),
+    ("registry_pending_records", Anyone),
     ("list_authorized", Anyone),
     ("pending_icp_deposits", Anyone),
     ("failed_icp_deposits", Anyone),

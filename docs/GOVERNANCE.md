@@ -136,7 +136,7 @@ control. Afterwards the extensions also check umobs' certified controllers.
 Built: `canisters/governor`, with Upgrade, Policy and Handover proposals,
 no emergency path, and the operator's key as the first 1 of 1 approver;
 ic-git publishes `ic-git#canister` when the governor asks after an
-upgrade. docs/GOVERNOR.md has the rules, the approver's checklist, the
+upgrade, and tries again until one publish lands. docs/GOVERNOR.md has the rules, the approver's checklist, the
 rehearsal (`tools/e2e-local.sh`, section "governor") and the staged
 mainnet rollout, whose last step is the only irreversible one. The git
 canister of the split (docs/CANISTER_SPLIT.md, step 12d) is governed the

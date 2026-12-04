@@ -924,7 +924,7 @@ pub async fn address() -> Result<String, String> {
 }
 
 /// Outcome of a broadcast transaction.
-#[derive(CandidType, Serialize, Deserialize, Clone, Debug)]
+#[derive(CandidType, Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct TxOutcome {
     pub tx_hash: String,
     pub nonce: u64,
@@ -1043,25 +1043,49 @@ impl From<SendError> for String {
     }
 }
 
-/// Releases the send lock on every exit path from send_tx.
-struct SendLock;
+/// Whose turn a send takes of the send lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// Any send: the lock is taken if it is free and no record of ic-git's
+    /// own waits for it.
+    Next,
+    /// A record of ic-git's own (own_records), which a send in flight made
+    /// wait: it goes before any other send, so a run of tenants' sends
+    /// cannot keep it out.
+    Reserved,
+}
+
+/// Is a send between its nonce read and its broadcast?
+pub fn send_in_flight() -> bool {
+    SEND_IN_FLIGHT.with(|f| f.get())
+}
+
+/// Releases the send lock on every exit path from send_tx, and hands the
+/// turn to a record of ic-git's own that waits for it.
+pub(crate) struct SendLock;
 impl SendLock {
-    fn acquire() -> Result<SendLock, String> {
-        if SEND_IN_FLIGHT.with(|f| f.replace(true)) {
+    pub(crate) fn acquire(turn: Turn) -> Result<SendLock, String> {
+        if send_in_flight() {
             return Err("another EVM transaction is in flight; retry shortly".into());
         }
+        if turn == Turn::Next && crate::own_records::waiting() {
+            return Err("ic-git's own registry record goes out first; retry shortly".into());
+        }
+        SEND_IN_FLIGHT.with(|f| f.set(true));
         Ok(SendLock)
     }
 }
 impl Drop for SendLock {
     fn drop(&mut self) {
         SEND_IN_FLIGHT.with(|f| f.set(false));
+        crate::own_records::lock_released();
     }
 }
 
 /// Build, sign, and broadcast one EIP-1559 transaction from the canister EOA.
 /// `to = None` deploys `data` as init bytecode (CREATE). One at a time: a
-/// concurrent call fails fast rather than racing on the nonce.
+/// concurrent call fails fast rather than racing on the nonce, and so does
+/// any but ic-git's own record while that record waits (`Turn`).
 ///
 /// `payer` is whose gas balance pays the gas (docs/EVM_GAS.md, section 4):
 /// the most it may cost is reserved from it before the signature, kept
@@ -1075,8 +1099,9 @@ async fn send_tx(
     data: Vec<u8>,
     gas_limit: u64,
     payer: Option<Principal>,
+    turn: Turn,
 ) -> Result<TxOutcome, SendError> {
-    let _lock = SendLock::acquire().map_err(SendError::before)?;
+    let _lock = SendLock::acquire(turn).map_err(SendError::before)?;
     // The asset the payer's gas is held in, read with `cfg` and before any
     // await: an operator changing the chain while this send waits must not
     // move its charge to another chain's asset. No such asset is a refusal
@@ -1369,7 +1394,7 @@ pub async fn send_value(to: String, value_wei: String) -> Result<TxOutcome, Stri
     let value: u128 = value_wei
         .parse()
         .map_err(|e| format!("bad value_wei: {e}"))?;
-    Ok(send_tx(&cfg, Some(to), value, vec![], 21_000, None).await?)
+    Ok(send_tx(&cfg, Some(to), value, vec![], 21_000, None, Turn::Next).await?)
 }
 
 // --- E1: contract deployment with provenance ---------------------------------
@@ -1729,7 +1754,7 @@ pub async fn deploy_bytecode(
     let len = bytecode.len() as u64;
     // Before spending gas: if the outcome cannot be recorded, do not broadcast.
     preflight_log(&repo).map_err(SendError::before)?;
-    let out = send_tx(&cfg, None, 0, bytecode, gas_limit, payer).await;
+    let out = send_tx(&cfg, None, 0, bytecode, gas_limit, payer, Turn::Next).await;
     // The transaction that is, or may be, live: an accepted one, or one whose
     // broadcast outcome is unknown. Either is logged with its hash and polled
     // for a receipt, so the same-commit dedupe (latest_deploy) sees it.
@@ -1850,10 +1875,11 @@ pub async fn registry_publish_record(
     commit: &[u8; 20],
     bundle: &[u8; 32],
     payer: Option<Principal>,
+    turn: Turn,
 ) -> Result<TxOutcome, SendError> {
     let (cfg, to) = publish_target().map_err(SendError::before)?;
     let data = abi_encode_set(record_key, commit, bundle);
-    let out = send_tx(&cfg, Some(to), 0, data, REGISTRY_SET_GAS, payer).await;
+    let out = send_tx(&cfg, Some(to), 0, data, REGISTRY_SET_GAS, payer, turn).await;
     // A tenant's write holds their gas balance until its receipt is read,
     // so it is polled for as a deploy is; ic-git's own writes are not.
     if payer.is_some() {

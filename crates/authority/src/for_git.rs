@@ -43,19 +43,18 @@ pub struct Authority;
 /// canister (`canister_info`, the management canister's) and publishes
 /// only a record that names it; a stated value that does not parse is
 /// refused before anything is asked, and a canister this side cannot
-/// publish to (no registry) is refused before the chain is touched. Paid
-/// by this canister, as its own record is: no repo is being served.
+/// publish to (no registry) is refused before the chain is touched. A
+/// publish that fails is kept and tried again, the module read again
+/// before each try (own_records). Paid by this canister, as its own
+/// record is: no repo is being served.
 pub async fn publish_git_record(
     commit_hex: &str,
     module_sha256_hex: &str,
     canister_info: impl AsyncFn(Principal) -> Result<CanisterInfo, String>,
 ) -> Result<Published, String> {
-    let git = crate::peer::GIT.get().ok_or("no git canister is named")?;
+    crate::peer::GIT.get().ok_or("no git canister is named")?;
     let record = crate::provenance::git_record(commit_hex, module_sha256_hex)?;
-    let info = canister_info(git).await?;
-    crate::provenance::running(&record, info.module_hash.as_deref())?;
-    crate::evm::require_publish_target()?;
-    let out = crate::provenance::publish(&record, None).await.map_err(|e| e.message)?;
+    let out = crate::own_records::ask(record, canister_info).await?;
     Ok(Published { tx_hash: out.tx_hash })
 }
 

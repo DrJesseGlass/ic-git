@@ -34,7 +34,14 @@ rejected, say), the proposal stays open with the error and any approver
 can retry it with `execute`. An execution that never finishes holds its
 proposal for at most a day; after that it can be executed again or
 withdrawn. After an upgrade the governor waits at most five minutes for
-the new code to publish its record; no reply is logged, not fatal. A ballot is bound to the governor, ic-git,
+the new code to publish its record; no reply is logged, not fatal. The
+governor asks once, and a publish that fails is the new code's to try
+again: it keeps the record and tries it until one lands, the first wait
+a minute and doubling to an hour, about a day of tries, and a send in
+flight holds it up only until that send ends, as no other starts
+before it (`registry_pending_records` lists what it keeps). Until
+2026-12 a failed publish waited for the next install (audit, a medium).
+A ballot is bound to the governor, ic-git,
 the proposal's id and everything the change would do, so it cannot be
 replayed onto another change. At most four proposals are open at once;
 the proposer can withdraw one, and so can any approver once the

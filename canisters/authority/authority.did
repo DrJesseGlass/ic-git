@@ -392,6 +392,17 @@ type TxOutcome = record {
   contract_address : opt text;
 };
 type ResultTxOutcome = variant { Ok : TxOutcome; Err : text };
+// One of ic-git's own records whose publish has not landed
+// (registry_pending_records): kept and tried again until it does.
+type PendingRecord = record {
+  key : text;
+  commit : text;
+  module_sha256 : text;
+  failed_tries : nat32;
+  last_error : text;
+  waiting_for_lock : bool;
+  given_up : bool;
+};
 type ReceiptSummary = record {
   status : text;
   block_number : nat64;
@@ -618,6 +629,7 @@ service : {
   // ic-git#canister (commit, module sha256), by a controller: the governor
   // after an upgrade (docs/GOVERNANCE.md, section 5)
   registry_publish_canister : (text, text) -> (ResultTxOutcome);
+  registry_pending_records : () -> (vec PendingRecord) query;
 
   // Track S: Solana signing spine (S0)
   sol_set_config : (text, text, text, vec text) -> (Result);
