@@ -44,6 +44,45 @@ records it under `git_canister`.
 | 2026-12-03 | `fdfb282` | `v0.3.21` | `9832119ee4d5cc9079a620b7f76c7bf41b40bf55d4cd434601e7f880e798a699` (gz) | MATCH, 2026-12-03 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47146287475](https://github.com/DrJesseGlass/ic-git/actions/runs/47146287475), identical hash; installed by governor egbya's proposal 4 |
 | 2026-12-04 | `6f27989` | `v0.3.22` | `29e78fc38878eb865478d8e0ed1087e4de54127aa02b9e9bd40166f19f298b84` (gz) | MATCH, 2026-12-04 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47396735419](https://github.com/DrJesseGlass/ic-git/actions/runs/47396735419), identical hash; installed by governor egbya's proposal 5 |
 
+## v0.3.23, the git canister -- 2026-12-05
+
+An audit medium (#226). docs/TENANCY.md says nothing but a push moves a
+ref, an operator's hand included, and two operator powers broke that:
+`set_ref` set any ref to any commit, with no fast-forward check, no feed
+entry and no deploy job, and an ungated site served the result at once;
+and the cut's import, which writes refs as the source holds them, could
+be run again into a git canister in service, by freezing it, importing
+from any canister that named it as importer, and thawing. `set_ref` and
+`put_object`, the seeding calls from before push, are gone, with
+`tools/seed-repo.sh`; and a git canister that thaws after an import was
+started imports no more (`transfer::import_closed`), whole or stopped
+short, reset or not. The third power the audit named, any operator
+authorizing others, stays, and TENANCY.md's operator notes say why.
+
+The pinned container built `248cb37`, the merge of #226, to
+`0527b27c...b810` (gz; raw `2152183f...b449`) for the git canister;
+CI built the tag on a GitHub Actions x86_64 runner
+([run 47413717413](https://github.com/DrJesseGlass/ic-git/actions/runs/47413717413))
+and agreed byte for byte on every module. The authority built to
+`29e78fc3...8b84`, byte for byte what umobs runs (v0.3.22), and the
+governor to `ccafac73...2c51`, as at v0.3.20; neither is installed, and
+both governors keep `b404b94e...8a7d`. The combined build, the rollback
+artifact, built to `5f209188...2c4e`. Git governor eba6u's proposal 3,
+one chunk, was executed by one approval; the authority published
+`ic-git#git` (commit `248cb37`, this module hash) on its first try in
+Sepolia tx `0xfa914e1c...2c19`, block 12277424. The e2e passed on #226's
+tree (`4f37392`, the tree `248cb37` is), each the first run: combined
+455/0 (with the upgrade from v0.3.22) and split 349/0.
+
+34koz thawed after its import at the cut, before the close existed: its
+`import_status` still reads every page in from umobs (1,999 records,
+9 pages) and it is not frozen, so its `post_upgrade` closed the import
+for good. No query reads the close; it shows only as an operator's
+`import_start` refused as importing no more, which the e2e checks at
+the cut's step 16.5. Right after the install, cycles read 913.9 G
+(921.5 G before), and umobs' `get_mirrors_pending` and
+`registry_pending_records` were empty.
+
 ## v0.3.22, the authority -- 2026-12-04
 
 An audit medium (#224). A governor asks its target once, right after an
@@ -618,6 +657,7 @@ sites are read from and keeps v0.3.8.
 | 2026-11-22 | `cd03f5c` | `v0.3.16` | `e78d773634fec54c727690611ede2c4a3b263dfdd908b284858dcafa3634b211` (gz) | MATCH, 2026-11-22 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 45063265055](https://github.com/DrJesseGlass/ic-git/actions/runs/45063265055), identical hash; installed by git governor proposal 7 |
 | 2026-11-29 | `26ecced` | `v0.3.17` | `97851473ca6062fb088382d44b1d45f0e88f03db9ca49f88754675c2568000cb` (gz) | MATCH, 2026-11-29 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46302078459](https://github.com/DrJesseGlass/ic-git/actions/runs/46302078459), identical hash; installed by git governor proposal 8 |
 | 2026-11-30 | `e203942` | `v0.3.18` | `9b9b45a142876f89b49dbdc8d91b1efcf8394a0f128b87ae9632274918d9ca3f` (gz) | MATCH, 2026-11-30 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46483087564](https://github.com/DrJesseGlass/ic-git/actions/runs/46483087564), identical hash; installed by git governor eba6u's proposal 2 |
+| 2026-12-05 | `248cb37` | `v0.3.23` | `0527b27cfd754913f3a4762ec2fcc678687021458b659b22b6f3dfb93c77b810` (gz) | MATCH, 2026-12-05 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47413717413](https://github.com/DrJesseGlass/ic-git/actions/runs/47413717413), identical hash; installed by git governor eba6u's proposal 3 |
 
 The pinned container built `28288c9`, the merge of #135, to
 `d5b5bba7...49a7` (gz; raw `f25d202c...98fd`) for the git canister;
