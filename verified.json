@@ -180,6 +180,10 @@
         {
           "date": "2026-11-30",
           "what": "proposal 2 installed v0.3.18 (e203942, 9b9b45a1...ca3f; every object stored with a stream deflated here and the restream_objects repair, #214, audit item 6) and published ic-git#git (tx 0xdc691edd...591d, block 12245176)"
+        },
+        {
+          "date": "2026-12-05",
+          "what": "proposal 3 installed v0.3.23 (248cb37, 0527b27c...b810; an audit medium, #226: only a push moves a ref, an operator's hand included) and published ic-git#git (tx 0xfa914e1c...2c19, block 12277424)"
         }
       ],
       "policy": {
@@ -608,6 +612,44 @@
           "note": "git governor eba6u's proposal 2, its first release, staged in one chunk, one approval executed it; the new code had the authority publish ic-git#git (commit e203942, this module hash) in Sepolia tx 0xdc691edd17f29fd53d2dd09d61754b2b233f236c48d8df36a133eec5d527591d, block 12245176. cycle_balance read 942.3 G after the install. What this module brings (audit item 6, #214): every object a push brings is stored with a zlib stream deflated here, never the client's, which the inflate here could read where git refuses it (a match reaching back past the start of the output), breaking every clone of the object for good; and restream_objects, an operator's walk of the store that gives any stored stream git refuses one deflated here. Run once right after the install, as the operator: one page, 2,723 objects checked, none restreamed, none unreadable, none too large, so no stream git refuses was ever stored. The authority, umobs, keeps v0.3.17. The e2e passed on e203942 on its first run, combined 443/0 (with the upgrade from v0.3.17) and split 344/0"
         },
         "wasm_sha256": "85c278b5cb75175e68821c565921370766fb71c95680594699e2c805f52386de"
+      },
+      {
+        "commit": "248cb37393d2184bd4131b9e8ce221308b8bcdfc",
+        "tag": "v0.3.23",
+        "module_hash": "0527b27cfd754913f3a4762ec2fcc678687021458b659b22b6f3dfb93c77b810",
+        "recipe": {
+          "dockerfile": "Dockerfile.build",
+          "platform": "linux/amd64",
+          "rustc": "1.94.1",
+          "dfx": "0.31.0",
+          "base_image": "rust:1.94.1-slim-bookworm",
+          "base_image_digest": "sha256:cf9dd0ec73e75f827fe59123fff9dc65af1a1c8363c3c31ee8d7f8ad0b6a5fb2",
+          "artifact": "git_canister.wasm.gz (gzip -9 -n of the raw module; the on-chain hash is of the compressed bytes)"
+        },
+        "builders": [
+          {
+            "who": "deployer (DrJesseGlass)",
+            "lineage": "pinned-container",
+            "host": "macOS arm64 (colima), linux/amd64 image under emulation",
+            "date": "2026-12-04",
+            "check": "built at 248cb37, the merge of #226: git canister 0527b27c...b810 (raw 2152183f...b449); combined 5f209188...2c4e (raw 928f8748...49c7, the rollback artifact, not installed); the authority to 29e78fc3...8b84, byte for byte what umobs runs (v0.3.22), and the governor to ccafac73...2c51, as at v0.3.20, not installed: both governors keep b404b94e...8a7d"
+          },
+          {
+            "who": "GitHub Actions (independent runner)",
+            "lineage": "pinned-container",
+            "host": "ubuntu-24.04 x86_64 native, workflow reproducible-build.yml (tag push trigger)",
+            "run": "https://github.com/DrJesseGlass/ic-git/actions/runs/47413717413",
+            "date": "2026-12-04",
+            "check": "identical hashes for every module"
+          }
+        ],
+        "deployed": {
+          "date": "2026-12-05",
+          "on_chain_match": "match",
+          "checked_by": "dfx canister info after the install: Module hash 0x0527b27c...b810, Controllers eba6u-dqaaa-aaaab-ahgaa-cai",
+          "note": "git governor eba6u's proposal 3 (921.5 G cycles read before), staged in one chunk, one approval executed it; the authority, umobs at v0.3.22, published ic-git#git (commit 248cb37, this module hash) on its first try in Sepolia tx 0xfa914e1cd4e9431ba2b4a78791dd1384622dcf56f823ad800a0519ededa42c19, block 12277424, status 1. Right after, cycle_balance read 913.9 G, and umobs' get_mirrors_pending and registry_pending_records were empty. What this module brings (an audit medium, #226): set_ref and put_object, the seeding calls from before push, are gone, so no operator moves a ref by hand (set_ref took any commit, with no fast-forward check, feed entry or deploy job); and a git canister that thaws after an import was started imports no more, so an operator cannot freeze it, import refs from a canister that named it as importer, and thaw. Its import_status still reads every page in from umobs (1,999 records, 9 pages, copied) and it is not frozen, so post_upgrade closed the import for good; no query reads the close: it shows only as an operator's import_start refused as importing no more, which the e2e checks at the cut's step 16.5. The authority, umobs, keeps v0.3.22. The e2e passed on #226's tree (4f37392, the tree 248cb37 is), each the first run: combined 455/0, with the upgrade from v0.3.22 and new checks that set_ref and put_object are calls the canister does not take and that the cut's copy, once thawed, imports no more; and split 349/0"
+        },
+        "wasm_sha256": "2152183f2e78b179bb2d238880fb7956ff77c84f43d250fce3cc553b8411b449"
       }
     ]
   },
