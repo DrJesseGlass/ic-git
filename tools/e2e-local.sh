@@ -99,6 +99,7 @@ section() { printf '\n== %s\n' "$1"; }
 flat() { printf '%s' "$1" | tr '\n' ' '; }
 
 cleanup() {
+  [ -z "${DNS_PID:-}" ] || kill "$DNS_PID" 2>/dev/null || true
   if [ "$KEEP" = 1 ]; then
     printf '\nnetwork left running on 127.0.0.1:%s (project %s); stop it with: (cd %s && dfx stop)\n' "$PORT" "$WORK" "$WORK"
   else
@@ -111,7 +112,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for tool in dfx git ssh-keygen curl cargo; do
+for tool in dfx git ssh-keygen curl cargo python3; do
   command -v "$tool" >/dev/null || { echo "missing: $tool" >&2; exit 2; }
 done
 # Read the list first: grep -q closing the pipe early makes dfx abort.
@@ -144,6 +145,26 @@ ic() {
 }
 # The method names a candid service declares, one per line.
 did_methods() { awk '/^service/ { s = 1 } s' "$1" | sed -n 's/^  \([a-z_0-9]*\) *:.*/\1/p' | sort; }
+
+# The DNS lookups that prove a site's domains (crates/authority/src/
+# dns_proof.rs) go to a stand-in for the two resolvers, which the build
+# names in place of the real ones (a release is built without it). What
+# it holds is $DNS_RECORDS, written by `dns`; what it was asked, $DNS_ASKED.
+DOH_PORT=${E2E_DOH_PORT:-8053}
+DNS_RECORDS=$WORK/dns.json
+DNS_ASKED=$WORK/dns-asked.log
+dns() { printf '%s' "$1" >"$DNS_RECORDS"; }
+dns '{}'
+: >"$DNS_ASKED"
+python3 "$ROOT/tools/e2e-dns.py" "$DOH_PORT" "$DNS_RECORDS" "$DNS_ASKED" &
+DNS_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  curl -sf "http://127.0.0.1:$DOH_PORT/a?name=up&type=TXT" >/dev/null && break
+  kill -0 "$DNS_PID" 2>/dev/null || { echo "the DNS stand-in did not start: is 127.0.0.1:$DOH_PORT taken? (E2E_DOH_PORT)" >&2; exit 2; }
+  sleep 0.3
+done
+: >"$DNS_ASKED"
+export IC_GIT_DOH="http://127.0.0.1:$DOH_PORT/a,http://127.0.0.1:$DOH_PORT/b"
 
 section "build"
 (cd "$ROOT" && cargo build -q --target wasm32-unknown-unknown --release -p combined_canister -p authority_canister -p git_canister -p governor_canister)
@@ -664,7 +685,18 @@ section "custom domains"
 # canister id and carries no other host to the canister.
 at_host() { flat "$(call "$OP" git http_request "(record { method = \"${3:-GET}\"; url = \"$2\"; headers = vec { record { \"host\"; \"$1\" } }; body = blob \"\" })" --query)"; }
 expect "a stranger to the repo may not name the domains" "$(ic "$V1" set_site_domains '("e2e-app", vec { "app.example" })')" 'has no part in a repo named e2e-app'
+# A domain a list adds is the site's only with its proof: a TXT record at
+# _ic-git.<domain> that reads the repo's name, as both resolvers answer it
+# (crates/authority/src/dns_proof.rs). Until 2026-12 the first repo to
+# name a domain held it.
+expect "a domain without its proof is refused" "$(ic "$TEN" set_site_domains '("e2e-app", vec { "App.Example."; "www.app.example" })')" 'app.example is not shown to be this site..?s: .*_ic-git.app.example'
+dns '{"a": {"_ic-git.app.example": ["e2e-app"], "_ic-git.www.app.example": ["e2e-app"]}, "b": {"_ic-git.app.example": ["other", "e2e-app"]}}'
+expect "  ...and one that only one resolver has yet" "$(ic "$TEN" set_site_domains '("e2e-app", vec { "App.Example."; "www.app.example" })')" 'www.app.example: .* finds the TXT record.*try again in a few minutes'
+refuse "  ...and neither is the site's" "$(flat "$(ic "$TEN" get_site '("e2e-app")' --query)")" 'app.example'
+dns '{"a": {"_ic-git.app.example": ["e2e-app"], "_ic-git.www.app.example": ["e2e-app"], "_ic-git.evil.example": ["other"]}, "b": {"_ic-git.app.example": ["other", "e2e-app"], "_ic-git.www.app.example": ["e2e-app"], "_ic-git.evil.example": ["other"]}}'
 expect "the owner names them, as looked up" "$(ic "$TEN" set_site_domains '("e2e-app", vec { "App.Example."; "www.app.example" })')" 'Ok'
+expect "  ...each looked up at both resolvers, the outcalls through consensus" "$(sort -u "$DNS_ASKED" | tr '\n' ' ')" '^a _ic-git.app.example a _ic-git.www.app.example b _ic-git.app.example b _ic-git.www.app.example $'
+expect "an operator's call is proven as an owner's" "$(ic "$OP" set_site_domains '("e2e-app", vec { "app.example"; "www.app.example"; "evil.example" })')" 'evil.example is not shown to be this site..?s: .*reads .{1,2}e2e-app.*\[.{1,2}other.{1,2}\]'
 expect "  ...get_site lists them" "$(flat "$(ic "$TEN" get_site '("e2e-app")' --query)")" 'domains = vec \{ "app.example"; "www.app.example" \}'
 expect "  ...and /.well-known/ic-domains does, for the boundary nodes" "$(curl -s "http://$HOST/.well-known/ic-domains")" '^www.app.example$'
 # A push at a site's domain is refused before anything is charged, so the
@@ -708,7 +740,9 @@ MANY=$(python3 -c 'print("; ".join("\"d%d.example\"" % i for i in range(9)))')
 BAL0=$(ten_balance)
 expect "a list of more than eight is refused" "$(ic "$TEN" set_site_domains "(\"e2e-app\", vec { $MANY })")" 'at most 8 domains'
 expect "  ...and costs nothing" "$(ten_balance)" "^$BAL0\$"
+ASKED=$(wc -l <"$DNS_ASKED")
 expect "one domain is kept for the cut" "$(ic "$TEN" set_site_domains '("e2e-app", vec { "app.example" })')" 'Ok'
+expect "  ...a name the site holds is not looked up again" "$(wc -l <"$DNS_ASKED")" "^ *$ASKED\$"
 BAL1=$(ten_balance)
 expect "  ...and the owner paid for the change" "$([ "$BAL1" -lt "$BAL0" ] && echo paid)" 'paid'
 refuse "  ...the other is gone" "$(curl -s "http://$HOST/.well-known/ic-domains")" 'www'

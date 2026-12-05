@@ -2128,37 +2128,106 @@ pub fn charge_action(repo: &str, cycles: u64, what: &str) -> Result<Option<Princ
 }
 
 /// Name a site's own domains (docs/TENANCY.md, "Custom domains"), which
-/// the git side keeps: owner or operator. The owner pays a push's base
-/// fee for it, as for a push that stores nothing: like a push it has the
-/// git side certify the site again, at each domain, and the fee funds
-/// the git canister. An operator's call, and an exempt repo, pay nothing.
-/// A list longer than a site may have is refused here, before the fee
-/// and the call. A refusal by the git side, and a call that never
-/// reached it, are refunded; one whose answer is lost may have been
-/// carried out, and keeps its fee.
+/// the git side keeps: owner or operator. Each name the list adds, one the
+/// site does not hold already, is proven first (dns_proof): its DNS has a
+/// TXT record at `_ic-git.<domain>` that reads the repo's name, as every
+/// resolver answers it. An operator's call is proven as an owner's is.
+/// Until 2026-12 a domain was the first repo's to name it.
+///
+/// The owner pays a push's base fee for it, as for a push that stores
+/// nothing: like a push it has the git side certify the site again, at
+/// each domain, and the fee funds the git canister. The owner also pays
+/// for the lookups, which this canister makes; a lookup made is paid for
+/// whatever it finds, and one not made (the asking ends at the first name
+/// not proven) is refunded. An operator's call, and an exempt repo, pay
+/// nothing. A list longer than a site may have, or with a name that is no
+/// domain, is refused here, before the fee and the call. A refusal by the
+/// git side, and a call that never reached it, are refunded their fee;
+/// one whose answer is lost may have been carried out, and keeps it.
 ///
 /// Until 2026-11 the call was free and the list unbounded.
 pub async fn set_site_domains(repo: &str, who: &Principal, operator: bool, domains: Vec<String>) -> Result<(), String> {
+    set_site_domains_with(&crate::dns_proof::Outcalls, repo, who, operator, domains).await
+}
+
+thread_local! {
+    /// The repos whose domains a call is changing. The names a list adds
+    /// are proven against what the site held when it was read, so no other
+    /// change of its domains may land in between (a list read before an
+    /// operator cleared a domain would put it back unproven). Heap: an
+    /// upgrade ends every call.
+    static DOMAINS_BUSY: std::cell::RefCell<std::collections::BTreeSet<String>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// A repo's turn to change its site's domains, given back when dropped.
+struct DomainsTurn(String);
+
+impl DomainsTurn {
+    fn take(repo: &str) -> Result<Self, String> {
+        if DOMAINS_BUSY.with(|b| b.borrow_mut().insert(repo.to_string())) {
+            Ok(DomainsTurn(repo.to_string()))
+        } else {
+            Err(format!("another call is changing the domains of {repo}'s site; try again once it ends"))
+        }
+    }
+}
+
+impl Drop for DomainsTurn {
+    fn drop(&mut self) {
+        DOMAINS_BUSY.with(|b| b.borrow_mut().remove(&self.0));
+    }
+}
+
+pub(crate) async fn set_site_domains_with<D: crate::dns_proof::Dns>(dns: &D, repo: &str, who: &Principal, operator: bool, domains: Vec<String>) -> Result<(), String> {
     use ic_git_types::git_side::MAX_SITE_DOMAINS;
     use ic_git_types::side::Failure;
     let m = can_admin(repo, who, operator)?;
     if domains.len() > MAX_SITE_DOMAINS {
         return Err(format!("a site has at most {MAX_SITE_DOMAINS} domains"));
     }
+    // As the git side keeps them, by its rule.
+    let mut names: Vec<String> = Vec::new();
+    for d in &domains {
+        let d = ic_git_types::domains::normalize(d);
+        ic_git_types::domains::check(&d)?;
+        if !names.contains(&d) {
+            names.push(d);
+        }
+    }
+    let _turn = DomainsTurn::take(repo)?;
+    let held = match crate::to_git::site_domains(repo).await {
+        Ok(Some(held)) => held,
+        Ok(None) => return Err(format!("no site configured for {repo}: set_site first")),
+        Err(f) => return Err(format!("the site's domains could not be read ({f}); nothing was charged, try again")),
+    };
+    let added: Vec<&String> = names.iter().filter(|d| !held.contains(d)).collect();
+    let lookups = added.len() * dns.resolvers().len();
+    let per_lookup = if lookups == 0 { 0 } else { dns.cost() };
     let fee = pricing().push_base;
     let payer = if operator || exempt(&m) {
         None
     } else {
         let owner = m.owner.expect("non-exempt repo has an owner");
-        debit(&owner, fee, "naming a site's domains")?;
+        let lookup_fee = per_lookup.saturating_mul(lookups as u64);
+        debit(&owner, fee.saturating_add(lookup_fee), "naming a site's domains")?;
         Some(owner)
     };
+    let mut made = 0;
+    for d in &added {
+        let (n, proven) = crate::dns_proof::prove(dns, d, repo).await;
+        made += n;
+        if let Err(e) = proven {
+            let unmade = per_lookup.saturating_mul(lookups.saturating_sub(made) as u64);
+            refund_action(payer, fee.saturating_add(unmade));
+            return Err(e);
+        }
+    }
     let earned = || {
         if payer.is_some() {
             crate::funding::earn(fee);
         }
     };
-    match crate::to_git::set_site_domains(repo, domains).await {
+    match crate::to_git::set_site_domains(repo, names).await {
         Ok(Ok(())) => {
             earned();
             Ok(())
@@ -2169,7 +2238,7 @@ pub async fn set_site_domains(repo: &str, who: &Principal, operator: bool, domai
         }
         Err(f @ Failure::NotDelivered(_)) => {
             refund_action(payer, fee);
-            Err(format!("the site's domains could not be set ({f}); nothing was charged, try again"))
+            Err(format!("the site's domains could not be set ({f}); nothing but the lookups was charged, try again"))
         }
         Err(f @ Failure::Lost(_)) => {
             earned();
@@ -3605,11 +3674,30 @@ mod tests {
         set_pricing(before);
     }
 
+    /// Resolvers that find, at each of two, the TXT records of a table of
+    /// (domain, text), and count the lookups.
+    struct Proofs(Vec<(&'static str, &'static str)>, std::cell::Cell<usize>);
+
+    impl crate::dns_proof::Dns for Proofs {
+        fn resolvers(&self) -> Vec<&'static str> {
+            vec!["https://one.example/q", "https://two.example/q"]
+        }
+        fn cost(&self) -> u64 {
+            1_000
+        }
+        async fn txt(&self, _base: &'static str, name: &str) -> Result<crate::dns_proof::Lookup, String> {
+            self.1.set(self.1.get() + 1);
+            let txt: Vec<String> = self.0.iter().filter(|(d, _)| ic_git_types::domains::proof_name(d) == name).map(|(_, t)| t.to_string()).collect();
+            Ok(crate::dns_proof::Lookup { status: if txt.is_empty() { 3 } else { 0 }, txt })
+        }
+    }
+
     /// Naming a site's domains is the owner's to pay for, at a push's
-    /// base fee, into the git canister's pool: a list longer than a site
-    /// may have is refused before the fee or the call, a refusal and an
-    /// undelivered call are refunded, a lost answer keeps its fee, and
-    /// an operator's call is free.
+    /// base fee, into the git canister's pool, and the lookups of the
+    /// names it adds: a list longer than a site may have, or with a name
+    /// that is no domain, is refused before the fee or the call, a refusal
+    /// and an undelivered call are refunded the fee, a lost answer keeps
+    /// it, and an operator's call is free.
     #[test]
     fn naming_a_sites_domains_is_charged_and_bounded() {
         use ic_git_types::git_side::MAX_SITE_DOMAINS;
@@ -3620,8 +3708,9 @@ mod tests {
         create_repo("t-domains", &alice, false).unwrap();
         run(crate::to_git::set_site("t-domains", String::new())).unwrap().unwrap();
         let fee = pricing().push_base;
+        let dns = Proofs(vec![("t-domains.example", "t-domains")], Default::default());
         let name = |repo: &str, who: &Principal, operator: bool, domains: &[&str]| {
-            run(super::set_site_domains(repo, who, operator, domains.iter().map(|d| d.to_string()).collect()))
+            run(super::set_site_domains_with(&dns, repo, who, operator, domains.iter().map(|d| d.to_string()).collect()))
         };
         let (before, pool) = (balance(&alice), crate::funding::pool());
 
@@ -3629,37 +3718,159 @@ mod tests {
         assert!(e.contains("does not own"), "{e}");
         let many = vec!["not a domain"; MAX_SITE_DOMAINS + 1];
         assert!(name("t-domains", &alice, false, &many).unwrap_err().contains("at most"));
+        // A name that is no domain is refused here, by the git side's rule.
+        assert!(name("t-domains", &alice, false, &["x.icp0.io"]).unwrap_err().contains("own domains"));
         assert_eq!(git.count("set_site_domains"), 0, "refused before the git side is asked");
-        assert_eq!(balance(&alice), before);
+        assert_eq!((balance(&alice), dns.1.get()), (before, 0), "and before anything is looked up");
 
         name("t-domains", &alice, false, &["T-Domains.Example."]).unwrap();
-        assert_eq!(balance(&alice), before - fee);
-        assert_eq!(crate::funding::pool(), pool + fee, "git-side work funds the git canister");
+        assert_eq!(dns.1.get(), 2, "the name it adds, at both resolvers");
+        assert_eq!(balance(&alice), before - fee - 2_000);
+        assert_eq!(crate::funding::pool(), pool + fee, "git-side work funds the git canister; the lookups were this canister's");
+        let paid = before - fee - 2_000;
 
-        // What the git side refuses costs nothing, and neither does a
-        // call that did not reach it.
-        assert!(name("t-domains", &alice, false, &["x.icp0.io"]).unwrap_err().contains("own domains"));
+        // What the git side refuses costs no fee, and neither does a call
+        // that did not reach it.
         git.inject("set_site_domains", Inject::Refuse);
         assert!(name("t-domains", &alice, false, &[]).unwrap_err().contains("refused"));
         git.inject("set_site_domains", Inject::NotDelivered);
-        assert!(name("t-domains", &alice, false, &[]).unwrap_err().contains("nothing was charged"));
-        assert_eq!((balance(&alice), crate::funding::pool()), (before - fee, pool + fee));
+        assert!(name("t-domains", &alice, false, &[]).unwrap_err().contains("nothing but the lookups was charged"));
+        assert_eq!((balance(&alice), crate::funding::pool()), (paid, pool + fee));
 
         // A lost answer was work all the same.
         git.inject("set_site_domains", Inject::Lost);
         assert!(name("t-domains", &alice, false, &[]).unwrap_err().contains("the fee is kept"));
-        assert_eq!((balance(&alice), crate::funding::pool()), (before - 2 * fee, pool + 2 * fee));
+        assert_eq!((balance(&alice), crate::funding::pool()), (paid - fee, pool + 2 * fee));
 
         // An operator's call is not the owner's to pay for.
         name("t-domains", &op, true, &["t-domains.example"]).unwrap();
-        assert_eq!((balance(&alice), crate::funding::pool()), (before - 2 * fee, pool + 2 * fee));
+        assert_eq!((balance(&alice), crate::funding::pool()), (paid - fee, pool + 2 * fee));
 
         // No balance, no change.
         let a = account(&alice);
         debit(&alice, a.balance, "test").unwrap();
         assert!(name("t-domains", &alice, false, &[]).unwrap_err().contains("insufficient balance"));
-        assert_eq!(git.count("set_site_domains"), 6);
+        assert_eq!(git.count("set_site_domains"), 5);
         crate::to_git::set_test_side(None);
+    }
+
+    /// A name a list adds is the site's only with its proof, an operator's
+    /// call included; a name the site holds already keeps its place
+    /// without one, and taking names off needs none. A name not proven
+    /// refuses the whole list and costs the lookups made, not the fee.
+    #[test]
+    fn a_domain_a_list_adds_needs_its_proof() {
+        let git = Rc::new(Flaky::new());
+        crate::to_git::set_test_side(Some(git.clone()));
+        let (bob, op) = (p(56), p(57));
+        credit(&bob, 10_000_000_000);
+        create_repo("t-proof", &bob, false).unwrap();
+        let fee = pricing().push_base;
+        let dns = Proofs(vec![("mine.example", "t-proof"), ("both.example", "other"), ("both.example", "t-proof"), ("theirs.example", "other")], Default::default());
+        let name = |who: &Principal, operator: bool, domains: &[&str]| {
+            run(super::set_site_domains_with(&dns, "t-proof", who, operator, domains.iter().map(|d| d.to_string()).collect()))
+        };
+        let held = || run(crate::to_git::site_domains("t-proof")).unwrap();
+
+        // No site yet: nothing to name domains for, and nothing charged.
+        let before = balance(&bob);
+        assert!(name(&bob, false, &["mine.example"]).unwrap_err().contains("set_site first"));
+        assert_eq!((balance(&bob), dns.1.get()), (before, 0));
+        run(crate::to_git::set_site("t-proof", String::new())).unwrap().unwrap();
+
+        // A record that reads another repo's name, or none, proves nothing.
+        let e = name(&bob, false, &["theirs.example"]).unwrap_err();
+        assert!(e.contains("theirs.example is not shown to be this site's") && e.contains("_ic-git.theirs.example"), "{e}");
+        assert_eq!(balance(&bob), before - 2_000, "the lookups made are paid for, the fee is not");
+        assert_eq!(held(), Some(vec![]));
+        let e = name(&op, true, &["theirs.example"]).unwrap_err();
+        assert!(e.contains("is not shown to be this site's"), "an operator proves a name as an owner does: {e}");
+        assert_eq!(balance(&bob), before - 2_000, "and pays nothing");
+
+        name(&bob, false, &["mine.example", "both.example"]).unwrap();
+        assert_eq!(held(), Some(vec!["mine.example".to_string(), "both.example".to_string()]));
+        let spent = before - 2_000 - fee - 4_000;
+        assert_eq!(balance(&bob), spent);
+
+        // The names held are not looked up again; the asking ends at the
+        // first name not proven, and the lookups not made are refunded.
+        let looked = dns.1.get();
+        let e = name(&bob, false, &["mine.example", "theirs.example", "nope.example"]).unwrap_err();
+        assert!(e.contains("theirs.example"), "{e}");
+        assert_eq!(dns.1.get(), looked + 2, "only theirs.example, at both");
+        assert_eq!(balance(&bob), spent - 2_000);
+        assert_eq!(held(), Some(vec!["mine.example".to_string(), "both.example".to_string()]), "a refused list changes nothing");
+
+        // Taking names off, and keeping what is held, looks nothing up.
+        name(&bob, false, &["both.example"]).unwrap();
+        assert_eq!(dns.1.get(), looked + 2);
+        assert_eq!(held(), Some(vec!["both.example".to_string()]));
+
+        // A read that fails charges nothing.
+        git.inject("site_domains", Inject::NotDelivered);
+        let now = balance(&bob);
+        assert!(name(&bob, false, &["mine.example"]).unwrap_err().contains("could not be read"));
+        assert_eq!(balance(&bob), now);
+        crate::to_git::set_test_side(None);
+    }
+
+    /// While one change of a site's domains waits on its lookups, another
+    /// of the same site's is refused: what the first read of the site could
+    /// change before it lands. Once it has landed, the next is taken.
+    #[test]
+    fn a_change_waiting_on_its_lookups_holds_the_sites_turn() {
+        use futures::task::LocalSpawnExt;
+        struct Slow(std::cell::RefCell<Option<futures::channel::oneshot::Receiver<()>>>);
+        impl crate::dns_proof::Dns for Slow {
+            fn resolvers(&self) -> Vec<&'static str> {
+                vec!["https://one.example/q"]
+            }
+            fn cost(&self) -> u64 {
+                0
+            }
+            async fn txt(&self, _base: &'static str, _name: &str) -> Result<crate::dns_proof::Lookup, String> {
+                let wait = self.0.borrow_mut().take();
+                if let Some(wait) = wait {
+                    let _ = wait.await;
+                }
+                Ok(crate::dns_proof::Lookup { status: 0, txt: vec!["t-turn2".into()] })
+            }
+        }
+        let git = Rc::new(Flaky::new());
+        crate::to_git::set_test_side(Some(git.clone()));
+        let carol = p(66);
+        credit(&carol, 10_000_000_000);
+        create_repo("t-turn2", &carol, false).unwrap();
+        run(crate::to_git::set_site("t-turn2", String::new())).unwrap().unwrap();
+        let (go, wait) = futures::channel::oneshot::channel();
+        let slow = Rc::new(Slow(std::cell::RefCell::new(Some(wait))));
+        let mut pool = futures::executor::LocalPool::new();
+        let first = {
+            let slow = slow.clone();
+            pool.spawner()
+                .spawn_local_with_handle(async move { super::set_site_domains_with(&*slow, "t-turn2", &carol, false, vec!["a.example".into()]).await })
+                .unwrap()
+        };
+        pool.run_until_stalled();
+        let e = run(super::set_site_domains_with(&*slow, "t-turn2", &carol, false, vec![])).unwrap_err();
+        assert!(e.contains("another call is changing the domains of t-turn2"), "{e}");
+        go.send(()).unwrap();
+        assert_eq!(pool.run_until(first), Ok(()));
+        assert_eq!(run(crate::to_git::site_domains("t-turn2")).unwrap(), Some(vec!["a.example".to_string()]));
+        assert_eq!(run(super::set_site_domains_with(&*slow, "t-turn2", &carol, false, vec![])), Ok(()), "then the next is taken");
+        crate::to_git::set_test_side(None);
+    }
+
+    /// One change of a site's domains at a time, so the names a list adds
+    /// are proven against what the site holds when it lands.
+    #[test]
+    fn one_change_of_a_sites_domains_at_a_time() {
+        let turn = super::DomainsTurn::take("t-turn").unwrap();
+        let e = super::DomainsTurn::take("t-turn").err().unwrap();
+        assert!(e.contains("another call is changing the domains"), "{e}");
+        assert!(super::DomainsTurn::take("t-other").is_ok(), "another repo's is its own");
+        drop(turn);
+        assert!(super::DomainsTurn::take("t-turn").is_ok());
     }
 
     /// A git side on which another call of this canister settles the
@@ -3690,6 +3901,9 @@ mod tests {
 
         fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
             self.real.set_site_domains(repo, domains)
+        }
+        fn site_domains<'a>(&'a self, repo: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Option<Vec<String>>>> {
+            self.real.site_domains(repo)
         }
         fn check_new_repo<'a>(&'a self, name: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<String, String>>> {
             self.real.check_new_repo(name)
@@ -3788,6 +4002,9 @@ mod tests {
         }
         fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
             self.real.set_site_domains(repo, domains)
+        }
+        fn site_domains<'a>(&'a self, repo: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Option<Vec<String>>>> {
+            self.real.site_domains(repo)
         }
         fn check_new_repo<'a>(&'a self, name: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<String, String>>> {
             let label = self.label.borrow().clone().unwrap_or_else(|| ic_git_types::labels::repo_label(name).unwrap());

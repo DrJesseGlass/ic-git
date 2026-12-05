@@ -110,6 +110,7 @@ pub const RULES: &[(&str, Rule)] = &[
     ("icrc21_canister_call_consent_message", Consent),
     // The queries.
     ("http_request", Anyone),
+    ("dns_transform", Anyone),
     ("get_git_canister", Anyone),
     ("get_mirrors_pending", Anyone),
     ("get_git_funding", Anyone),

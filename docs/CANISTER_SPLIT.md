@@ -861,7 +861,11 @@ The two canisters:
           `check_new_repo`, `create_repo`, `has_commit`, `standings`,
           `record_artifact`, `release_job` and `reply_chunk`
           (`peer::AUTHORITY.check_caller`). A stranger gets "only the
-          authority may call this", or "only the git canister".
+          authority may call this", or "only the git canister". One read
+          is not a wire message: the domains a site holds, which the
+          authority asks before it looks up the proof of the ones a list
+          adds, come from the git canister's public `get_site` query
+          (2026-12, docs/TENANCY.md, "Custom domains").
         - `set_site` crosses: `GitSide::set_site(repo, root)` is the
           whole config, so a lost answer is settled by asking again. The
           authority's endpoint checks `can_admin` and sends it; the git

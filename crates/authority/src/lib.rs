@@ -12,6 +12,7 @@ pub mod apps;
 pub mod configs;
 pub mod consent;
 pub mod deploy;
+pub mod dns_proof;
 pub mod evm;
 // The testing feature swaps the governor poll for a stub, which leaves the
 // real poll's types unused in those builds only.
