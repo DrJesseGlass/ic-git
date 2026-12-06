@@ -355,6 +355,11 @@ type TxOutcome = record {
   contract_address : opt text;
 };
 type ResultTxOutcome = variant { Ok : TxOutcome; Err : text };
+// A DNS lookup's answer as the replicas compare it (dns_transform): the
+// proof of a site's domain, a TXT record at _ic-git.<domain>
+type DnsHeader = record { name : text; value : text };
+type DnsAnswer = record { status : nat; headers : vec DnsHeader; body : blob };
+type DnsTransformArgs = record { response : DnsAnswer; context : blob };
 // One of ic-git's own records whose publish has not landed
 // (registry_pending_records): kept and tried again until it does.
 type PendingRecord = record {
@@ -590,6 +595,9 @@ service : {
   // F0: verifiable frontend serving (GET /site/<repo>/<path>)
   set_site : (text, text) -> (Result);
   set_site_domains : (text, vec text) -> (Result);
+  // what the replicas compare of a DNS lookup's answer, the proof that a
+  // repo may hold a domain (docs/TENANCY.md, "Custom domains")
+  dns_transform : (DnsTransformArgs) -> (DnsAnswer) query;
   get_site : (text) -> (opt SiteConfig) query;
 
   // Track A: EVM deployment (E0 signing spine, E1 CREATE)

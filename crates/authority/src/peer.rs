@@ -175,6 +175,22 @@ impl<T: Transport> GitSide for Git<T> {
         Box::pin(send(&self.transport, wire::SetSiteDomains { repo: repo.into(), domains }))
     }
 
+    /// The git canister's public `get_site` query, called as a message: not
+    /// a wire message, so a git canister from before this read answers it.
+    fn site_domains<'a>(&'a self, repo: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>> {
+        #[derive(candid::CandidType, Deserialize)]
+        struct Site {
+            domains: Vec<String>,
+        }
+        Box::pin(async move {
+            let arg = candid::encode_one(repo).map_err(|e| ic_git_types::side::Failure::NotDelivered(format!("get_site not encodable: {e}")))?;
+            let reply = self.transport.call("get_site", arg).await?;
+            candid::decode_one::<Option<Site>>(&reply)
+                .map(|site| site.map(|s| s.domains))
+                .map_err(|e| ic_git_types::side::Failure::Lost(format!("get_site's reply undecodable: {e}")))
+        })
+    }
+
     fn check_new_repo<'a>(&'a self, name: &'a str) -> Fut<'a, Reply<Result<String, String>>> {
         Box::pin(send(&self.transport, wire::CheckNewRepo { name: name.into() }))
     }
@@ -378,6 +394,11 @@ mod tests {
             m if m == wire::SetSiteDomains::METHOD => {
                 let m: wire::SetSiteDomains = dec(arg);
                 enc(GIT.set_site_domains(&m.repo, m.domains).await.unwrap())
+            }
+            // A public query of the git canister, not a wire message.
+            "get_site" => {
+                let repo: String = candid::decode_one(arg).unwrap();
+                candid::encode_one(ic_git_git::site::get_config(&repo)).unwrap()
             }
             m if m == wire::CheckNewRepo::METHOD => {
                 let m: wire::CheckNewRepo = dec(arg);

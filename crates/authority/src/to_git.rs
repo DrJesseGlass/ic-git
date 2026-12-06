@@ -105,6 +105,12 @@ pub async fn set_site_domains(repo: &str, domains: Vec<String>) -> Reply<Result<
     via!(set_site_domains(repo, domains))
 }
 
+/// The site's domains as the git side holds them (`None`: no site). Read
+/// before a list's new names are looked up (dns_proof).
+pub async fn site_domains(repo: &str) -> Reply<Option<Vec<String>>> {
+    via!(site_domains(repo))
+}
+
 /// Would a repo of this name be created? The authority asks before it
 /// charges the creation fee.
 pub async fn check_new_repo(name: &str) -> Reply<Result<String, String>> {
@@ -244,6 +250,10 @@ pub(crate) mod flaky {
 
         fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>) -> Fut<'a, Reply<Result<(), String>>> {
             self.go("set_site_domains", move || self.real.set_site_domains(repo, domains), Some(Err("refused by the git side".into())))
+        }
+
+        fn site_domains<'a>(&'a self, repo: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>> {
+            self.go("site_domains", move || self.real.site_domains(repo), None)
         }
 
         fn check_new_repo<'a>(&'a self, name: &'a str) -> Fut<'a, Reply<Result<String, String>>> {

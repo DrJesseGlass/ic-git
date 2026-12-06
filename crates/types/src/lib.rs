@@ -5,6 +5,7 @@
 
 pub mod authority_side;
 pub mod deploy;
+pub mod domains;
 pub mod git_side;
 pub mod keys;
 pub mod labels;
