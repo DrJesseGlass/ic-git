@@ -1,0 +1,63 @@
+//! Where a journal keeps its state, and what time it is: the canister's.
+//!
+//! A journal is a few JSON values under keys the canister names. Keeping
+//! them in the canister's own key-value store, under keys it already uses,
+//! means a canister that adopts this crate changes nothing in its stable
+//! memory, and an upgrade to it needs no migration.
+
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
+/// The canister's key-value store and clock.
+pub trait Host {
+    /// The bytes under `key`, if any.
+    fn get(&self, key: &str) -> Option<Vec<u8>>;
+    /// Store `bytes` under `key`, replacing what was there.
+    fn set(&self, key: &str, bytes: Vec<u8>);
+    /// Nanoseconds since the epoch: the IC's time, or a test's.
+    fn now_ns(&self) -> u64;
+}
+
+/// A JSON value under `key`; `None` if absent or undecodable.
+pub(crate) fn get_json<T: DeserializeOwned>(host: &dyn Host, key: &str) -> Option<T> {
+    host.get(key).and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// Store `value` as JSON under `key`. A value that does not encode is not
+/// stored.
+pub(crate) fn set_json<T: Serialize>(host: &dyn Host, key: &str, value: &T) {
+    if let Ok(bytes) = serde_json::to_vec(value) {
+        host.set(key, bytes);
+    }
+}
+
+/// A host for tests: a map and a clock on the heap of the test's thread.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::Host;
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+
+    thread_local! {
+        static MAP: RefCell<BTreeMap<String, Vec<u8>>> = const { RefCell::new(BTreeMap::new()) };
+        static NOW: Cell<u64> = const { Cell::new(1_000) };
+    }
+
+    pub struct TestHost;
+
+    impl Host for TestHost {
+        fn get(&self, key: &str) -> Option<Vec<u8>> {
+            MAP.with(|m| m.borrow().get(key).cloned())
+        }
+        fn set(&self, key: &str, bytes: Vec<u8>) {
+            MAP.with(|m| m.borrow_mut().insert(key.to_string(), bytes));
+        }
+        fn now_ns(&self) -> u64 {
+            NOW.with(|n| n.get())
+        }
+    }
+
+    pub fn set_now(ns: u64) {
+        NOW.with(|n| n.set(ns));
+    }
+}

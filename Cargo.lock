@@ -714,6 +714,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ic-custody"
+version = "0.1.0"
+dependencies = [
+ "candid",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ic-dev-kit-rs"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -748,6 +757,7 @@ dependencies = [
  "hex",
  "ic-cdk",
  "ic-cdk-timers",
+ "ic-custody",
  "ic-dev-kit-rs",
  "ic-git-common",
  "ic-git-compiler",

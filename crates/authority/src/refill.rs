@@ -30,8 +30,8 @@
 //!
 //! Every amount is an integer in wei.
 
-use crate::ledger::Account;
 use candid::{CandidType, Nat, Principal};
+use ic_custody::icrc::{Account, ApproveArgs, ApproveError};
 use ic_dev_kit_rs::intercanister;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
@@ -398,7 +398,7 @@ pub fn arm_timer() {}
 // --- the calls -------------------------------------------------------------------
 
 async fn balance_of(ledger: Principal) -> Result<u128, String> {
-    let n: Nat = intercanister::call(ledger, "icrc1_balance_of", (Account { owner: ic_cdk::api::canister_self(), subaccount: None },)).await?;
+    let n: Nat = intercanister::call(ledger, "icrc1_balance_of", (Account::of(ic_cdk::api::canister_self()),)).await?;
     u128::try_from(n.0).map_err(|_| "a ledger balance past u128".to_string())
 }
 
@@ -411,31 +411,6 @@ async fn minimum_of(minter: Principal) -> Result<u128, String> {
     let info: MinterInfo = intercanister::call(minter, "get_minter_info", ()).await?;
     let n = info.minimum_withdrawal_amount.ok_or("the minter names no minimum withdrawal")?;
     u128::try_from(n.0).map_err(|_| "a minimum past u128".to_string())
-}
-
-#[derive(CandidType)]
-struct ApproveArgs {
-    from_subaccount: Option<Vec<u8>>,
-    spender: Account,
-    amount: Nat,
-    expected_allowance: Option<Nat>,
-    expires_at: Option<u64>,
-    fee: Option<Nat>,
-    memo: Option<Vec<u8>>,
-    created_at_time: Option<u64>,
-}
-
-#[derive(CandidType, Deserialize, Debug)]
-enum ApproveError {
-    BadFee { expected_fee: Nat },
-    InsufficientFunds { balance: Nat },
-    AllowanceChanged { current_allowance: Nat },
-    Expired { ledger_time: u64 },
-    TooOld,
-    CreatedInFuture { ledger_time: u64 },
-    Duplicate { duplicate_of: Nat },
-    TemporarilyUnavailable,
-    GenericError { error_code: Nat, message: String },
 }
 
 enum Approved {
@@ -453,7 +428,7 @@ async fn approve(ledger: Principal, minter: Principal, amount: u128, fee: u128) 
         "icrc2_approve",
         (ApproveArgs {
             from_subaccount: None,
-            spender: Account { owner: minter, subaccount: None },
+            spender: Account::of(minter),
             amount: Nat::from(amount),
             expected_allowance: None,
             expires_at: None,
@@ -558,7 +533,7 @@ async fn withdrawals(minter: Principal) -> Result<Vec<Seen>, String> {
     let list: Vec<WithdrawalDetail> = intercanister::call(
         minter,
         "withdrawal_status",
-        (WithdrawalSearchParameter::BySenderAccount(Account { owner: ic_cdk::api::canister_self(), subaccount: None }),),
+        (WithdrawalSearchParameter::BySenderAccount(Account::of(ic_cdk::api::canister_self())),),
     )
     .await?;
     Ok(list.into_iter().map(seen_of).collect())

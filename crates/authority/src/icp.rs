@@ -44,28 +44,25 @@
 //!   the ICP was the CMC's, the cycles came, and there was no entry left
 //!   to credit them to.
 //!
-//! The candid below is hand-mirrored from the ICP ledger and the CMC, the
-//! same way ledger.rs mirrors the cycles ledger.
+//! The ICP ledger's and the CMC's interfaces, and what their replies say,
+//! are ic_custody's (`icrc`, `cmc`, `outcome`).
 
-use crate::ledger::{Account, TransferFromArgs, TransferFromError};
 use crate::tenancy;
 use candid::{CandidType, Nat, Principal};
+use ic_custody::cmc::{classify_notify, top_up_subaccount, NotifyTopUpArg, Notified, TOP_UP_MEMO};
+use ic_custody::icrc::{Account, TransferFromArgs};
+use ic_custody::outcome::{classify_transfer_from, Moved};
 use ic_dev_kit_rs::intercanister;
 use serde::{Deserialize, Serialize};
 
 /// Mainnet ICP ledger and cycles minting canister (the same ids an NNS
 /// install gives a local replica). Overridable through META.
-pub const ICP_LEDGER: &str = "ryjl3-tyaaa-aaaaa-aaaba-cai";
-pub const CMC: &str = "rkp4c-7iaaa-aaaaa-aaaca-cai";
+pub use ic_custody::cmc::{CMC, ICP_LEDGER};
 /// The ICP ledger's transfer fee, in e8s.
 pub const ICP_FEE: u64 = 10_000;
 /// Smallest deposit, in e8s (0.01 ICP): far above the fee, which the CMC
 /// takes again if it has to refund.
 pub const MIN_DEPOSIT: u64 = 1_000_000;
-/// The memo the CMC requires on a top-up transfer: "TPUP", as the ICP
-/// ledger's u64 memo in little-endian bytes (what an ICRC-1/2 transfer
-/// carries in its memo field).
-pub const TOP_UP_MEMO: u64 = 0x5055_5054;
 
 const IDS_KEY: &str = "tenancy:icp_ids";
 const PENDING_KEY: &str = "tenancy:icp_pending";
@@ -92,33 +89,6 @@ pub fn set_ids(ledger: Principal, cmc: Principal) {
             cmc: cmc.to_text(),
         },
     );
-}
-
-/// The CMC subaccount for topping up `canister`: the principal's length,
-/// then its bytes, zero-padded to 32 (the CMC's principal_to_subaccount).
-pub fn top_up_subaccount(canister: &Principal) -> Vec<u8> {
-    let bytes = canister.as_slice();
-    let mut sub = vec![0u8; 32];
-    sub[0] = bytes.len() as u8;
-    sub[1..=bytes.len()].copy_from_slice(bytes);
-    sub
-}
-
-// --- CMC ---------------------------------------------------------------------
-
-#[derive(CandidType)]
-struct NotifyTopUpArg {
-    block_index: u64,
-    canister_id: Principal,
-}
-
-#[derive(CandidType, Deserialize, Debug)]
-enum NotifyError {
-    Refunded { reason: String, block_index: Option<u64> },
-    Processing,
-    TransactionTooOld(u64),
-    InvalidTransaction(String),
-    Other { error_code: u64, error_message: String },
 }
 
 // --- deposits in flight -------------------------------------------------------
@@ -261,60 +231,6 @@ fn fail(id: u64, error: &str) {
 
 // --- outcomes ------------------------------------------------------------------
 
-/// What an `icrc2_transfer_from` to the CMC came to.
-#[derive(Debug, PartialEq)]
-enum Transfer {
-    /// It happened (now or, for a replay, before) at this block.
-    Block(u64),
-    /// Definitely refused: nothing moved.
-    Refused(String),
-    /// The reply was lost or undecodable: replay it.
-    Unknown(String),
-    /// A replay past the ledger's dedup window: whether the first attempt
-    /// happened can no longer be told from here.
-    Lost(String),
-}
-
-fn classify_transfer(reply: Result<Result<Nat, TransferFromError>, String>) -> Transfer {
-    let block = |n: Nat| match u64::try_from(n.0) {
-        Ok(b) => Transfer::Block(b),
-        Err(_) => Transfer::Unknown("ledger block index out of range".into()),
-    };
-    match reply {
-        Ok(Ok(n)) => block(n),
-        Ok(Err(TransferFromError::Duplicate { duplicate_of })) => block(duplicate_of),
-        Ok(Err(TransferFromError::TooOld)) => Transfer::Lost("the transfer is too old to replay on the ICP ledger".into()),
-        Ok(Err(e)) => Transfer::Refused(format!("ICP ledger transfer_from: {e:?}")),
-        Err(e) => Transfer::Unknown(format!("ICP ledger transfer_from call: {e}")),
-    }
-}
-
-/// What a `notify_top_up` came to.
-#[derive(Debug, PartialEq)]
-enum Notified {
-    Cycles(u64),
-    Refunded(String),
-    /// Worth retrying: Processing, a transient or unknown error.
-    Retry(String),
-    /// No retry can succeed.
-    Permanent(String),
-}
-
-fn classify_notify(reply: Result<Result<Nat, NotifyError>, String>) -> Notified {
-    match reply {
-        Ok(Ok(n)) => match u64::try_from(n.0) {
-            Ok(c) => Notified::Cycles(c),
-            Err(_) => Notified::Retry("notify_top_up: cycles amount out of range".into()),
-        },
-        Ok(Err(NotifyError::Refunded { reason, .. })) => Notified::Refunded(reason),
-        Ok(Err(e @ (NotifyError::TransactionTooOld(_) | NotifyError::InvalidTransaction(_)))) => {
-            Notified::Permanent(format!("notify_top_up: {e:?}"))
-        }
-        Ok(Err(e)) => Notified::Retry(format!("notify_top_up: {e:?}")),
-        Err(e) => Notified::Retry(format!("notify_top_up call: {e}")),
-    }
-}
-
 /// Settle deposit `id` on its notify outcome. Returns the depositor's new
 /// balance when credited -- now, or already by a concurrent finish.
 fn settle(id: u64, outcome: Notified) -> Result<u64, String> {
@@ -347,17 +263,14 @@ fn settle(id: u64, outcome: Notified) -> Result<u64, String> {
 
 // --- the calls -------------------------------------------------------------------
 
-async fn transfer(p: &PendingIcpDeposit) -> Transfer {
+async fn transfer(p: &PendingIcpDeposit) -> Moved {
     let me = ic_cdk::api::canister_self();
-    let reply: Result<Result<Nat, TransferFromError>, String> = intercanister::call(
+    let reply = intercanister::call(
         p.ledger,
         "icrc2_transfer_from",
         (TransferFromArgs {
             spender_subaccount: None,
-            from: Account {
-                owner: p.who,
-                subaccount: None,
-            },
+            from: Account::of(p.who),
             to: Account {
                 owner: p.cmc,
                 subaccount: Some(top_up_subaccount(&me)),
@@ -370,11 +283,11 @@ async fn transfer(p: &PendingIcpDeposit) -> Transfer {
         },),
     )
     .await;
-    classify_transfer(reply)
+    classify_transfer_from(reply, "ICP ledger")
 }
 
 async fn notify(cmc: Principal, block: u64) -> Notified {
-    let reply: Result<Result<Nat, NotifyError>, String> = intercanister::call(
+    let reply = intercanister::call(
         cmc,
         "notify_top_up",
         (NotifyTopUpArg {
@@ -424,24 +337,31 @@ async fn advance(id: u64) -> Result<u64, String> {
     let block = match p.block_index {
         Some(b) => b,
         None => match transfer(&p).await {
-            Transfer::Block(b) => {
-                update_pending(id, |p| {
-                    p.block_index = Some(b);
-                    p.last_error = None;
-                });
-                b
-            }
-            Transfer::Refused(e) => {
+            Moved::Block(n) => match u64::try_from(n.0) {
+                Ok(b) => {
+                    update_pending(id, |p| {
+                        p.block_index = Some(b);
+                        p.last_error = None;
+                    });
+                    b
+                }
+                Err(_) => {
+                    let e = "ledger block index out of range";
+                    update_pending(id, |p| p.last_error = Some(e.into()));
+                    return Err(format!("{e}; the transfer's outcome is unknown, finish_icp_deposit({id}) replays it safely"));
+                }
+            },
+            Moved::Refused(e) => {
                 take_pending(id);
                 return Err(e);
             }
-            Transfer::Unknown(e) => {
+            Moved::Unknown(e) => {
                 update_pending(id, |p| p.last_error = Some(e.clone()));
                 return Err(format!(
                     "{e}; the transfer's outcome is unknown, finish_icp_deposit({id}) replays it safely"
                 ));
             }
-            Transfer::Lost(e) => {
+            Moved::Lost(e) => {
                 fail(id, &e);
                 return Err(format!("{e}; recorded in failed_icp_deposits for the operator"));
             }
@@ -510,31 +430,6 @@ mod tests {
         add_pending(PendingIcpDeposit { id, block_index: block, who, e8s: MIN_DEPOSIT, at_ns: 0, last_error: None, ledger, cmc });
     }
 
-    #[test]
-    fn the_top_up_subaccount_and_memo_match_the_cmc() {
-        // umobs-yiaaa-aaaab-agyrq-cai: 10 bytes, length first, zero padded.
-        let c = Principal::from_text("umobs-yiaaa-aaaab-agyrq-cai").unwrap();
-        let sub = top_up_subaccount(&c);
-        assert_eq!(sub.len(), 32);
-        assert_eq!(sub[0] as usize, c.as_slice().len());
-        assert_eq!(&sub[1..=c.as_slice().len()], c.as_slice());
-        assert!(sub[1 + c.as_slice().len()..].iter().all(|b| *b == 0));
-        // "TPUP" as the ledger's u64 memo, 1347768404.
-        assert_eq!(TOP_UP_MEMO, 1_347_768_404);
-        assert_eq!(&TOP_UP_MEMO.to_le_bytes()[..4], b"TPUP");
-    }
-
-    /// The defaults are the NNS canisters: the ICP ledger is NNS canister 2
-    /// and the CMC canister 4 (subnet-local ids 0x..02 and 0x..04, class
-    /// 0x0101). Pinned by bytes, because a typo in the text form either
-    /// fails to parse (and traps every deposit) or names another canister.
-    #[test]
-    fn the_default_ids_are_the_nns_ledger_and_cmc() {
-        let nns = |n: u8| Principal::from_slice(&[0, 0, 0, 0, 0, 0, 0, n, 1, 1]);
-        assert_eq!(Principal::from_text(ICP_LEDGER).unwrap(), nns(2));
-        assert_eq!(Principal::from_text(CMC).unwrap(), nns(4));
-    }
-
     /// A deposit keeps the ledger and CMC it started with, and so does its
     /// failure record, whatever set_icp_ledgers says later.
     #[test]
@@ -558,35 +453,6 @@ mod tests {
         assert_eq!((a, b), (1_000, 1_001));
         crate::clock::set_test_now(5_000);
         assert_eq!(next_id(), 5_000);
-    }
-
-    #[test]
-    fn transfer_outcomes_are_told_apart() {
-        let n = |x: u64| Nat::from(x);
-        assert_eq!(classify_transfer(Ok(Ok(n(5)))), Transfer::Block(5));
-        // A replay of a transfer that happened returns its block.
-        assert_eq!(classify_transfer(Ok(Err(TransferFromError::Duplicate { duplicate_of: n(5) }))), Transfer::Block(5));
-        assert!(matches!(classify_transfer(Ok(Err(TransferFromError::InsufficientAllowance { allowance: n(0) }))), Transfer::Refused(_)));
-        assert!(matches!(classify_transfer(Ok(Err(TransferFromError::TemporarilyUnavailable))), Transfer::Refused(_)));
-        assert!(matches!(classify_transfer(Ok(Err(TransferFromError::TooOld))), Transfer::Lost(_)));
-        assert!(matches!(classify_transfer(Err("decode failed".into())), Transfer::Unknown(_)));
-    }
-
-    #[test]
-    fn notify_outcomes_are_told_apart() {
-        assert_eq!(classify_notify(Ok(Ok(Nat::from(9u64)))), Notified::Cycles(9));
-        assert!(matches!(classify_notify(Ok(Err(NotifyError::Processing))), Notified::Retry(_)));
-        assert!(matches!(
-            classify_notify(Ok(Err(NotifyError::Other { error_code: 1, error_message: "x".into() }))),
-            Notified::Retry(_)
-        ));
-        assert!(matches!(classify_notify(Ok(Err(NotifyError::TransactionTooOld(3)))), Notified::Permanent(_)));
-        assert!(matches!(classify_notify(Ok(Err(NotifyError::InvalidTransaction("bad".into())))), Notified::Permanent(_)));
-        assert!(matches!(
-            classify_notify(Ok(Err(NotifyError::Refunded { reason: "r".into(), block_index: None }))),
-            Notified::Refunded(_)
-        ));
-        assert!(matches!(classify_notify(Err("call failed".into())), Notified::Retry(_)));
     }
 
     #[test]
