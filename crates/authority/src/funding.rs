@@ -80,8 +80,10 @@ thread_local! {
 struct Tick;
 
 impl Tick {
+    /// The guard is made only once the tick is taken: one made for a
+    /// refused tick would, on its drop, end the tick that holds it.
     fn begin() -> Option<Tick> {
-        IN_FLIGHT.with(|f| (!f.replace(true)).then_some(Tick))
+        IN_FLIGHT.with(|f| (!f.replace(true)).then(|| Tick))
     }
 }
 
@@ -343,6 +345,11 @@ mod tests {
         let first = Tick::begin().expect("no tick in flight");
         assert_eq!(block_on(top_up(balance_of, 10 * T, deposit)), Ok(0));
         assert_eq!(pool(), T, "the pool is the first tick's to spend");
+        // A refused tick takes nothing from the one in flight: the next is
+        // refused too, for as long as the first is between its asks.
+        assert_eq!(block_on(top_up(balance_of, 10 * T, deposit)), Ok(0), "a refusal ended the tick it was refused by");
+        assert_eq!(pool(), T);
+        assert!(IN_FLIGHT.with(|f| f.get()), "the first tick still holds");
         drop(first);
         assert_eq!(block_on(top_up(balance_of, 10 * T, deposit)), Ok(T), "the floor's worth, once the first is over");
 
