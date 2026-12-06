@@ -256,13 +256,15 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
                 // As the git side will keep them: lowercase, no trailing dot.
                 let at = domains
                     .iter()
-                    .map(|d| format!("https://{}/", d.trim().trim_end_matches('.').to_ascii_lowercase()))
+                    .map(|d| format!("https://{}/", ic_git_types::domains::normalize(d)))
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!(
-                    "Serve the website of \"{repo}\" at {at}, as well as at /site/{repo}/. A domain reaches \
-                     it only once its DNS names this canister and the Internet Computer's boundary nodes \
-                     have registered it. {FEE}"
+                    "Serve the website of \"{repo}\" at {at}, as well as at /site/{repo}/. Each domain the \
+                     site does not have yet needs a DNS TXT record at _ic-git.<domain> that reads \
+                     \"{repo}\", which this canister looks up, and whose lookups are charged to the \
+                     owner's ic-git balance too. A domain reaches it only once its DNS names this \
+                     canister and the Internet Computer's boundary nodes have registered it. {FEE}"
                 )
             }
         }),
@@ -389,7 +391,7 @@ mod tests {
             ("deploy_now", encode_args(("ic-vote",)).unwrap(), &["now, without a push", "newest approved commit", "NEW contract", "charged to your ic-git balance", "held from your gas balance"]),
             ("set_site", encode_args(("ic-vote", "site")).unwrap(), &["site/", "/site/ic-vote/"]),
             ("set_site", encode_args(("ic-vote", "")).unwrap(), &["repository root"]),
-            ("set_site_domains", encode_args(("ic-vote", vec!["Vote.Example.", "www.vote.example"])).unwrap(), &["https://vote.example/, https://www.vote.example/", "as well as at /site/ic-vote/", "boundary nodes"]),
+            ("set_site_domains", encode_args(("ic-vote", vec!["Vote.Example.", "www.vote.example"])).unwrap(), &["https://vote.example/, https://www.vote.example/", "as well as at /site/ic-vote/", "boundary nodes", "TXT record at _ic-git.<domain> that reads \"ic-vote\"", "lookups are charged"]),
             ("set_site_domains", encode_args(("ic-vote", Vec::<String>::new())).unwrap(), &["no domain of its own", "only at /site/ic-vote/"]),
             ("evm_registry_publish_site", encode_args(("ic-vote",)).unwrap(), &["provenance record", "EVM action fee", "to your gas balance"]),
         ];

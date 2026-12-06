@@ -144,6 +144,10 @@ impl GitSide for Git {
         ready(Ok(crate::transfer::check_unfrozen().and_then(|()| crate::site::set_domains(repo, domains))))
     }
 
+    fn site_domains<'a>(&'a self, repo: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>> {
+        ready(Ok(crate::site::get_config(repo).map(|c| c.domains)))
+    }
+
     fn check_new_repo<'a>(&'a self, name: &'a str) -> Fut<'a, Reply<Result<String, String>>> {
         ready(Ok(crate::transfer::check_unfrozen().and_then(|()| store::check_new_repo(name))))
     }

@@ -25,5 +25,9 @@
 # this, is not stabilized in 1.94.1. Revisit when the pin moves.
 #
 # Must be sourced from the source root (both callers already are).
+# A release asks the real DNS resolvers for a domain's proof: IC_GIT_DOH,
+# which names others in their place, is the local e2e's alone
+# (crates/authority/src/dns_proof.rs).
+unset IC_GIT_DOH
 RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$(pwd -P)=/build${RUSTFLAGS:+ $RUSTFLAGS}"
 export RUSTFLAGS

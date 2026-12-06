@@ -258,6 +258,14 @@ pub trait GitSide {
     /// site.
     fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>) -> Fut<'a, Reply<Result<(), String>>>;
 
+    /// The site's domains as the git side holds them, or `None` for a repo
+    /// with no site. Read-only. The authority asks before it looks up the
+    /// proof of each name a list adds (docs/TENANCY.md, "Custom domains"):
+    /// a name the site holds already keeps its place without one. The git
+    /// canister answers it with its public `get_site` query, which every
+    /// git canister has had, so the read needs no release of one.
+    fn site_domains<'a>(&'a self, repo: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>>;
+
     /// Would a repo of this name be created? Returns its label. The
     /// authority asks before it charges the creation fee.
     fn check_new_repo<'a>(&'a self, name: &'a str) -> Fut<'a, Reply<Result<String, String>>>;

@@ -1349,6 +1349,13 @@ async fn registry_publish_canister(
     own_records::ask(record, ic_git_authority::peer::canister_info).await
 }
 
+/// What the replicas compare of a DNS lookup's answer (dns_proof): the
+/// lookups prove a repo may hold the domains its site names.
+#[ic_cdk::query]
+fn dns_transform(args: ic_git_authority::dns_proof::TransformArgs) -> ic_git_authority::dns_proof::HttpRequestResult {
+    ic_git_authority::dns_proof::transform(args)
+}
+
 /// ic-git's own records whose publish has not landed (own_records): the
 /// last that each governor asked for, and why it waits. Public, as the
 /// records are.

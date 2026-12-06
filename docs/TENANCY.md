@@ -127,7 +127,7 @@ margin:
 |---|---|---|
 | create_repo | 1B cycles | on creation; also what "positive balance" means |
 | push | 100M + 5K per byte the push stores, or its read's and checks' cost if more (below) | after the pack is read and the push checked, and before it is stored (refused as `[remote rejected]`, with the reason); a push the owner's balance does not cover is not taken in at all (below) |
-| site domains | 100M (the push base) | each `set_site_domains` by the owner that the git side takes; refunded when it refuses |
+| site domains | 100M (the push base), and the DNS lookups | each `set_site_domains` by the owner that the git side takes; refunded when it refuses. The lookups of the domains a list adds (two a domain, about 92M cycles each on a 13-node subnet) are paid whatever they find |
 | storage rent | 5K per byte-year of what the repo's pushes stored | hourly timer, pro rata |
 | EVM action | 50B | each deploy or registry publish (a t-ECDSA signature plus RPC outcalls) |
 | gas markup | 1% (100 bps) | on what each EVM transaction's gas cost, from the gas balance rather than cycles (below); at most 100%; optional in `set_pricing`, null keeps the default |
@@ -949,6 +949,29 @@ repo holds a domain at a time: a second repo is refused it until the first
 gives it up, which an operator may do on any repo. A site has at most
 eight. Naming a domain does not turn serving on: `set_site` first.
 
+A domain is a site's only with its proof: a TXT record at
+`_ic-git.<domain>` whose text is the repo's name (for the repo `my-app`
+at `app.example`, `_ic-git.app.example TXT "my-app"`), which only the
+domain's owner can write. For each name a list adds, the authority looks
+the record up at two public DNS-over-HTTPS resolvers, `dns.google` and
+`cloudflare-dns.com`, through the IC's HTTPS outcalls, so every replica
+asks and the subnet agrees on the answer (crates/authority/src/
+dns_proof.rs). Both must find it: neither alone can give a domain away,
+and a record one has and the other not yet is refused, to be asked
+again a few minutes later. An operator's call is proven as an owner's
+is. A name the site holds already is not looked up again, and taking
+names off needs no proof; the record may stay, since nothing reads it
+again unless the domain is given up and named anew. One change of a
+site's domains runs at a time. Until 2026-12 a domain was the first
+repo's to name it (an audit medium): a repo could take a domain its
+owner had not named yet, keeping it from them, and where the domain's
+DNS already led to the git canister (records written before the domain
+was named, or left after it was given up) have the boundary nodes
+register it, which they do for anyone who asks, and serve its own site
+there under a certificate the IC had issued for the domain. The two
+domains held then, `ic-git.com` and `evm-test.jesse.glass`, are held
+still.
+
 The owner pays a push's base fee for each call the git side takes, as
 for a push that stores nothing: like a push, it has the git canister
 certify the site again, here at every domain, and the fee goes to the
@@ -958,14 +981,24 @@ list of more than eight is refused by both sides before anything else is
 done with it, a repeat counting, and the list the site already has is
 taken without certifying anything. Until 2026-11 the call was free and
 the list unbounded: the limit was checked last, after every site's
-config had been read once for each element.
+config had been read once for each element. The owner also pays for the
+lookups of the names a list adds, two a name at the price of an HTTPS
+outcall that reads at most 4 KiB (about 92M cycles on a 13-node subnet),
+whatever they find: the asking ends at the first name not proven, and
+the lookups not made are refunded. A name that is no domain, by the git
+side's rule, is refused before anything is charged.
 
 Reaching the canister at the domain is the IC's own custom-domain
 procedure, which the tenant drives (the boundary nodes' side is documented
 at docs.internetcomputer.org under "custom domains", and is theirs to
 change: what follows is what it was on 2026-11-18). In order:
 
-1. `set_site_domains` with the domain. That puts it in
+1. The proof, a TXT record at `_ic-git.<domain>` reading the repo's name,
+   where the domain's nameservers are (below); then, once both resolvers
+   answer it (`curl -s 'https://dns.google/resolve?name=_ic-git.<domain>&type=TXT'`,
+   and the same at `https://cloudflare-dns.com/dns-query` with
+   `-H 'accept: application/dns-json'`), `set_site_domains` with the
+   domain. That puts it in
    `GET /.well-known/ic-domains` on the canister: every domain any site
    here is served at, one per line. The boundary nodes read that file and
    refuse a domain it does not list.
@@ -992,7 +1025,7 @@ change: what follows is what it was on 2026-11-18). In order:
    `registered`; until then a TLS client is refused the name.
 
 To take a domain down: `set_site_domains` without it, remove the
-`_canister-id` and `_acme-challenge` records, and
+`_canister-id`, `_acme-challenge` and `_ic-git` records, and
 `curl -sL -X DELETE https://icp.net/custom-domains/v1/<domain>`, after
 which the status request answers 404.
 
@@ -1146,8 +1179,10 @@ is under "Custom domains"):
 
 1. `set_site_domains("ic-git", vec { "ic-git.com" })` as an operator, on
    the authority; `GET /.well-known/ic-domains` on the git canister then
-   lists it. A domain is first-come (any site's config may name it), so
-   this comes before the DNS records.
+   lists it. Done 2026-11, while a domain was still the first repo's to
+   name it; since 2026-12 an operator's call needs the proof as an
+   owner's does, the TXT record `_ic-git.ic-git.com` reading `ic-git`
+   (above, "Custom domains"), and a site keeps what it held.
 2. The three DNS records for `ic-git.com`, the `validate` request, and
    the registration.
 3. The console that signs only there is what the `ic-git` repo serves:
