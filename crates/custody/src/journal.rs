@@ -110,6 +110,16 @@ pub enum Resolution<T: Entry> {
     Failed(String),
 }
 
+/// What a refusal of a transfer's call did to its entry ([`Journal::refused`]).
+pub enum Refusal<T> {
+    /// No attempt's outcome was ever unknown, so nothing moved: the entry,
+    /// taken off the list (`None` if it was not on it). Undo what it took.
+    Dropped(Option<T>),
+    /// An earlier attempt's outcome is unknown, so the refusal does not show
+    /// that nothing moved: the entry stays pending, its error noted.
+    Kept,
+}
+
 thread_local! {
     /// The transfers an attempt is taking forward now, by journal (its
     /// pending key) and id. On the heap: an attempt does not outlive an
@@ -286,15 +296,19 @@ impl<T: Entry> Journal<T> {
 
     /// Settle transfer `id` on what its one call's reply says moved: the
     /// whole policy for a transfer that is a single ledger call. One made of
-    /// more steps uses the parts ([`Journal::refused`], `note_error`,
-    /// `fail`) for the step that moves the asset.
+    /// more steps (a transfer, then a notify) uses the parts for the step
+    /// that moves the asset: `update` on its block, [`Journal::refused`],
+    /// `note_error`, `fail`.
     pub fn resolve(&self, id: u64, moved: Moved) -> Resolution<T> {
         match moved {
             Moved::Block(_) => match self.settle(id) {
                 Some(p) => Resolution::Happened(p),
                 None => self.settled(id).map(Resolution::AlreadySettled).unwrap_or(Resolution::Missing),
             },
-            Moved::Refused(e) => self.refused(id, e),
+            Moved::Refused(e) => match self.refused(id, &e) {
+                Refusal::Dropped(p) => Resolution::Refused(p, e),
+                Refusal::Kept => Resolution::RefusedUncertain(e),
+            },
             Moved::Unknown(e) => {
                 self.note_error(id, &e, true);
                 Resolution::Unknown(e)
@@ -308,12 +322,12 @@ impl<T: Entry> Journal<T> {
 
     /// A refusal of transfer `id`'s call: nothing moved, unless an earlier
     /// attempt's outcome is unknown, in which case it stays pending.
-    pub fn refused(&self, id: u64, error: String) -> Resolution<T> {
+    pub fn refused(&self, id: u64, error: &str) -> Refusal<T> {
         if self.get(id).is_some_and(|mut p| *p.attempt().uncertain) {
-            self.note_error(id, &error, false);
-            return Resolution::RefusedUncertain(error);
+            self.note_error(id, error, false);
+            return Refusal::Kept;
         }
-        Resolution::Refused(self.take(id), error)
+        Refusal::Dropped(self.take(id))
     }
 }
 

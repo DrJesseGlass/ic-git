@@ -251,6 +251,8 @@ type PendingIcpDeposit = record {
   last_error : opt text;
   ledger : principal;
   cmc : principal;
+  uncertain : bool;
+  in_flight : bool;
 };
 type FailedIcpDeposit = record {
   id : nat64;

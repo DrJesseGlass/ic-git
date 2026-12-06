@@ -24,5 +24,5 @@ pub mod journal;
 pub mod outcome;
 
 pub use host::Host;
-pub use journal::{Attempt, Entry, Id, Journal, Keys, Resolution};
+pub use journal::{Attempt, Entry, Id, Journal, Keys, Refusal, Resolution};
 pub use outcome::Moved;
