@@ -1510,6 +1510,7 @@ mod tests {
     fn one_attempt_at_a_time_takes_a_transfer_forward() {
         let held = claim(400).unwrap();
         assert!(claim(400).unwrap_err().contains("earlier call"));
+        assert!(claim(400).is_err(), "a refused claim leaves the one that holds in place");
         drop(held);
         drop(claim(400).unwrap());
     }

@@ -289,9 +289,12 @@ impl<T: Entry> Journal<T> {
     }
 
     /// Claim transfer `id` for one attempt, or `None` while another has it.
+    /// The guard is made only once the claim is taken: one made for a
+    /// refused claim would, on its drop, release the claim of the attempt
+    /// that holds it.
     pub fn claim(&self, id: u64) -> Option<Claim> {
         let journal = self.keys.pending;
-        CLAIMS.with(|c| c.borrow_mut().insert((journal, id))).then_some(Claim { journal, id })
+        CLAIMS.with(|c| c.borrow_mut().insert((journal, id))).then(|| Claim { journal, id })
     }
 
     /// Settle transfer `id` on what its one call's reply says moved: the
@@ -480,6 +483,9 @@ mod tests {
     fn one_attempt_at_a_time_takes_a_transfer_forward() {
         let held = J.claim(60).unwrap();
         assert!(J.claim(60).is_none());
+        // A refused claim takes nothing from the one that holds: the next
+        // is refused too, for as long as the first is held.
+        assert!(J.claim(60).is_none(), "a refusal released the claim it was refused by");
         // Another transfer is not held by it.
         drop(J.claim(61).unwrap());
         drop(held);

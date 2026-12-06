@@ -480,6 +480,7 @@ mod tests {
         let first = claim(21).unwrap();
         let e = claim(21).unwrap_err();
         assert!(e.contains("is being finished by an earlier call"), "{e}");
+        assert!(claim(21).is_err(), "a refused claim leaves the one that holds in place");
         // Another deposit is not held by it.
         drop(claim(22).unwrap());
         drop(first);
