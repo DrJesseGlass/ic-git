@@ -60,6 +60,10 @@ crates/authority/       the authority: tenancy, ballots, deploys, provenance
 crates/common/, crates/types/, crates/compiler/
                         shared storage helpers, the wire types and proof
                         checker, the .wat/.lang compiler
+crates/custody/         ic-custody: the ICRC, cycles ledger and CMC
+                        interfaces, and the journal that settles a ledger
+                        transfer exactly once (gas and ICP deposits); no
+                        ic-git types, meant to be published on its own
 canisters/governor/     the governor: ic-git's only controller once handed
                         over; changes its code only by K-of-N vote
                         (docs/GOVERNOR.md; tools/governor.sh drives it)

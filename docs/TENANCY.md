@@ -515,7 +515,14 @@ it.
   that arrives while an earlier call is still waiting on the ledger or
   the CMC is refused and asked to come again: two at once could drop a
   deposit whose ICP had moved. A definite
-  transfer refusal drops the deposit (nothing moved), and a CMC refund
+  transfer refusal drops the deposit (nothing moved), but only while no
+  attempt's outcome has been unknown: after a lost reply, or an attempt
+  an upgrade cut off before its reply (each deposit's `in_flight` mark),
+  or on any finish of a deposit still waiting for its block (a refusal
+  would have dropped it), the deposit is `uncertain`, a refused replay
+  drops nothing, and only
+  the transfer's block settles it (past the dedup window it goes to
+  the operator, below). A CMC refund
   returns the ICP to the tenant less a fee, uncredited. Errors no retry
   can fix (the CMC's TransactionTooOld or InvalidTransaction, or a replay
   past the ledger's 24-hour dedup window) move it to `failed_icp_deposits`

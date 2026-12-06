@@ -36,6 +36,10 @@ base64 = "0.22"
 # trial recovery. Both build cleanly to wasm32-unknown-unknown.
 sha3 = "0.10"
 k256 = { version = "0.13", default-features = false, features = ["ecdsa", "alloc"] }
+# Ledger custody: the ICRC, cycles ledger and CMC interfaces, what a
+# ledger reply says moved, and the journal of transfers in flight (gas.rs,
+# icp.rs). Pure: it makes no calls.
+ic-custody = { path = "../custody" }
 ic-git-common = { path = "../common" }
 ic-git-compiler = { path = "../compiler" }
 ic-git-types = { path = "../types" }

@@ -10,16 +10,18 @@
 //! Failure between the two calls leaves cycles sitting in this canister's
 //! ledger account. The tenant is credited anyway -- the cycles are ours, just
 //! in the wrong place -- and the event is logged for the operator to sweep
-//! (`stranded_deposits`). The candid below is hand-mirrored from the cycles
-//! ledger's interface, the same way evm.rs mirrors the EVM RPC canister.
+//! (`stranded_deposits`). The ledger's interface is ic_custody's
+//! (`icrc`, `cycles_ledger`).
 
 use crate::tenancy;
 use candid::{CandidType, Nat, Principal};
+use ic_custody::cycles_ledger::{WithdrawArgs, WithdrawError};
+use ic_custody::icrc::{Account, TransferFromArgs, TransferFromError};
 use ic_dev_kit_rs::intercanister;
 use serde::{Deserialize, Serialize};
 
 /// Mainnet cycles ledger. Overridable through META for local testing.
-pub const CYCLES_LEDGER: &str = "um5iw-rqaaa-aaaaq-qaaba-cai";
+pub use ic_custody::cycles_ledger::CYCLES_LEDGER;
 /// The ledger's transfer/withdraw fee.
 pub const LEDGER_FEE: u64 = 100_000_000;
 const LEDGER_KEY: &str = "tenancy:cycles_ledger";
@@ -33,74 +35,6 @@ pub fn ledger_id() -> Principal {
 
 pub fn set_ledger_id(p: Principal) {
     crate::kv::set_json(LEDGER_KEY, &p.to_text());
-}
-
-#[derive(CandidType, Deserialize, Clone)]
-pub struct Account {
-    pub owner: Principal,
-    pub subaccount: Option<Vec<u8>>,
-}
-
-/// ICRC-2 `icrc2_transfer_from` arguments; icp.rs uses them on the ICP
-/// ledger too.
-#[derive(CandidType)]
-pub(crate) struct TransferFromArgs {
-    pub spender_subaccount: Option<Vec<u8>>,
-    pub from: Account,
-    pub to: Account,
-    pub amount: Nat,
-    pub fee: Option<Nat>,
-    pub memo: Option<Vec<u8>>,
-    pub created_at_time: Option<u64>,
-}
-
-#[derive(CandidType, Deserialize, Debug)]
-pub(crate) enum TransferFromError {
-    BadFee { expected_fee: Nat },
-    BadBurn { min_burn_amount: Nat },
-    InsufficientFunds { balance: Nat },
-    InsufficientAllowance { allowance: Nat },
-    TooOld,
-    CreatedInFuture { ledger_time: u64 },
-    Duplicate { duplicate_of: Nat },
-    TemporarilyUnavailable,
-    GenericError { error_code: Nat, message: String },
-}
-
-#[derive(CandidType)]
-struct WithdrawArgs {
-    amount: Nat,
-    from_subaccount: Option<Vec<u8>>,
-    to: Principal,
-    created_at_time: Option<u64>,
-}
-
-#[derive(CandidType, Deserialize, Debug)]
-enum LedgerRejectionCode {
-    NoError,
-    SysFatal,
-    SysTransient,
-    DestinationInvalid,
-    CanisterReject,
-    CanisterError,
-    Unknown,
-}
-
-#[derive(CandidType, Deserialize, Debug)]
-enum WithdrawError {
-    BadFee { expected_fee: Nat },
-    InsufficientFunds { balance: Nat },
-    TooOld,
-    CreatedInFuture { ledger_time: u64 },
-    TemporarilyUnavailable,
-    Duplicate { duplicate_of: Nat },
-    FailedToWithdraw {
-        fee_block: Option<Nat>,
-        rejection_code: LedgerRejectionCode,
-        rejection_reason: String,
-    },
-    GenericError { error_code: Nat, message: String },
-    InvalidReceiver { receiver: Principal },
 }
 
 /// A deposit whose cycles reached this canister's ledger account but could
@@ -139,14 +73,8 @@ pub async fn deposit_from_cycles_ledger(who: Principal, amount: u64) -> Result<u
         "icrc2_transfer_from",
         (TransferFromArgs {
             spender_subaccount: None,
-            from: Account {
-                owner: who,
-                subaccount: None,
-            },
-            to: Account {
-                owner: me,
-                subaccount: None,
-            },
+            from: Account::of(who),
+            to: Account::of(me),
             amount: Nat::from(amount),
             fee: None,
             memo: None,

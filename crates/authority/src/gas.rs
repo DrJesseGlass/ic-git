@@ -34,27 +34,28 @@
 //!   is read from the ledger and named in the transfer, so a fee that has
 //!   changed in between is refused by the ledger rather than paid.
 //!
-//! Every transfer is recorded as pending before anything moves, under an
-//! id that is also its `created_at_time`, as icp.rs does it: the ledger
-//! answers a replay within its dedup window with the first transfer's
-//! block (`Duplicate`), so an outcome that is unknown is replayed safely
-//! by `finish_gas_transfer(id)`. A refusal drops the entry (and, for a
+//! Every transfer goes through a journal (`ic_custody::journal`, which has
+//! the reasons): recorded as pending before anything moves, under an id
+//! that is also its `created_at_time`, so the ledger answers a replay
+//! within its dedup window with the first transfer's block (`Duplicate`),
+//! and an outcome that is unknown is replayed safely by
+//! `finish_gas_transfer(id)`. A refusal drops the entry (and, for a
 //! withdrawal, gives the amount back), but only while no attempt has had
 //! an unknown outcome: after one, the first transfer may have happened,
 //! and a refused replay (the ledger unavailable, say) does not show it
-//! did not, so the entry stays pending until a replay finds its block.
-//! Where icp.rs drops a deposit on any refusal, this does not, because a
-//! withdrawal given back after it was paid would pay a tenant twice. An
+//! did not, so the entry stays pending until a replay finds its block;
+//! a withdrawal given back after it was paid would pay a tenant twice. An
 //! attempt cut off between its call and its reply (an upgrade drops the
 //! reply, since the governor does not stop the canister to install) leaves
 //! a stable `in_flight` mark, and the next attempt treats that like an
-//! unknown outcome. A
-//! replay past the window moves it to `failed_gas_transfers` for the
-//! operators. One attempt at a time takes a transfer forward, for the
-//! reason icp.rs gives (#186).
+//! unknown outcome. A replay past the window moves it to
+//! `failed_gas_transfers` for the operators. One attempt at a time takes
+//! a transfer forward (#186).
 
-use crate::ledger::{Account, TransferFromArgs, TransferFromError};
 use candid::{CandidType, Nat, Principal};
+use ic_custody::icrc::{Account, TransferArg, TransferFromArgs};
+use ic_custody::journal::{Attempt, Claim, Entry, Id, Journal, Keys, Resolution};
+use ic_custody::outcome::{classify_transfer, classify_transfer_from, Moved};
 use ic_dev_kit_rs::intercanister;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -735,19 +736,70 @@ pub struct FailedGasTransfer {
     pub at_ns: u64,
 }
 
+/// A settled transfer, remembered to answer a late finish.
 #[derive(Serialize, Deserialize, Clone)]
-struct Settled {
+pub struct Settled {
     id: u64,
     who: Principal,
     ledger: Principal,
 }
 
+impl Id for PendingGasTransfer {
+    fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Id for FailedGasTransfer {
+    fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Id for Settled {
+    fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Entry for PendingGasTransfer {
+    type Settled = Settled;
+    type Failed = FailedGasTransfer;
+
+    fn attempt(&mut self) -> Attempt<'_> {
+        Attempt { last_error: &mut self.last_error, uncertain: &mut self.uncertain, in_flight: &mut self.in_flight }
+    }
+
+    fn settled(&self) -> Settled {
+        Settled { id: self.id, who: self.who, ledger: self.ledger }
+    }
+
+    fn failed(&self, error: &str, at_ns: u64) -> FailedGasTransfer {
+        FailedGasTransfer {
+            id: self.id,
+            direction: self.direction,
+            who: self.who,
+            amount: self.amount,
+            ledger: self.ledger,
+            error: error.to_string(),
+            at_ns,
+        }
+    }
+}
+
+/// The transfers in flight, under the META keys they have always had.
+const JOURNAL: Journal<PendingGasTransfer> = Journal::new(
+    &crate::Meta,
+    Keys { pending: PENDING_KEY, failed: FAILED_KEY, settled: SETTLED_KEY, last_id: LAST_ID_KEY },
+    SETTLED_KEEP,
+);
+
 pub fn pending() -> Vec<PendingGasTransfer> {
-    crate::kv::get_json(PENDING_KEY).unwrap_or_default()
+    JOURNAL.pending()
 }
 
 pub fn failed() -> Vec<FailedGasTransfer> {
-    crate::kv::get_json(FAILED_KEY).unwrap_or_default()
+    JOURNAL.failed()
 }
 
 thread_local! {
@@ -809,97 +861,10 @@ fn not_while_reading() -> Result<(), String> {
     Ok(())
 }
 
-fn save_pending(all: &[PendingGasTransfer]) {
-    crate::kv::set_json(PENDING_KEY, &all);
-}
-
-/// A fresh id: now in ns, bumped past the last one, so two transfers never
-/// share a `created_at_time` (the ledger would take the second for a
-/// replay of the first).
-fn next_id() -> u64 {
-    let last = crate::kv::get_json::<u64>(LAST_ID_KEY).unwrap_or(0);
-    let id = crate::clock::now_ns().max(last.saturating_add(1));
-    crate::kv::set_json(LAST_ID_KEY, &id);
-    id
-}
-
-fn add_pending(p: PendingGasTransfer) {
-    let mut all = pending();
-    all.retain(|x| x.id != p.id);
-    all.push(p);
-    save_pending(&all);
-}
-
-fn get_pending(id: u64) -> Option<PendingGasTransfer> {
-    pending().into_iter().find(|p| p.id == id)
-}
-
-/// Record a reply that leaves transfer `id` pending: its error, whether it
-/// leaves the outcome unknown, and that no attempt is out any more.
-fn note_error(id: u64, e: &str, uncertain: bool) {
-    let mut all = pending();
-    if let Some(p) = all.iter_mut().find(|p| p.id == id) {
-        p.last_error = Some(e.to_string());
-        p.uncertain |= uncertain;
-        p.in_flight = false;
-        save_pending(&all);
-    }
-}
-
-/// Start an attempt on transfer `id`: if an earlier one sent its call and
-/// never handled the reply, the transfer may have happened, so it is
-/// uncertain from here on; then mark this attempt out, before its call.
+/// Start an attempt on transfer `id`, before its ledger call: one whose
+/// earlier attempt never handled its reply is uncertain from here on.
 fn begin_attempt(id: u64) -> Result<PendingGasTransfer, String> {
-    let mut all = pending();
-    let p = all.iter_mut().find(|p| p.id == id).ok_or_else(|| format!("no pending gas transfer {id}"))?;
-    if p.in_flight {
-        p.uncertain = true;
-        p.last_error = Some("an earlier attempt's reply was never handled (an upgrade or a trap came between)".into());
-    }
-    p.in_flight = true;
-    let out = p.clone();
-    save_pending(&all);
-    Ok(out)
-}
-
-/// Remove and return pending transfer `id`: the one step that hands a
-/// transfer to exactly one settlement.
-fn take_pending(id: u64) -> Option<PendingGasTransfer> {
-    let mut all = pending();
-    let i = all.iter().position(|p| p.id == id)?;
-    let p = all.remove(i);
-    save_pending(&all);
-    Some(p)
-}
-
-fn record_settled(id: u64, who: Principal, ledger: Principal) {
-    let mut all: Vec<Settled> = crate::kv::get_json(SETTLED_KEY).unwrap_or_default();
-    all.push(Settled { id, who, ledger });
-    if all.len() > SETTLED_KEEP {
-        let drop = all.len() - SETTLED_KEEP;
-        all.drain(0..drop);
-    }
-    crate::kv::set_json(SETTLED_KEY, &all);
-}
-
-fn settled(id: u64) -> Option<Settled> {
-    crate::kv::get_json::<Vec<Settled>>(SETTLED_KEY).unwrap_or_default().into_iter().find(|s| s.id == id)
-}
-
-fn fail(id: u64, error: &str) {
-    if let Some(p) = take_pending(id) {
-        let mut all = failed();
-        all.push(FailedGasTransfer {
-            id,
-            direction: p.direction,
-            who: p.who,
-            amount: p.amount,
-            ledger: p.ledger,
-            error: error.to_string(),
-            at_ns: crate::clock::now_ns(),
-        });
-        crate::kv::set_json(FAILED_KEY, &all);
-    }
+    JOURNAL.begin_attempt(id).ok_or_else(|| format!("no pending gas transfer {id}"))
 }
 
 /// Settle failed transfer `id` (operators), once its ledger shows whether
@@ -910,10 +875,7 @@ fn fail(id: u64, error: &str) {
 /// Either way it is settled from then on, so `finish_gas_transfer(id)`
 /// reports the balance. Returns the account it is for.
 pub fn resolve_failed(id: u64, happened: bool) -> Result<GasAccount, String> {
-    let mut all = failed();
-    let i = all.iter().position(|f| f.id == id).ok_or_else(|| format!("no failed gas transfer {id}"))?;
-    let f = all.remove(i);
-    crate::kv::set_json(FAILED_KEY, &all);
+    let f = JOURNAL.take_failed(id).ok_or_else(|| format!("no failed gas transfer {id}"))?;
     match (f.direction, happened) {
         (GasDirection::Deposit, true) => {
             credit(&f.ledger, &f.who, f.amount);
@@ -921,108 +883,37 @@ pub fn resolve_failed(id: u64, happened: bool) -> Result<GasAccount, String> {
         (GasDirection::Withdrawal, false) => undo_withdrawal(&f.ledger, &f.who, f.amount),
         _ => {}
     }
-    record_settled(f.id, f.who, f.ledger);
+    JOURNAL.record_settled(Settled { id: f.id, who: f.who, ledger: f.ledger });
     Ok(account_on(&f.ledger, &f.who))
 }
 
 // --- outcomes -------------------------------------------------------------------------
 
-/// What a transfer on the ledger came to.
-#[derive(Debug, PartialEq)]
-enum Moved {
-    /// It happened (now or, for a replay, before) at this block.
-    Block,
-    /// Definitely refused: nothing moved.
-    Refused(String),
-    /// The reply was lost or undecodable: replay it.
-    Unknown(String),
-    /// A replay past the ledger's dedup window: whether the first attempt
-    /// happened can no longer be told from here.
-    Lost(String),
-}
-
-/// The errors `icrc1_transfer` and `icrc2_transfer_from` share, and the
-/// one only the second has.
-fn classify<E: std::fmt::Debug>(reply: Result<Result<Nat, E>, String>, what: &str, is_duplicate: impl Fn(&E) -> bool, is_too_old: impl Fn(&E) -> bool) -> Moved {
-    match reply {
-        Ok(Ok(_)) => Moved::Block,
-        Ok(Err(e)) if is_duplicate(&e) => Moved::Block,
-        Ok(Err(e)) if is_too_old(&e) => Moved::Lost(format!("the {what} is too old to replay on the ledger")),
-        Ok(Err(e)) => Moved::Refused(format!("ledger {what}: {e:?}")),
-        Err(e) => Moved::Unknown(format!("ledger {what} call: {e}")),
-    }
-}
-
-fn classify_pull(reply: Result<Result<Nat, TransferFromError>, String>) -> Moved {
-    classify(reply, "transfer_from", |e| matches!(e, TransferFromError::Duplicate { .. }), |e| matches!(e, TransferFromError::TooOld))
-}
-
-#[derive(CandidType)]
-struct TransferArgs {
-    from_subaccount: Option<Vec<u8>>,
-    to: Account,
-    amount: Nat,
-    fee: Option<Nat>,
-    memo: Option<Vec<u8>>,
-    created_at_time: Option<u64>,
-}
-
-#[derive(CandidType, Deserialize, Debug)]
-enum TransferError {
-    BadFee { expected_fee: Nat },
-    BadBurn { min_burn_amount: Nat },
-    InsufficientFunds { balance: Nat },
-    TooOld,
-    CreatedInFuture { ledger_time: u64 },
-    TemporarilyUnavailable,
-    Duplicate { duplicate_of: Nat },
-    GenericError { error_code: Nat, message: String },
-}
-
-fn classify_send(reply: Result<Result<Nat, TransferError>, String>) -> Moved {
-    classify(reply, "transfer", |e| matches!(e, TransferError::Duplicate { .. }), |e| matches!(e, TransferError::TooOld))
-}
-
 /// Settle transfer `id` on its outcome; returns the balance it leaves.
 fn settle(id: u64, moved: Moved) -> Result<u128, String> {
-    match moved {
-        Moved::Block => match take_pending(id) {
-            Some(p) => {
-                record_settled(p.id, p.who, p.ledger);
-                Ok(match p.direction {
-                    GasDirection::Deposit => credit(&p.ledger, &p.who, p.amount).available,
-                    GasDirection::Withdrawal => {
-                        count_withdrawn(&p.ledger, p.amount);
-                        account_on(&p.ledger, &p.who).available
-                    }
-                })
+    match JOURNAL.resolve(id, moved) {
+        Resolution::Happened(p) => Ok(match p.direction {
+            GasDirection::Deposit => credit(&p.ledger, &p.who, p.amount).available,
+            GasDirection::Withdrawal => {
+                count_withdrawn(&p.ledger, p.amount);
+                account_on(&p.ledger, &p.who).available
             }
-            None => settled(id).map(|s| account_on(&s.ledger, &s.who).available).ok_or_else(|| format!("no pending gas transfer {id}")),
-        },
-        Moved::Refused(e) if get_pending(id).is_some_and(|p| p.uncertain) => {
-            note_error(id, &e, false);
-            Err(format!(
-                "{e}; an earlier attempt's outcome is unknown, so this refusal does not show that \
-                 nothing moved. It stays pending: finish_gas_transfer({id}) again, and past the \
-                 ledger's dedup window it goes to the operators"
-            ))
-        }
-        Moved::Refused(e) => {
-            if let Some(p) = take_pending(id) {
-                if p.direction == GasDirection::Withdrawal {
-                    undo_withdrawal(&p.ledger, &p.who, p.amount);
-                }
+        }),
+        Resolution::AlreadySettled(s) => Ok(account_on(&s.ledger, &s.who).available),
+        Resolution::Missing => Err(format!("no pending gas transfer {id}")),
+        Resolution::RefusedUncertain(e) => Err(format!(
+            "{e}; an earlier attempt's outcome is unknown, so this refusal does not show that \
+             nothing moved. It stays pending: finish_gas_transfer({id}) again, and past the \
+             ledger's dedup window it goes to the operators"
+        )),
+        Resolution::Refused(p, e) => {
+            if let Some(p) = p.filter(|p| p.direction == GasDirection::Withdrawal) {
+                undo_withdrawal(&p.ledger, &p.who, p.amount);
             }
             Err(e)
         }
-        Moved::Unknown(e) => {
-            note_error(id, &e, true);
-            Err(format!("{e}; the transfer's outcome is unknown, finish_gas_transfer({id}) replays it safely"))
-        }
-        Moved::Lost(e) => {
-            fail(id, &e);
-            Err(format!("{e}; recorded in failed_gas_transfers for the operators"))
-        }
+        Resolution::Unknown(e) => Err(format!("{e}; the transfer's outcome is unknown, finish_gas_transfer({id}) replays it safely")),
+        Resolution::Failed(e) => Err(format!("{e}; recorded in failed_gas_transfers for the operators")),
     }
 }
 
@@ -1034,13 +925,13 @@ pub(crate) async fn fee_of(ledger: Principal) -> Result<u128, String> {
 }
 
 async fn pull(p: &PendingGasTransfer) -> Moved {
-    let reply: Result<Result<Nat, TransferFromError>, String> = intercanister::call(
+    let reply = intercanister::call(
         p.ledger,
         "icrc2_transfer_from",
         (TransferFromArgs {
             spender_subaccount: None,
-            from: Account { owner: p.who, subaccount: None },
-            to: Account { owner: ic_cdk::api::canister_self(), subaccount: None },
+            from: Account::of(p.who),
+            to: Account::of(ic_cdk::api::canister_self()),
             amount: Nat::from(p.amount),
             fee: None,
             memo: None,
@@ -1049,16 +940,16 @@ async fn pull(p: &PendingGasTransfer) -> Moved {
         },),
     )
     .await;
-    classify_pull(reply)
+    classify_transfer_from(reply, "ledger")
 }
 
 async fn send(p: &PendingGasTransfer) -> Moved {
-    let reply: Result<Result<Nat, TransferError>, String> = intercanister::call(
+    let reply = intercanister::call(
         p.ledger,
         "icrc1_transfer",
-        (TransferArgs {
+        (TransferArg {
             from_subaccount: None,
-            to: Account { owner: p.who, subaccount: None },
+            to: Account::of(p.who),
             amount: Nat::from(p.amount - p.fee),
             fee: Some(Nat::from(p.fee)),
             memo: None,
@@ -1066,29 +957,14 @@ async fn send(p: &PendingGasTransfer) -> Moved {
         },),
     )
     .await;
-    classify_send(reply)
+    classify_transfer(reply, "ledger")
 }
 
-thread_local! {
-    /// The transfers an attempt is taking forward now (`claim`).
-    static ADVANCING: std::cell::RefCell<std::collections::BTreeSet<u64>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
-}
-
-#[derive(Debug)]
-struct Claim(u64);
-
-impl Drop for Claim {
-    fn drop(&mut self) {
-        ADVANCING.with(|a| a.borrow_mut().remove(&self.0));
-    }
-}
-
+/// Claim transfer `id` for one attempt (`ic_custody::journal`).
 fn claim(id: u64) -> Result<Claim, String> {
-    if ADVANCING.with(|a| a.borrow_mut().insert(id)) {
-        Ok(Claim(id))
-    } else {
-        Err(format!("gas transfer {id} is being finished by an earlier call; ask again when it has answered (finish_gas_transfer({id}))"))
-    }
+    JOURNAL
+        .claim(id)
+        .ok_or_else(|| format!("gas transfer {id} is being finished by an earlier call; ask again when it has answered (finish_gas_transfer({id}))"))
 }
 
 async fn advance(id: u64) -> Result<u128, String> {
@@ -1118,8 +994,8 @@ pub async fn deposit(who: Principal, amount: u128) -> Result<u128, String> {
     if amount < least {
         return Err(format!("deposit at least {} ({MIN_DEPOSIT_FEES} ledger fees)", amount_text(&ledger, least)));
     }
-    let id = next_id();
-    add_pending(PendingGasTransfer {
+    let id = JOURNAL.next_id();
+    JOURNAL.add(PendingGasTransfer {
         id,
         direction: GasDirection::Deposit,
         who,
@@ -1151,8 +1027,8 @@ pub async fn withdraw(who: Principal, amount: u128) -> Result<u128, String> {
     // Debited before anything moves: the balance cannot be spent twice
     // while the transfer is out.
     debit_for_withdrawal(&ledger, &who, amount)?;
-    let id = next_id();
-    add_pending(PendingGasTransfer {
+    let id = JOURNAL.next_id();
+    JOURNAL.add(PendingGasTransfer {
         id,
         direction: GasDirection::Withdrawal,
         who,
@@ -1170,7 +1046,7 @@ pub async fn withdraw(who: Principal, amount: u128) -> Result<u128, String> {
 /// Replay pending transfer `id` whose outcome was unknown. For the one it
 /// is for, or an operator. Returns that principal's balance available.
 pub async fn finish(caller: Principal, operator: bool, id: u64) -> Result<u128, String> {
-    match get_pending(id) {
+    match JOURNAL.get(id) {
         Some(p) if p.who == caller || operator => {
             if p.direction == GasDirection::Withdrawal {
                 not_while_reading()?;
@@ -1178,7 +1054,7 @@ pub async fn finish(caller: Principal, operator: bool, id: u64) -> Result<u128, 
             advance(id).await
         }
         Some(_) => Err("only the one this gas transfer is for, or an operator, may finish it".into()),
-        None => match settled(id) {
+        None => match JOURNAL.settled(id) {
             Some(s) if s.who == caller || operator => Ok(account_on(&s.ledger, &s.who).available),
             _ => Err(format!("no pending gas transfer {id}")),
         },
@@ -1188,7 +1064,7 @@ pub async fn finish(caller: Principal, operator: bool, id: u64) -> Result<u128, 
 /// Is transfer `id` one for `who`, pending or settled? What
 /// `finish_gas_transfer` asks of a caller who is no operator.
 pub fn is_party(id: u64, who: &Principal) -> bool {
-    get_pending(id).is_some_and(|p| p.who == *who) || settled(id).is_some_and(|s| s.who == *who)
+    JOURNAL.get(id).is_some_and(|p| p.who == *who) || JOURNAL.settled(id).is_some_and(|s| s.who == *who)
 }
 
 #[cfg(test)]
@@ -1207,8 +1083,13 @@ mod tests {
         SignedTx { chain_id: 11_155_111, from: "0xE0A".into(), nonce }
     }
 
+    /// A transfer the ledger made (its block is beside the point here).
+    fn block() -> Moved {
+        Moved::Block(Nat::from(1u64))
+    }
+
     fn pend(id: u64, direction: GasDirection, who: Principal, amount: u128) {
-        add_pending(PendingGasTransfer { id, direction, who, amount, fee: 7, ledger: ck(), at_ns: 0, last_error: None, uncertain: false, in_flight: false });
+        JOURNAL.add(PendingGasTransfer { id, direction, who, amount, fee: 7, ledger: ck(), at_ns: 0, last_error: None, uncertain: false, in_flight: false });
     }
 
     /// Pinned by what the ledgers answer on mainnet (icrc1_symbol).
@@ -1255,8 +1136,8 @@ mod tests {
     fn a_deposit_credits_once_and_a_late_finish_sees_it() {
         let who = p(12);
         pend(100, GasDirection::Deposit, who, 5_000);
-        assert_eq!(settle(100, Moved::Block), Ok(5_000));
-        assert_eq!(settle(100, Moved::Block), Ok(5_000), "a second settlement credits nothing");
+        assert_eq!(settle(100, block()), Ok(5_000));
+        assert_eq!(settle(100, block()), Ok(5_000), "a second settlement credits nothing");
         assert_eq!(account_on(&ck(), &who).deposited, 5_000);
         assert!(is_party(100, &who));
         assert!(!is_party(100, &p(13)));
@@ -1275,7 +1156,7 @@ mod tests {
         assert_eq!((a.available, a.withdrawn), (1_000, 0));
         debit_for_withdrawal(&ck(), &who, 600).unwrap();
         pend(201, GasDirection::Withdrawal, who, 600);
-        assert_eq!(settle(201, Moved::Block), Ok(400));
+        assert_eq!(settle(201, block()), Ok(400));
         let a = account_on(&ck(), &who);
         assert_eq!((a.available, a.withdrawn), (400, 600));
         assert!(debit_for_withdrawal(&ck(), &who, 401).unwrap_err().contains("less than"));
@@ -1286,9 +1167,9 @@ mod tests {
         let who = p(15);
         pend(300, GasDirection::Deposit, who, 9);
         assert!(settle(300, Moved::Unknown("timeout".into())).unwrap_err().contains("finish_gas_transfer(300)"));
-        assert_eq!(get_pending(300).unwrap().last_error.as_deref(), Some("timeout"));
+        assert_eq!(JOURNAL.get(300).unwrap().last_error.as_deref(), Some("timeout"));
         assert!(settle(300, Moved::Lost("too old".into())).unwrap_err().contains("failed_gas_transfers"));
-        assert!(get_pending(300).is_none());
+        assert!(JOURNAL.get(300).is_none());
         assert!(failed().iter().any(|f| f.id == 300 && f.who == who));
         assert_eq!(account_on(&ck(), &who).available, 0);
     }
@@ -1304,19 +1185,19 @@ mod tests {
         settle(500, Moved::Unknown("reply lost".into())).unwrap_err();
         let e = settle(500, Moved::Refused("TemporarilyUnavailable".into())).unwrap_err();
         assert!(e.contains("does not show that nothing moved"), "{e}");
-        let still = get_pending(500).unwrap();
+        let still = JOURNAL.get(500).unwrap();
         assert!(still.uncertain);
         assert_eq!(still.last_error.as_deref(), Some("TemporarilyUnavailable"));
         assert_eq!(account_on(&ck(), &who).available, 400, "nothing given back");
         // The replay that finds the first transfer settles it.
-        assert_eq!(settle(500, Moved::Block), Ok(400));
-        assert!(get_pending(500).is_none());
+        assert_eq!(settle(500, block()), Ok(400));
+        assert!(JOURNAL.get(500).is_none());
         // A deposit likewise: a refusal after an unknown credits nothing and drops nothing.
         pend(501, GasDirection::Deposit, who, 50);
         settle(501, Moved::Unknown("reply lost".into())).unwrap_err();
         settle(501, Moved::Refused("TemporarilyUnavailable".into())).unwrap_err();
-        assert!(get_pending(501).is_some());
-        assert_eq!(settle(501, Moved::Block), Ok(450));
+        assert!(JOURNAL.get(501).is_some());
+        assert_eq!(settle(501, block()), Ok(450));
     }
 
     /// Only a settled withdrawal counts toward what the refill leaves out
@@ -1332,11 +1213,11 @@ mod tests {
         pend(610, GasDirection::Deposit, who, 100);
         begin_attempt(610).unwrap();
         settle(610, Moved::Refused("InsufficientAllowance".into())).unwrap_err();
-        assert!(get_pending(610).is_none());
+        assert!(JOURNAL.get(610).is_none());
         // A deposit that lands.
         pend(611, GasDirection::Deposit, who, 100);
         begin_attempt(611).unwrap();
-        settle(611, Moved::Block).unwrap();
+        settle(611, block()).unwrap();
         assert_eq!(withdrawn(&ck()), w, "deposits are owed from before their call");
         // A withdrawal refused, one whose outcome is unknown, one lost.
         for (id, moved) in [
@@ -1351,17 +1232,17 @@ mod tests {
         }
         assert_eq!(withdrawn(&ck()), w, "a withdrawal refused, unknown or lost is still owed");
         // The unknown one settles: what it took counts.
-        settle(613, Moved::Block).unwrap();
+        settle(613, block()).unwrap();
         assert_eq!(withdrawn(&ck()), w + 100);
         // A replay that finds it settled already counts nothing more.
-        settle(613, Moved::Block).unwrap();
+        settle(613, block()).unwrap();
         assert_eq!(withdrawn(&ck()), w + 100);
         // One on another ledger counts there, not here.
         let other = p(90);
         credit(&other, &who, 500);
         debit_for_withdrawal(&other, &who, 500).unwrap();
-        add_pending(PendingGasTransfer { id: 615, direction: GasDirection::Withdrawal, who, amount: 500, fee: 7, ledger: other, at_ns: 0, last_error: None, uncertain: false, in_flight: false });
-        settle(615, Moved::Block).unwrap();
+        JOURNAL.add(PendingGasTransfer { id: 615, direction: GasDirection::Withdrawal, who, amount: 500, fee: 7, ledger: other, at_ns: 0, last_error: None, uncertain: false, in_flight: false });
+        settle(615, block()).unwrap();
         assert_eq!((withdrawn(&ck()), withdrawn(&other)), (w + 100, 500));
     }
 
@@ -1376,7 +1257,7 @@ mod tests {
         let reading = Reading::start();
         let e = futures::executor::block_on(finish(who, false, 620)).unwrap_err();
         assert!(e.contains("reading its gas ledger balance"), "{e}");
-        let still = get_pending(620).unwrap();
+        let still = JOURNAL.get(620).unwrap();
         assert!(!still.in_flight && !still.uncertain, "no attempt was made");
         assert!(not_while_reading().is_err());
         drop(reading);
@@ -1400,13 +1281,13 @@ mod tests {
         let e = settle(600, Moved::Refused("BadFee".into())).unwrap_err();
         assert!(e.contains("does not show that nothing moved"), "{e}");
         assert_eq!(account_on(&ck(), &who).available, 400, "the withdrawal is not given back");
-        assert!(!get_pending(600).unwrap().in_flight, "its reply was handled");
+        assert!(!JOURNAL.get(600).unwrap().in_flight, "its reply was handled");
         // A first attempt refused outright is given back, as before.
         debit_for_withdrawal(&ck(), &who, 100).unwrap();
         pend(601, GasDirection::Withdrawal, who, 100);
         begin_attempt(601).unwrap();
         settle(601, Moved::Refused("BadFee".into())).unwrap_err();
-        assert!(get_pending(601).is_none());
+        assert!(JOURNAL.get(601).is_none());
         assert_eq!(account_on(&ck(), &who).available, 400);
     }
 
@@ -1476,12 +1357,12 @@ mod tests {
         let h = reserve(&p(42), l, 100, 1).unwrap();
         assert_eq!(owed_on(&l), 1_500, "a hold is still owed");
         let mk = |id, direction, uncertain| PendingGasTransfer { id, direction, who: p(43), amount: 70, fee: 1, ledger: l, at_ns: 0, last_error: None, uncertain, in_flight: false };
-        add_pending(mk(9_140_001, GasDirection::Withdrawal, false));
-        add_pending(mk(9_140_002, GasDirection::Deposit, false));
-        add_pending(mk(9_140_003, GasDirection::Deposit, true));
+        JOURNAL.add(mk(9_140_001, GasDirection::Withdrawal, false));
+        JOURNAL.add(mk(9_140_002, GasDirection::Deposit, false));
+        JOURNAL.add(mk(9_140_003, GasDirection::Deposit, true));
         assert_eq!(owed_on(&l), 1_500 + 70 + 70, "a deposit not yet pulled is not");
         for id in [9_140_001, 9_140_002, 9_140_003] {
-            take_pending(id);
+            JOURNAL.take(id);
         }
         release(h.id);
     }
@@ -1626,22 +1507,10 @@ mod tests {
     }
 
     #[test]
-    fn ledger_replies_are_told_apart() {
-        let n = |x: u64| Nat::from(x);
-        assert_eq!(classify_pull(Ok(Ok(n(1)))), Moved::Block);
-        assert_eq!(classify_pull(Ok(Err(TransferFromError::Duplicate { duplicate_of: n(1) }))), Moved::Block);
-        assert!(matches!(classify_pull(Ok(Err(TransferFromError::InsufficientAllowance { allowance: n(0) }))), Moved::Refused(_)));
-        assert!(matches!(classify_pull(Ok(Err(TransferFromError::TooOld))), Moved::Lost(_)));
-        assert!(matches!(classify_pull(Err("lost".into())), Moved::Unknown(_)));
-        assert_eq!(classify_send(Ok(Err(TransferError::Duplicate { duplicate_of: n(2) }))), Moved::Block);
-        assert!(matches!(classify_send(Ok(Err(TransferError::BadFee { expected_fee: n(3) }))), Moved::Refused(_)));
-        assert!(matches!(classify_send(Ok(Err(TransferError::TooOld))), Moved::Lost(_)));
-    }
-
-    #[test]
     fn one_attempt_at_a_time_takes_a_transfer_forward() {
         let held = claim(400).unwrap();
         assert!(claim(400).unwrap_err().contains("earlier call"));
+        assert!(claim(400).is_err(), "a refused claim leaves the one that holds in place");
         drop(held);
         drop(claim(400).unwrap());
     }
