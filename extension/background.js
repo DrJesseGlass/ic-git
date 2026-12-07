@@ -18,17 +18,23 @@
 //   session rule that replaces it with the policy derivePolicy pins for the
 //   verified page: its own scripts and styles, nothing else. The written
 //   document keeps that policy.
+// - Every site page on a host runs in an origin of its own: the git
+//   canister sends it with a sandbox (H3b of the 2026-12-05 review), and
+//   since a policy set here replaces the page's, each one set on a host's
+//   /site/ page carries the same sandbox (SITE_SANDBOX). A pinned domain is
+//   an origin of its own already, and gets none.
 //
 // And a third, for what the verified page talks to (docs/GOVERNANCE.md,
-// section 4): a static rule blocks every call a /site/ page makes to the
-// IC's API, and session allow rules scoped to the tab, installed before
-// the page runs, open exactly the canisters checkBackends judged for that
-// tab's site -- governed ones running their approved build, and the NNS's
-// system canisters -- plus, with a warning, ungoverned ones. The block
-// takes every kind of request (a beacon, a ping, a form's navigation as
-// much as fetch); the allow rules, fetch and XHR only. Per tab,
-// because the verdict is per site and every site on a host shares its
-// origin. A
+// section 4): session rules scoped to the tab, installed before the page
+// runs, block every call the tab makes to the IC's API and open exactly
+// the canisters checkBackends judged for that tab's site -- governed ones
+// running their approved build, and the NNS's system canisters -- plus,
+// with a warning, ungoverned ones (tabRules). By the tab, since a
+// sandboxed page's calls name no initiator a rule can match; a static
+// rule blocks the same calls from the hosts' other documents and the
+// pinned domains, by initiator. The blocks take every kind of request (a
+// beacon, a ping, a form's navigation as much as fetch); the allow rules,
+// fetch and XHR only. Per tab, because the verdict is per site. A
 // canister controlled by ic-git that runs no approved build fails the
 // site (check G), so the stop page says which and why.
 //
@@ -59,10 +65,18 @@ const domainsOf = (host, repo) => DOMAINS.filter(d => d.host === host && d.repo 
 const RPCS = ['https://ethereum-sepolia-rpc.publicnode.com', 'https://sepolia.gateway.tenderly.co'];
 const REFRESH_MINUTES = 10;
 const PINNED_PRIORITY = 2, ALLOW_PRIORITY = 3;
-// Session rule ids: a site's pinned policy from 100; a tab's backend allow
-// rules from 10000 (one per canister, below 50000); a tab's "open anyway"
-// from 50000 for its policy and from 60000 for its calls.
-const BACKEND_RULE_BASE = 10_000, ALLOW_BASE = 50_000, TAB_CALLS_BASE = 60_000;
+// Session rule ids: a site's pinned policy from 100, and at its pinned
+// domains its id plus 1,000,000; a tab's backend allow rules from 10000
+// (one per canister, below 50000); a tab's "open anyway" from 50000 for its
+// policy and from 60000 for its calls.
+const BACKEND_RULE_BASE = 10_000, ALLOW_BASE = 50_000, TAB_CALLS_BASE = 60_000, DOMAIN_RULE_BASE = 1_000_000;
+// The sandbox the git canister sends, certified, on every page of its /site
+// family (crates/git/src/site.rs SITE_SANDBOX): an origin of its own for
+// each page, so one tenant's script cannot reach another's pages, storage
+// or the canister's own. Never allow-same-origin, which would undo it.
+// tools/extension-hosts-test.mjs holds it to the canister's, word for word.
+const SITE_SANDBOX = 'sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads';
+const sandboxed = policy => policy.replace(/[\s;]*$/, '') + '; ' + SITE_SANDBOX;
 // The IC's API on every host that serves it: canister calls, subnet reads
 // and the status endpoint, under /api/vN/. Not a canister's own /api/
 // routes on the gateway (ic-git's JSON API, whatever a repo is named).
@@ -101,11 +115,14 @@ const escape = s => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 const siteUrl = (host, repo) => originOf(host) + '/site/' + encodeURIComponent(repo) + '/';
 // A user name in the URL is no part of the origin, so it is allowed, as
 // siteOf allows it. Without `domains`, the site's host only.
-const entryRegex = (host, repo, domains = true) => '^https://([^/?#@]*@)?(' + [siteUrl(host, repo), ...(domains ? domainsOf(host, repo) : []).map(d => 'https://' + d + '/')]
+const entryRegexOf = urls => '^https://([^/?#@]*@)?(' + urls
   .map(u => escape(u.replace(/^https:\/\//, ''))).join('|') + ')(index\\.html)?(\\?[^#]*)?(#.*)?$';
+const entryRegex = (host, repo, domains = true) => entryRegexOf([siteUrl(host, repo), ...(domains ? domainsOf(host, repo) : []).map(d => 'https://' + d + '/')]);
 // A rule for one site's entrypoint. Case matters (DNR's default is that it
 // does not): /site/Foo/ and /site/foo/ are different sites to siteOf.
 const entryCondition = (host, repo, domains = true) => ({ regexFilter: entryRegex(host, repo, domains), isUrlFilterCaseSensitive: true, resourceTypes: ['main_frame'] });
+// The roots of the domains pinned to a site, and nothing on its host.
+const domainCondition = (host, repo) => ({ regexFilter: entryRegexOf(domainsOf(host, repo).map(d => 'https://' + d + '/')), isUrlFilterCaseSensitive: true, resourceTypes: ['main_frame'] });
 // A site's key in state: its host and repo.
 const keyOf = (host, repo) => host + '/' + repo;
 
@@ -132,44 +149,61 @@ function ruleIdFor(sites, key) {
   return Math.max(99, ...used) + 1;
 }
 
+// The pinned policy: on the host with the canister's sandbox, which it
+// replaces; at the site's pinned domains, an origin of its own, as it is.
 async function pin(ruleId, host, repo, policy) {
-  await chrome.declarativeNetRequest.updateSessionRules({
-    removeRuleIds: [ruleId],
-    addRules: [{
-      id: ruleId,
-      priority: PINNED_PRIORITY,
-      action: { type: 'modifyHeaders', responseHeaders: [{ header: 'Content-Security-Policy', operation: 'set', value: policy }] },
-      condition: entryCondition(host, repo),
-    }],
-  });
+  const set = value => ({ type: 'modifyHeaders', responseHeaders: [{ header: 'Content-Security-Policy', operation: 'set', value }] });
+  const addRules = [{ id: ruleId, priority: PINNED_PRIORITY, action: set(sandboxed(policy)), condition: entryCondition(host, repo, false) }];
+  if (domainsOf(host, repo).length) {
+    addRules.push({ id: DOMAIN_RULE_BASE + ruleId, priority: PINNED_PRIORITY, action: set(policy), condition: domainCondition(host, repo) });
+  }
+  await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId, DOMAIN_RULE_BASE + ruleId], addRules });
 }
 
 async function unpin(ruleId) {
-  await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] });
+  await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId, DOMAIN_RULE_BASE + ruleId] });
 }
 
-// A tab's allow rules for backends: exactly the canisters the site it
-// shows may call, one rule each, scoped to the tab. Replaced whenever the
-// tab is given a verified site (the same site again included: the list
-// may have changed), dropped when the tab shows anything else or closes.
-// Only on icp-api.io, the host pages are expected to use: a call through
-// another IC API host stays blocked, as in Firefox.
+// A tab's rules for its calls while it shows a verified site: a block of
+// every call to the IC's API from the tab, and over it an allow for each
+// canister the site may call, one rule each. Replaced whenever the tab is
+// given a verified site (the same site again included: the list may have
+// changed), dropped when the tab shows anything else, leaves for another
+// origin, or closes. Only on icp-api.io, the host pages are expected to
+// use: a call through another IC API host stays blocked, as in Firefox.
+// By the tab, not by who sent the call: a site's page on a host is
+// sandboxed (SITE_SANDBOX), an origin of its own with no domain, and a
+// rule naming initiatorDomains -- the static block in rules.json, which
+// still holds the host's other documents and the pinned domains -- does
+// not match its requests. A pinned policy lets the page frame nothing, so
+// what the tab sends is the page's.
 const ruleFor = id => '^https://icp-api\\.io/api/v[0-9]+/canister/' + escape(id) + '/';
+const TAB_BLOCK_PRIORITY = 1;
+// Every kind of request, as rules.json's block: a form's navigation, a
+// link's, a beacon as much as fetch.
+const EVERY_TYPE = ['main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font', 'object', 'xmlhttprequest', 'ping', 'csp_report', 'media', 'websocket', 'webtransport', 'webbundle', 'other'];
 const tabRules = (tabId, key, ids) => exclusive(async () => {
   const { backends = {} } = await chrome.storage.session.get('backends');
+  // Called on every address change of every tab that leaves a site's
+  // origin: nothing held and nothing to hold is nothing to write.
+  if (key === null && !backends[tabId]) return;
   const removeRuleIds = (backends[tabId] || { ruleIds: [] }).ruleIds;
   const used = new Set(Object.values(backends).flatMap(b => b.ruleIds));
   let next = BACKEND_RULE_BASE;
-  const addRules = ids.map(id => {
+  const take = () => {
     while (used.has(next) || removeRuleIds.includes(next)) next++;
     used.add(next);
-    return {
-      id: next, priority: PINNED_PRIORITY,
+    return next;
+  };
+  const addRules = key === null ? [] : [
+    { id: take(), priority: TAB_BLOCK_PRIORITY, action: { type: 'block' }, condition: { regexFilter: API_HOSTS, resourceTypes: EVERY_TYPE, tabIds: [tabId] } },
+    ...ids.map(id => ({
+      id: take(), priority: PINNED_PRIORITY,
       action: { type: 'allow' },
-      condition: { regexFilter: ruleFor(id), initiatorDomains: SITE_DOMAINS, resourceTypes: ['xmlhttprequest'], tabIds: [tabId] },
-    };
-  });
-  if (ids.length) backends[tabId] = { site: key, ruleIds: addRules.map(r => r.id) };
+      condition: { regexFilter: ruleFor(id), resourceTypes: ['xmlhttprequest'], tabIds: [tabId] },
+    })),
+  ];
+  if (addRules.length) backends[tabId] = { site: key, ruleIds: addRules.map(r => r.id) };
   else delete backends[tabId];
   await chrome.storage.session.set({ backends });
   if (removeRuleIds.length || addRules.length) await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds, addRules });
@@ -346,6 +380,9 @@ const ours = href => { try { return ORIGINS.includes(new URL(href).origin); } ca
 async function moved(tabId, info, tab) {
   if (!('url' in info) && info.status !== 'loading') return;
   const href = info.url || (tab && tab.url) || '';
+  // Leaving for another origin: the tab's call rules go with its site,
+  // whatever it showed, so the next page's calls are not judged by them.
+  if (!ours(href)) await tabRules(tabId, null, []);
   const g = given.get(tabId);
   const key = g ? g.key : await shown.get(tabId);
   if (!g && given.has(tabId)) return;
@@ -517,12 +554,16 @@ const allow = (tabId, host, repo) => exclusive(async () => {
     removeRuleIds: [id, calls],
     addRules: [{
       id, priority: ALLOW_PRIORITY,
-      action: { type: 'modifyHeaders', responseHeaders: [{ header: 'Content-Security-Policy', operation: 'remove' }] },
+      // Run as the canister serves it: sandboxed, and nothing more. Not
+      // the response's own header, which a raw host does not certify.
+      action: { type: 'modifyHeaders', responseHeaders: [{ header: 'Content-Security-Policy', operation: 'set', value: SITE_SANDBOX }] },
       condition: { ...entryCondition(host, repo, false), tabIds: [tabId] },
     }, {
       id: calls, priority: ALLOW_PRIORITY,
       action: { type: 'allow' },
-      condition: { regexFilter: API_HOSTS, initiatorDomains: [host + '.raw.icp0.io'], resourceTypes: ['xmlhttprequest'], tabIds: [tabId] },
+      // By the tab alone: the page is sandboxed, and its calls name no
+      // initiator domain (tabRules).
+      condition: { regexFilter: API_HOSTS, resourceTypes: ['xmlhttprequest'], tabIds: [tabId] },
     }],
   });
 });

@@ -57,6 +57,17 @@ const SITE_ORIGINS = [...HOSTS.map(originOf), ...DOMAINS.map(domainOrigin)];
 const RPCS = ['https://ethereum-sepolia-rpc.publicnode.com', 'https://sepolia.gateway.tenderly.co'];
 const REFRESH_MINUTES = 10;
 const BLOCK = "script-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'";
+// The sandbox the git canister sends, certified, on every page of its /site
+// family (crates/git/src/site.rs SITE_SANDBOX; H3b of the 2026-12-05
+// review): an origin of its own for each page, so one tenant's script
+// cannot reach another's pages, storage or the canister's own. A policy set
+// here replaces the page's, so each one set on a host's /site/ page carries
+// the same; a pinned domain is an origin of its own already, and gets none.
+// Never allow-same-origin, which would undo it. tools/extension-hosts-test.mjs
+// holds it to the canister's, word for word.
+const SITE_SANDBOX = 'sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads';
+const sandboxed = policy => policy.replace(/[\s;]*$/, '') + '; ' + SITE_SANDBOX;
+const onHost = url => { try { const o = new URL(url).origin; return HOSTS.some(h => o === originOf(h)); } catch (_) { return false; } };
 // Response headers no page under /site/ or at a pinned domain is given,
 // nor any other response from a pinned domain:
 // each acts after the page is checked, as the network says -- moves the
@@ -364,7 +375,14 @@ browser.webRequest.onHeadersReceived.addListener(async d => {
   let policy = BLOCK;
   if (at !== null) {
     const { host, repo } = at;
-    if (!at.domain && await allowed(d.tabId, keyOf(host, repo))) { applied.set(d.requestId, null); return { responseHeaders: keep(d.responseHeaders) }; }
+    if (!at.domain && await allowed(d.tabId, keyOf(host, repo))) {
+      // Run as the canister serves it: sandboxed, and nothing more. Not the
+      // response's own header, which a raw host does not certify.
+      applied.set(d.requestId, null);
+      const headers = keep(d.responseHeaders).filter(h => h.name.toLowerCase() !== 'content-security-policy');
+      headers.push({ name: 'Content-Security-Policy', value: SITE_SANDBOX });
+      return { responseHeaders: headers };
+    }
     let site = (await load())[keyOf(host, repo)];
     if (!site || site.status !== 'verified' || Date.now() - site.checkedAt > REFRESH_MINUTES * 60_000) {
       badge(d.tabId, 'checking', { repo });
@@ -372,9 +390,12 @@ browser.webRequest.onHeadersReceived.addListener(async d => {
     }
     if (site.status === 'verified') policy = site.policy;
   }
+  // The policy as recorded: decide() compares it with the site's. What the
+  // page gets on a host has the sandbox too (FILTER's host URLs are all
+  // under /site/).
   applied.set(d.requestId, policy);
   const headers = keep(d.responseHeaders).filter(h => !['content-security-policy', 'content-type'].includes(h.name.toLowerCase()));
-  headers.push({ name: 'Content-Security-Policy', value: policy });
+  headers.push({ name: 'Content-Security-Policy', value: onHost(d.url) ? sandboxed(policy) : policy });
   // What the tab gets is HTML (decide): the recorded page, which check E
   // read as UTF-8 HTML, or a document of ours. Typed as the response
   // said, an XML type would have even the checked bytes parsed as XML,
@@ -392,11 +413,13 @@ browser.webRequest.onHeadersReceived.addListener(d => {
 }, DOMAIN_FILTER, ['blocking', 'responseHeaders']);
 
 // The hosts' other documents (HOST_DOCS): the no-script policy, whatever
-// the response said. A page under /site/ is the page listener's above.
+// the response said; a site's page in a frame keeps its sandbox too. A page
+// under /site/ is the page listener's above.
 browser.webRequest.onHeadersReceived.addListener(d => {
-  if (d.type === 'main_frame' && new URL(d.url).pathname.startsWith('/site/')) return {};
+  const site = new URL(d.url).pathname.startsWith('/site/');
+  if (d.type === 'main_frame' && site) return {};
   const headers = d.responseHeaders.filter(h => h.name.toLowerCase() !== 'content-security-policy');
-  headers.push({ name: 'Content-Security-Policy', value: BLOCK });
+  headers.push({ name: 'Content-Security-Policy', value: site ? sandboxed(BLOCK) : BLOCK });
   return { responseHeaders: headers };
 }, HOST_DOCS, ['blocking', 'responseHeaders']);
 
@@ -452,10 +475,22 @@ async function decide(d, bytes) {
 }
 
 // --- the calls: held until the canister they name is judged ---
-// A request from a /site/ page (its documentUrl is the page) to the IC's
-// API. Not ours: anything else, this extension's own reads among them.
+// The page a request comes from: its document, as Firefox names it, or --
+// for a sandboxed page, every site's on a host (SITE_SANDBOX), which
+// Firefox names by its null principal and not its address -- the page its
+// tab shows. That is the page's own request: a pinned or no-script policy
+// lets it frame nothing, and "open anyway" is judged before any call.
+async function pageOf(d) {
+  const named = d.documentUrl || d.originUrl || '';
+  if (/^https?:/i.test(named) || !(d.tabId >= 0)) return named;
+  const tab = await browser.tabs.get(d.tabId).catch(() => null);
+  return (tab && tab.url) || named;
+}
+
+// A request from a /site/ page (pageOf) to the IC's API. Not ours:
+// anything else, this extension's own reads among them.
 browser.webRequest.onBeforeRequest.addListener(async d => {
-  const page = d.documentUrl || d.originUrl || '';
+  const page = await pageOf(d);
   if (!onSiteHost(page)) return {};
   const u = new URL(d.url);
   // The gateway hosts serve other things too (a canister's own
