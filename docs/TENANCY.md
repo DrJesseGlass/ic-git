@@ -1245,12 +1245,26 @@ on the gas ledger, so a tenant can see what there is to deposit. These ledger
 reads cannot go through `/api` (a query cannot make inter-canister calls), so
 the page posts anonymous queries straight to the IC HTTP API at `icp-api.io`
 and takes the boundary node's reply as is: `icrc1_balance_of` on each ledger,
-and on the gas ledger also `icrc1_fee`, `icrc1_decimals` and `icrc1_symbol`,
-whose decimals and symbol name its amounts, so the gas section reads the same
-for ckETH, ckSepoliaETH, or a local stand-in. A balance that does not answer
-shows as `?`, and a gas ledger whose fee, decimals or symbol do not answer
-leaves the gas section saying it could not be read; nothing else on the page
-depends on them.
+and on the gas ledger also `icrc1_fee`. Which ledger the authority holds gas
+in comes from `get_gas_ledger`, another query no certificate covers, and a
+gas deposit signs `icrc2_approve` on that ledger, in amounts read in its
+units. So the console takes the gas ledger only if it is one it pins, ckETH
+or ckSepoliaETH (the authority's defaults, `gas.rs`), and reads its amounts
+in the decimals and symbol it pins for it, never in what `icrc1_decimals` or
+`icrc1_symbol` answer: a lying answer could otherwise have the wallet
+approve on another ledger, or a thousand times the amount it was shown. Any
+other gas ledger gets a line naming it and no deposit or withdrawal. The fee
+is read, since a ledger's fee can change; a deposit must be ten fees or
+more, so what the approve adds for the fee is at most a tenth of the amount.
+A balance that does not answer shows as `?`, and a gas ledger whose fee does
+not answer leaves the gas section saying it could not be read; nothing else
+on the page depends on them.
+
+The `/api` JSON is no more certified than those replies. The page writes
+what it reads there as escaped text, and a field it shows as a count (a
+balance in cycles, a price per byte, storage, required votes, ballots, how
+far two branches part) only if it is a number, `?` otherwise: a lying answer
+cannot put markup into the page that signs (`tools/console-escape-test.mjs`).
 
 ## Operator notes
 

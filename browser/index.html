@@ -524,10 +524,15 @@ const Routes = (() => {
 // === end routes ===
 </script>
 <script>
+// === browser ===
 (() => {
   'use strict';
   const main = document.getElementById('main');
   const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  // A number from /api, as text: the JSON is not certified, so a field that
+  // should be a count may hold anything, markup included. Only a finite
+  // number is written; anything else is '?'.
+  const num = v => typeof v === 'number' && Number.isFinite(v) ? String(v) : '?';
   const enc = p => p.split('/').map(encodeURIComponent).join('/');
   const short = o => o.slice(0, 8);
   // One hash builder, one rule: repo, rev and each path component are
@@ -717,7 +722,7 @@ const Routes = (() => {
     }
     if (location.hash !== here) return;
     const oid = o => '<a class="oid" href="' + esc(H(repo, 'commit', o)) + '">' + esc(short(o)) + '</a>';
-    const n = (k, what) => k + ' ' + what + (k === 1 ? '' : 's');
+    const n = (k, what) => num(k) + ' ' + what + (k === 1 ? '' : 's');
     const where = !d.merge_base
       ? 'The two share no history: there is no commit both descend from.'
       : d.head === d.base ? 'The two are the same commit, ' + oid(d.head) + '.'
@@ -876,6 +881,7 @@ const Routes = (() => {
   window.addEventListener('hashchange', route);
   route();
 })();
+// === end browser ===
 </script>
 <script>
 // === console ===
@@ -890,6 +896,10 @@ const Routes = (() => {
 const Console = (() => {
   'use strict';
   const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  // A number from /api, as text: the JSON is not certified, so a field that
+  // should be a count may hold anything, markup included. Only a finite
+  // number is written; anything else is '?'.
+  const num = v => typeof v === 'number' && Number.isFinite(v) ? String(v) : '?';
   // The canister serving this page, and the authority: known once ready()
   // resolves, which mount() waits for before any panel. A lookup that
   // failed is made again at the next mount, not held against the page.
@@ -904,6 +914,18 @@ const Console = (() => {
   const at = method => Routes.canisterFor(HOST, AUTHORITY, method);
   const CYCLES_LEDGER = 'um5iw-rqaaa-aaaaq-qaaba-cai';
   const ICP_LEDGER = 'ryjl3-tyaaa-aaaaa-aaaba-cai';
+  // The gas ledgers the console deposits to and withdraws from, with what
+  // their amounts are read in: the authority's own defaults for the two
+  // chains it knows (gas.rs, CKETH_LEDGER and CKSEPOLIAETH_LEDGER). Which
+  // one the authority holds gas in, and the ledger's decimals, come from
+  // queries no certificate covers, and the approve below is signed on that
+  // ledger in those units: an answer that names another ledger, or other
+  // decimals, could have the wallet approve something else, or a thousand
+  // times the amount it was shown. So only these are taken, in these units.
+  const GAS_LEDGERS = new Map([
+    ['ss2fx-dyaaa-aaaar-qacoq-cai', { decimals: 18, symbol: 'ckETH' }],
+    ['apia6-jaaaa-aaaar-qabma-cai', { decimals: 18, symbol: 'ckSepoliaETH' }],
+  ]);
   const CMC = 'rkp4c-7iaaa-aaaaa-aaaca-cai';
   const ICP_FEE = 10_000n; // e8s
   const ACCOUNT = { record: { owner: 'principal', subaccount: { opt: 'blob' } } };
@@ -1093,9 +1115,9 @@ const Console = (() => {
       get('pricing'),
       get('account/' + encodeURIComponent(me)).catch(() => ({ balance: 0, repos: [] }))]);
     html += '<p>wallet holds <b id="held-icp">...</b> and <b id="held-cyc">...</b> <span class="muted">(on the ledgers, ' + esc(short(me)) + ')</span></p>' +
-      '<p>ic-git balance <b>' + fmtT(acct.balance) + '</b> <span class="muted">(' + acct.balance + ' cycles)</span>' +
+      '<p>ic-git balance <b>' + fmtT(acct.balance) + '</b> <span class="muted">(' + num(acct.balance) + ' cycles)</span>' +
       (acct.repos.length ? ' &middot; your repos: ' + acct.repos.map(r => '<a href="#/' + encodeURIComponent(r) + '">' + esc(r) + '</a>').join(', ') : '') + '</p>' +
-      '<p class="muted">creating a repo costs ' + fmtT(pricing.create_repo) + '; a push costs ' + fmtT(pricing.push_base) + ' + ' + pricing.push_per_byte + ' cycles/byte; storage rent ' + pricing.rent_per_byte_year + ' cycles per byte-year.</p>' +
+      '<p class="muted">creating a repo costs ' + fmtT(pricing.create_repo) + '; a push costs ' + fmtT(pricing.push_base) + ' + ' + num(pricing.push_per_byte) + ' cycles/byte; storage rent ' + num(pricing.rent_per_byte_year) + ' cycles per byte-year.</p>' +
       form('f-deposit', [{ name: 'amount', placeholder: 'deposit, in T cycles (e.g. 2)' }], 'deposit from cycles ledger') + '<p id="f-deposit-st" class="status"></p>' +
       form('f-icp', [{ name: 'amount', placeholder: 'deposit, in ICP (e.g. 0.5; at least 0.01)' }], 'deposit from ICP') +
       '<p id="icp-rate" class="muted">...</p><p id="f-icp-st" class="status"></p><div id="icp-pending"></div><div id="gas"></div>' +
@@ -1183,14 +1205,21 @@ const Console = (() => {
       catch (e) { if (e.errorCode !== 'IC0536' && !/no query method/i.test(e.message)) unread(e); return; }
       if ('Err' in named) return;
       const ledger = named.Ok;
-      let acct, charges, fee, decimals, symbol;
+      const known = GAS_LEDGERS.get(ledger);
+      if (!known) {
+        el.innerHTML = '<p class="bad">the gas balance is held on ledger <span class="oid">' + esc(ledger) + '</span>, which this console does not know, so it offers no gas deposit or withdrawal here.</p>';
+        return;
+      }
+      const { decimals, symbol } = known;
+      let acct, charges, fee;
       try {
-        [acct, charges, fee, decimals, symbol] = await Promise.all([
+        [acct, charges, fee] = await Promise.all([
           IC.query(at('get_gas_account'), 'get_gas_account', ['principal'], [me]).then(r => unwrap(r[0])),
           IC.query(at('get_gas_charges'), 'get_gas_charges', ['principal'], [me]).then(r => unwrap(r[0])),
-          IC.query(ledger, 'icrc1_fee', [], []).then(r => r[0]),
-          IC.query(ledger, 'icrc1_decimals', [], []).then(r => r[0]),
-          IC.query(ledger, 'icrc1_symbol', [], []).then(r => r[0])]);
+          // Read, not pinned: a ledger's fee can change. A deposit must be
+          // ten fees or more (below), so the fee in the approve is at most a
+          // tenth of the amount whatever this answer says.
+          IC.query(ledger, 'icrc1_fee', [], []).then(r => r[0])]);
       } catch (e) { unread(e); return; }
       const amt = n => fmtUnits(n, decimals, symbol);
       const least = 10n * fee; // gas.rs MIN_DEPOSIT_FEES
@@ -1268,8 +1297,8 @@ const Console = (() => {
     const pricing = get('pricing').catch(e => { console.warn('pricing: ' + e.message); return undefined; });
     let html = '<div class="panel"><h3>ownership</h3>' +
       '<p>owner: ' + (info.owner ? '<span class="oid" title="' + esc(info.owner) + '">' + esc(short(info.owner)) + '</span>' : '<span class="muted">operator (exempt)</span>') +
-      ' &middot; storage ' + info.storage_bytes + ' bytes' + (info.delinquent ? ' &middot; <b class="bad">behind on rent' + (info.rent_owed ? ': ' + fmtT(info.rent_owed) + ' owed, and a deposit that covers it clears it at the next tick' : '') + '</b>' : '') +
-      ' &middot; deploys need ' + info.required_votes + ' approval' + (info.required_votes === 1 ? '' : 's') +
+      ' &middot; storage ' + num(info.storage_bytes) + ' bytes' + (info.delinquent ? ' &middot; <b class="bad">behind on rent' + (info.rent_owed ? ': ' + fmtT(info.rent_owed) + ' owed, and a deposit that covers it clears it at the next tick' : '') + '</b>' : '') +
+      ' &middot; deploys need ' + num(info.required_votes) + ' approval' + (info.required_votes === 1 ? '' : 's') +
       (info.app_canister ? ' &middot; app canister <span class="oid">' + esc(info.app_canister) + '</span>' : '') +
       (info.governed ? ' &middot; <b>GOVERNED</b>: ic-git is the app canister\'s only controller' : '') +
       (info.require_signed_push ? ' &middot; <b>pushes must be signed</b>' : '') + '</p>' +
@@ -1506,14 +1535,14 @@ const Console = (() => {
         // The one-way step, behind the same typed guard as a reinstall.
         html += '<button id="btn-govern" class="danger" type="button"' + (info.required_votes ? '' : ' disabled title="set required votes to 1 or more first"') + '>govern this backend...</button>' +
           (info.required_votes ? '' : ' <span class="muted">set required votes to 1 or more first</span>') +
-          '<div id="box-govern" class="confirm" hidden><p class="bad"><b>This cannot be undone.</b> ic-git becomes the ONLY controller of app canister ' + esc(info.app_canister) + ' and you are removed: from then on its code changes only by a commit the voters approve (' + info.required_votes + ' of ' + (1 + info.members.filter(m => m.role === 'voter').length) + ' today). The required votes, the voters, the owner and what deploys become votes too, and the required votes can never go back to 0. A broken backend is then fixed by an approved commit, not by you directly.</p>' +
+          '<div id="box-govern" class="confirm" hidden><p class="bad"><b>This cannot be undone.</b> ic-git becomes the ONLY controller of app canister ' + esc(info.app_canister) + ' and you are removed: from then on its code changes only by a commit the voters approve (' + num(info.required_votes) + ' of ' + (1 + info.members.filter(m => m.role === 'voter').length) + ' today). The required votes, the voters, the owner and what deploys become votes too, and the required votes can never go back to 0. A broken backend is then fixed by an approved commit, not by you directly.</p>' +
           '<p>Type the repository name <b>' + esc(repo) + '</b> to confirm: <input id="in-govern" autocomplete="off"> <button id="go-govern" class="danger" type="button" disabled>govern now</button> <button id="cancel-govern" type="button">cancel</button></p><p id="govern-st" class="status"></p></div>';
       } else if (isOwner) {
         html += '<p class="muted">create the app canister first; governing hands its control to ic-git alone.</p>';
       }
       return html + '</div>';
     }
-    html += '<p><b>governed</b>: app canister <span class="oid">' + esc(info.app_canister) + '</span> is controlled by ic-git alone, so it runs only commits the voters approve, ' + info.required_votes + ' of ' + (1 + info.members.filter(m => m.role === 'voter').length) + '. Changing that policy, the voters, the owner, or what deploys is itself a vote under it.</p>';
+    html += '<p><b>governed</b>: app canister <span class="oid">' + esc(info.app_canister) + '</span> is controlled by ic-git alone, so it runs only commits the voters approve, ' + num(info.required_votes) + ' of ' + (1 + info.members.filter(m => m.role === 'voter').length) + '. Changing that policy, the voters, the owner, or what deploys is itself a vote under it.</p>';
     let props = [];
     try { props = await get(encodeURIComponent(repo) + '/proposals'); } catch (e) { html += '<p class="muted">proposals could not be read: ' + esc(e.message) + '</p>'; }
     // Each row carries its change: the ballot buttons cast on exactly what
@@ -1566,7 +1595,7 @@ const Console = (() => {
   async function commitPanel(repo, oid) {
     const [info, v] = await Promise.all([get(encodeURIComponent(repo) + '/info'), get(encodeURIComponent(repo) + '/votes/' + oid)]);
     // A count with its verb: "1 approves", "2 approve".
-    const n = (k, word) => k + ' ' + word + (k === 1 ? 's' : '');
+    const n = (k, word) => num(k) + ' ' + word + (k === 1 ? 's' : '');
     const canVote = me && (info.owner === me || info.members.some(m => m.principal === me && m.role === 'voter'));
     // A ballot outlives its caster's place in the policy, and stops counting:
     // it is listed, muted and marked, and kept out of the objections above.
@@ -1577,7 +1606,7 @@ const Console = (() => {
     // are being asked to read before adding an approval.
     if (objections.length) html += '<p class="objection">' + objections.length + ' objection' + (objections.length === 1 ? '' : 's') + ':</p><table>' + objections.map(row).join('') + '</table>';
     // An objection counts -1: "3 approve, 1 objects: net 2 of 3 required".
-    html += '<p>' + n(v.approvals, 'approve') + (v.objections ? ', ' + n(v.objections, 'object') + ': net ' + (v.approvals - v.objections) : '') + ' of ' + v.required + ' required' + (v.required && !v.reached ? ' (not approved)' : '') + '</p>';
+    html += '<p>' + n(v.approvals, 'approve') + (v.objections ? ', ' + n(v.objections, 'object') + ': net ' + (v.approvals - v.objections) : '') + ' of ' + num(v.required) + ' required' + (v.required && !v.reached ? ' (not approved)' : '') + '</p>';
     if (v.ballots.length) html += '<table>' + v.ballots.map(row).join('') + '</table>';
     if (canVote) html += '<form id="f-vote"><button data-v="Approve">approve</button><button data-v="Reject">reject</button><textarea name="reason" maxlength="1024" placeholder="reason, required to object (up to 1 KB)"></textarea><button data-v="Object">object</button></form><p id="f-vote-st" class="status"></p>';
     html += '</div>';
