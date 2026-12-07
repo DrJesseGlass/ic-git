@@ -417,8 +417,11 @@ pub struct RepoMeta {
     /// deploy config is itself a vote (`propose_policy_change`). One-way.
     #[serde(default)]
     pub governed: bool,
-    /// Policy changes with ballots on them and not yet applied.
-    #[serde(default)]
+    /// Policy changes with ballots on them and not yet applied, as records
+    /// written before 2026-12 kept them. They are kept apart now
+    /// (`pending_changes`), and the next write of them moves these out; a
+    /// record is written without the field once it is empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proposals: Vec<PolicyChange>,
     /// The label the repo holds (`labels::repo_label`), as the git side
     /// reported it when the repo was created: what the name service
@@ -1030,6 +1033,19 @@ pub async fn create_repo(name: &str, who: &Principal, operator: bool) -> Result<
     if repo_exists(name) {
         return Err(format!("repo '{name}' already exists"));
     }
+    // The fee before anything costs this canister: the git side's answer
+    // and the walk of every repo's label below. The ingress filter refuses
+    // a caller who could not pay, but a canister's call does not pass
+    // through it, and until 2026-12 such a caller had both for nothing.
+    // Taken only once the git side has answered (`debit` there checks
+    // again: the balance may have moved meanwhile).
+    let fee = if operator { 0 } else { pricing().create_repo };
+    if fee > balance(who) {
+        return Err(format!(
+            "insufficient balance for create_repo: need {fee} cycles, have {}",
+            balance(who)
+        ));
+    }
     // Every refusal the git side can make, before the fee is taken: an
     // update that returns Err keeps its state changes, so a debit followed
     // by a refused name would keep the fee.
@@ -1062,7 +1078,6 @@ pub async fn create_repo(name: &str, who: &Principal, operator: bool) -> Result<
             "repo name '{name}' maps to the label '{label}', which repo '{holder}' already holds"
         ));
     }
-    let fee = if operator { 0 } else { pricing().create_repo };
     if fee > 0 {
         debit(who, fee, "create_repo")?;
     }
@@ -1307,13 +1322,15 @@ pub async fn accept_transfer(repo: &str, who: &Principal) -> Result<(), String> 
 /// owner's approval (`awaits_owner`) of an offer they never made as owner,
 /// and the next ballot on it would offer the repo on.
 fn drop_pending_transfers(m: &mut RepoMeta, repo: &str) {
-    m.proposals.retain(|c| {
+    let mut list = pending_changes(repo, m);
+    list.retain(|c| {
         let transfer = matches!(c, PolicyChange::Transfer { .. });
         if transfer {
             VoteStore { repo }.save(&c.subject(), Vec::new());
         }
         !transfer
     });
+    save_pending(repo, m, &list);
 }
 
 /// Withdraw a repo's offer: whoever it was made to may always decline it;
@@ -1392,6 +1409,11 @@ pub enum PolicyChange {
     /// set this alone, the one part of what its pushes deploy that was
     /// not a vote.
     EvmDeploy { source_path: String, gas_limit: u64 },
+    /// The directory (or file) of the served commit the site is served
+    /// from (set_site). Added 2026-12: until then a governed repo's owner
+    /// set it alone, and could serve any page of an approved tree -- one
+    /// the voters approved as a test fixture, say -- as the site.
+    SiteRoot { root: String },
 }
 
 impl PolicyChange {
@@ -1406,6 +1428,8 @@ impl PolicyChange {
             PolicyChange::WasmDeploy { target, source_path } => format!("deploy {source_path} to canister {target}"),
             PolicyChange::DeployMode { mode } => format!("set the install mode to {mode}"),
             PolicyChange::EvmDeploy { source_path, gas_limit } => format!("deploy {source_path} to the EVM chain with a gas limit of {gas_limit}"),
+            PolicyChange::SiteRoot { root } if root.trim_matches('/').is_empty() => "serve the site from the repo's root".to_string(),
+            PolicyChange::SiteRoot { root } => format!("serve the site from {root}"),
         }
     }
 
@@ -1452,6 +1476,9 @@ impl PolicyChange {
                 Ok(())
             }
             PolicyChange::EvmDeploy { source_path, gas_limit } => crate::configs::check_evm(source_path, *gas_limit),
+            // The git side keeps the site config and applies it
+            // (`apply_site_root`); here only what it would refuse.
+            PolicyChange::SiteRoot { root } => ic_git_types::deploy::check_config_path("a site's root", root),
         }
     }
 }
@@ -1594,7 +1621,8 @@ pub async fn propose_policy_change(
         return Err(format!("{repo} requires no votes, so there is nothing to vote on; the owner changes its policy directly"));
     }
     let subj = change.subject();
-    let pending = m.proposals.contains(&change);
+    let mut list = pending_changes(repo, &m);
+    let pending = list.contains(&change);
     if !pending && decision != Vote::Approve {
         return Err(format!("no such policy change is pending on {repo}; a change is proposed by approving it"));
     }
@@ -1605,14 +1633,15 @@ pub async fn propose_policy_change(
             // would be refused here, so it is dropped, ballots and all,
             // rather than listed as pending for good.
             VoteStore { repo }.save(&subj, Vec::new());
-            m.proposals.retain(|p| p != &change);
+            list.retain(|p| p != &change);
+            save_pending(repo, &mut m, &list);
             save_meta(repo, &m);
             crate::mirrors::flush(repo).await;
             return Err(format!("{e}; the pending proposal is dropped"));
         }
         return Err(e);
     }
-    if !pending && held_proposals(repo, &m, who) >= MAX_HELD_PROPOSALS {
+    if !pending && held_proposals(repo, &list, who) >= MAX_HELD_PROPOSALS {
         return Err(format!(
             "{who} already approves {MAX_HELD_PROPOSALS} pending policy changes on {repo}; \
              withdraw one (a Reject ballot on it) or see one decided first"
@@ -1637,32 +1666,181 @@ pub async fn propose_policy_change(
     if tally.reached && decision != Vote::Approve {
         tally.reached = false;
     }
-    let mut apply_deploy = None;
+    let mut apply = None;
     if tally.reached {
         // `check` just passed on this same `m`, so this applies.
         change.apply_to(&mut m, repo)?;
         if matches!(change, PolicyChange::WasmDeploy { .. } | PolicyChange::DeployMode { .. } | PolicyChange::EvmDeploy { .. }) {
-            apply_deploy = Some(change.clone());
+            apply = Some(change.clone());
         }
-        VoteStore { repo }.save(&subj, Vec::new());
-        m.proposals.retain(|p| p != &change);
+        if let PolicyChange::SiteRoot { root } = &change {
+            // The git side keeps the site config, and may not take it (it
+            // is away, or frozen for the move): the change stays pending,
+            // ballots and all, until it has (`apply_site_root`), so the
+            // next approval applies one it did not take rather than its
+            // votes going with it. The round that reached it is numbered,
+            // so that only an application of this round clears it.
+            if !pending {
+                list.push(change.clone());
+            }
+            site_round_reached(repo, root);
+            apply = Some(change);
+        } else {
+            VoteStore { repo }.save(&subj, Vec::new());
+            list.retain(|p| p != &change);
+        }
     } else if tally.approvals == 0 {
         // The last approval it had was just replaced: withdrawn. The other
         // ballots go with it; they were on a change nobody proposes.
         VoteStore { repo }.save(&subj, Vec::new());
-        m.proposals.retain(|p| p != &change);
+        list.retain(|p| p != &change);
     } else if !pending {
-        m.proposals.push(change);
+        list.push(change);
     }
+    save_pending(repo, &mut m, &list);
     save_meta(repo, &m);
     crate::mirrors::flush(repo).await;
-    Ok((tally, apply_deploy))
+    Ok((tally, apply))
+}
+
+/// Apply a site root its votes reached (`propose_policy_change` returns
+/// it, still pending): ask the git side, which keeps the site config, to
+/// serve from it, and clear the change once it has. If it has not, the
+/// change stays pending with its ballots, and the next approval of it
+/// applies it.
+///
+/// What it applies and clears is the round of the change that has reached
+/// its votes, as numbered when it reached them (`site_round_reached`) and
+/// read before the git side is asked. Two approvals of a reached root can
+/// each be applying it at once; once one has cleared it, a voter may
+/// propose the same root again, a new round short of its votes. The other
+/// application, answered later, finds a round of another number, or none,
+/// and leaves it and its ballots be; one that starts only once its round
+/// is gone (its ballot's flush awaited first) finds no round that has
+/// reached, and asks nothing.
+pub async fn apply_site_root(repo: &str, change: &PolicyChange) -> Result<(), String> {
+    let PolicyChange::SiteRoot { root } = change else {
+        return Ok(());
+    };
+    let Some(round) = site_rounds(repo).get(root).copied() else {
+        // Applied (or withdrawn) by another ballot since this one reached
+        // it: a later round of the same root is not this ballot's.
+        return Ok(());
+    };
+    let failed = match crate::to_git::set_site(repo, root.clone()).await {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e),
+        Err(f) => Some(f.to_string()),
+    };
+    if let Some(e) = failed {
+        return Err(format!(
+            "the change has its votes, but the git side did not take the site root ({e}); \
+             it stays pending, and the next approval of it applies it"
+        ));
+    }
+    // Read again: other ballots may have landed while the git side
+    // answered. Cleared only if the round this applied is still the one
+    // pending: another application may have cleared it, and a new round of
+    // the same root begun.
+    if site_rounds(repo).get(root) != Some(&round) {
+        return Ok(());
+    }
+    if let Some(mut m) = meta(repo) {
+        let mut list = pending_changes(repo, &m);
+        VoteStore { repo }.save(&change.subject(), Vec::new());
+        list.retain(|p| p != change);
+        save_pending(repo, &mut m, &list);
+        save_meta(repo, &m);
+    }
+    Ok(())
+}
+
+/// The rounds of a repo's pending site roots that have reached their
+/// votes: root -> the round's number. A round is numbered when its votes
+/// first reach it and keeps the number until it leaves the pending list
+/// (`save_pending`), applied, withdrawn or dropped; the same root proposed
+/// again is a new round, numbered anew if it reaches. Numbers come from
+/// one counter and are never reused.
+const SITE_ROUNDS: &str = "tenancy:site-rounds:";
+const SITE_ROUND_NEXT: &str = "tenancy:site-round-next";
+
+fn site_rounds_key(repo: &str) -> String {
+    format!("{SITE_ROUNDS}{repo}")
+}
+
+fn site_rounds(repo: &str) -> BTreeMap<String, u64> {
+    crate::kv::get_json(&site_rounds_key(repo)).unwrap_or_default()
+}
+
+fn save_site_rounds(repo: &str, rounds: &BTreeMap<String, u64>) {
+    if rounds.is_empty() {
+        crate::kv::remove(&site_rounds_key(repo));
+    } else {
+        crate::kv::set_json(&site_rounds_key(repo), rounds);
+    }
+}
+
+/// The pending site root `root` has reached its votes: its round's number,
+/// given now if this is the ballot that first reached it.
+fn site_round_reached(repo: &str, root: &str) -> u64 {
+    let mut rounds = site_rounds(repo);
+    if let Some(n) = rounds.get(root) {
+        return *n;
+    }
+    let n: u64 = crate::kv::get_json(SITE_ROUND_NEXT).unwrap_or(1);
+    crate::kv::set_json(SITE_ROUND_NEXT, &(n + 1));
+    rounds.insert(root.to_string(), n);
+    save_site_rounds(repo, &rounds);
+    n
+}
+
+/// Where a repo's pending policy changes are kept: apart from its record
+/// (`RepoMeta`), which every call on the repo reads whole and which the
+/// rent tick and `create_repo`'s label check read for every repo. Up to
+/// `MAX_HELD_PROPOSALS` for each approver, with paths of up to
+/// `MAX_CONFIG_PATH` bytes: kept in the record, that was some 160 KB a
+/// repo's approvers could add for nothing, in every walk of all repos.
+const PENDING: &str = "tenancy:pending:";
+
+fn pending_key(repo: &str) -> String {
+    format!("{PENDING}{repo}")
+}
+
+/// The repo's pending policy changes: those kept apart, then any a record
+/// written before 2026-12 still holds (`RepoMeta::proposals`), which the
+/// next write of them moves out (`save_pending`).
+fn pending_changes(repo: &str, m: &RepoMeta) -> Vec<PolicyChange> {
+    let mut list: Vec<PolicyChange> = crate::kv::get_json(&pending_key(repo)).unwrap_or_default();
+    for c in &m.proposals {
+        if !list.contains(c) {
+            list.push(c.clone());
+        }
+    }
+    list
+}
+
+/// Keep `list` as the repo's pending changes, and take them out of a
+/// record that still held them; the caller saves `m`.
+fn save_pending(repo: &str, m: &mut RepoMeta, list: &[PolicyChange]) {
+    m.proposals.clear();
+    if list.is_empty() {
+        crate::kv::remove(&pending_key(repo));
+    } else {
+        crate::kv::set_json(&pending_key(repo), &list);
+    }
+    // A site root's round ends as it leaves the list, however it leaves.
+    let mut rounds = site_rounds(repo);
+    let before = rounds.len();
+    rounds.retain(|root, _| list.iter().any(|c| matches!(c, PolicyChange::SiteRoot { root: r } if r == root)));
+    if rounds.len() != before {
+        save_site_rounds(repo, &rounds);
+    }
 }
 
 /// The pending changes `who` holds an approval on.
-fn held_proposals(repo: &str, m: &RepoMeta, who: &Principal) -> usize {
+fn held_proposals(repo: &str, list: &[PolicyChange], who: &Principal) -> usize {
     let me = Approver::from(*who);
-    m.proposals
+    list
         .iter()
         .filter(|c| {
             VoteStore { repo }
@@ -1677,7 +1855,7 @@ fn held_proposals(repo: &str, m: &RepoMeta, who: &Principal) -> usize {
 pub fn proposals(repo: &str) -> Vec<Proposal> {
     let Some(m) = meta(repo) else { return Vec::new() };
     let pol = policy(&m);
-    m.proposals
+    pending_changes(repo, &m)
         .iter()
         .map(|change| {
             let subj = change.subject();
@@ -2152,6 +2330,22 @@ pub fn charge_action(repo: &str, cycles: u64, what: &str) -> Result<Option<Princ
     Ok(Some(owner))
 }
 
+/// Serve the repo's site from `root`, a directory or file of the served
+/// commit ("" = the repo's root): owner or operator. The git side keeps
+/// the config. On a governed repo it is the voters' (`PolicyChange::
+/// SiteRoot`): the root picks which page of an approved tree is the site
+/// its users load, as the deploy config picks which module its backend
+/// runs, and an owner who picked alone could serve one the voters
+/// approved as something else -- a test fixture, an old page.
+pub async fn set_site(repo: &str, who: &Principal, operator: bool, root: String) -> Result<(), String> {
+    let m = can_admin(repo, who, operator)?;
+    locked(&m, "the site root", Some("SiteRoot"))?;
+    match crate::to_git::set_site(repo, root).await {
+        Ok(r) => r,
+        Err(f) => Err(format!("the site config could not be set ({f}); try again")),
+    }
+}
+
 /// Name a site's own domains (docs/TENANCY.md, "Custom domains"), which
 /// the git side keeps: owner or operator. Each name the list adds, one the
 /// site does not hold already, is proven first (dns_proof): its DNS has a
@@ -2568,7 +2762,7 @@ mod tests {
             let e = propose_policy_change("t-evm-vote", &alice, bad, Vote::Approve, None).unwrap_err();
             assert!(e.contains(why), "{e}");
         }
-        assert!(meta("t-evm-vote").unwrap().proposals.is_empty());
+        assert!(proposals("t-evm-vote").is_empty());
         let good = change("token.hex", 3_000_000);
         assert_eq!(good.describe(), "deploy token.hex to the EVM chain with a gas limit of 3000000");
         let (t, apply) = propose_policy_change("t-evm-vote", &alice, good.clone(), Vote::Approve, None).unwrap();
@@ -2676,6 +2870,24 @@ mod tests {
 
     fn propose_policy_change(repo: &str, who: &Principal, change: PolicyChange, decision: Vote, reason: Option<String>) -> Result<(Tally, Option<PolicyChange>), String> {
         run(super::propose_policy_change(repo, who, change, decision, reason))
+    }
+
+    fn set_site(repo: &str, who: &Principal, operator: bool, root: &str) -> Result<(), String> {
+        run(super::set_site(repo, who, operator, root.into()))
+    }
+
+    /// A ballot as the endpoint casts it: a site root it reaches is then
+    /// applied at the git side.
+    fn propose_site(repo: &str, who: &Principal, root: &str) -> Result<Tally, String> {
+        let (t, apply) = propose_policy_change(repo, who, PolicyChange::SiteRoot { root: root.into() }, Vote::Approve, None)?;
+        if let Some(c) = apply {
+            run(super::apply_site_root(repo, &c))?;
+        }
+        Ok(t)
+    }
+
+    fn site_root(repo: &str) -> Option<String> {
+        ic_git_git::site::get_config(repo).map(|c| c.root)
     }
 
 
@@ -3553,12 +3765,12 @@ mod tests {
         let (t, _) = propose_policy_change("t-says-no", &v2, add.clone(), Vote::Reject, None).unwrap();
         assert_eq!((t.approvals, t.reached), (1, false));
         assert!(!has_role(&meta("t-says-no").unwrap(), &x, Role::Voter));
-        assert_eq!(meta("t-says-no").unwrap().proposals, vec![add.clone()]);
+        assert_eq!(proposals("t-says-no").into_iter().map(|p| p.change).collect::<Vec<_>>(), vec![add.clone()]);
         // An approval does: the first approver's own, said again.
         let (t, _) = propose_policy_change("t-says-no", &v1, add.clone(), Vote::Approve, None).unwrap();
         assert!(t.reached);
         assert!(has_role(&meta("t-says-no").unwrap(), &x, Role::Voter));
-        assert!(meta("t-says-no").unwrap().proposals.is_empty());
+        assert!(proposals("t-says-no").is_empty());
     }
 
     /// Governing locks the policy: the owner's mutators refuse what is now
@@ -3750,6 +3962,207 @@ mod tests {
         assert!(!proposals("t-gov").iter().any(|p| p.change == wasm(0)), "withdrawn");
         assert!(propose_policy_change("t-gov", &alice, wasm(0), Vote::Reject, None).is_err(), "and its ballots went with it");
         assert!(propose_policy_change("t-gov", &alice, wasm(99), Vote::Approve, None).is_ok());
+    }
+
+    /// A governed repo's site root is the voters', as its deploy config
+    /// is: the root picks which page of an approved tree its users load.
+    /// The owner's set_site is refused (an operator's too, as for every
+    /// locked change), and a SiteRoot change applies once the git side has
+    /// taken it; one it did not take stays pending with its ballots, and
+    /// the next approval applies it.
+    #[test]
+    fn a_governed_repos_site_root_is_a_vote() {
+        let git = Rc::new(Flaky::new());
+        crate::to_git::set_test_side(Some(git.clone()));
+        let (alice, v1, app) = (p(171), p(172), p(173));
+        credit(&alice, 10_000_000_000);
+        create_repo("t-site-gov", &alice, false).unwrap();
+        add_member("t-site-gov", &alice, false, v1, Role::Voter).unwrap();
+        set_site("t-site-gov", &alice, false, "site").unwrap();
+        assert_eq!(site_root("t-site-gov").as_deref(), Some("site"));
+        set_app_canister("t-site-gov", app).unwrap();
+        set_required_votes("t-site-gov", &alice, false, 1).unwrap();
+        mark_governed("t-site-gov", &alice).unwrap();
+
+        let e = set_site("t-site-gov", &alice, false, "test/fixture").unwrap_err();
+        assert!(e.contains("propose_policy_change (SiteRoot)"), "{e}");
+        let e = set_site("t-site-gov", &alice, true, "test/fixture").unwrap_err();
+        assert!(e.contains("propose_policy_change"), "{e}");
+        assert_eq!(site_root("t-site-gov").as_deref(), Some("site"), "unchanged");
+        // A root the git side would refuse is refused before any ballot.
+        let e = propose_site("t-site-gov", &v1, &"a".repeat(600)).unwrap_err();
+        assert!(e.contains("at most 512 bytes"), "{e}");
+
+        // K = 1: the proposer's approval reaches it, and it applies.
+        assert!(propose_site("t-site-gov", &v1, "web").unwrap().reached);
+        assert_eq!(site_root("t-site-gov").as_deref(), Some("web"));
+        assert!(proposals("t-site-gov").is_empty(), "applied, ballots cleared");
+
+        // The git side does not take it: it stays pending, reached, with
+        // its ballots, and the next approval applies it.
+        git.inject("set_site", Inject::NotDelivered);
+        let e = propose_site("t-site-gov", &v1, "app").unwrap_err();
+        assert!(e.contains("stays pending"), "{e}");
+        assert_eq!(site_root("t-site-gov").as_deref(), Some("web"));
+        let pending = proposals("t-site-gov");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].change, PolicyChange::SiteRoot { root: "app".into() });
+        assert!(pending[0].reached);
+        assert!(propose_site("t-site-gov", &alice, "app").unwrap().reached);
+        assert_eq!(site_root("t-site-gov").as_deref(), Some("app"));
+        assert!(proposals("t-site-gov").is_empty());
+        crate::to_git::set_test_side(None);
+    }
+
+    /// An application of a site root clears the round whose votes it
+    /// applied and no other. Two approvals of a reached root can each be
+    /// applying it, the change pending while the git side answers; once one
+    /// has cleared it, a voter may propose the same root again, a new round
+    /// short of its votes, and the other application, landing later, must
+    /// leave that round and its ballots be. So must one that starts only
+    /// after its round was applied: its ballot's other work (the mirrors'
+    /// flush) awaits first.
+    #[test]
+    fn a_site_roots_application_clears_only_the_round_it_applied() {
+        let git = Rc::new(Flaky::new());
+        crate::to_git::set_test_side(Some(git.clone()));
+        let repo = "t-site-round";
+        let (alice, v1, v2, app) = (p(177), p(178), p(179), p(180));
+        credit(&alice, 10_000_000_000);
+        create_repo(repo, &alice, false).unwrap();
+        add_member(repo, &alice, false, v1, Role::Voter).unwrap();
+        add_member(repo, &alice, false, v2, Role::Voter).unwrap();
+        set_app_canister(repo, app).unwrap();
+        set_required_votes(repo, &alice, false, 2).unwrap();
+        mark_governed(repo, &alice).unwrap();
+        let web = || PolicyChange::SiteRoot { root: "web".into() };
+
+        // Reached, and the git side did not take it: pending, reached.
+        assert!(!propose_site(repo, &v1, "web").unwrap().reached);
+        git.inject("set_site", Inject::NotDelivered);
+        assert!(propose_site(repo, &v2, "web").unwrap_err().contains("stays pending"));
+        assert!(proposals(repo)[0].reached);
+
+        // Alice's approval applies it; while its call to the git side is on
+        // its way, v1's approval applies it too, and v2 proposes it again.
+        git.meanwhile("set_site", move || {
+            use futures::FutureExt;
+            let (t, apply) = super::propose_policy_change(repo, &v1, web(), Vote::Approve, None).now_or_never().expect("ready").unwrap();
+            assert!(t.reached);
+            super::apply_site_root(repo, &apply.unwrap()).now_or_never().expect("ready").unwrap();
+            assert!(proposals(repo).is_empty(), "applied, by the approval that landed first");
+            let (t, _) = super::propose_policy_change(repo, &v2, web(), Vote::Approve, None).now_or_never().expect("ready").unwrap();
+            assert!(!t.reached, "a new round, one approval of two");
+        });
+        assert!(propose_site(repo, &alice, "web").unwrap().reached);
+        assert_eq!(site_root(repo).as_deref(), Some("web"));
+        let pending = proposals(repo);
+        assert_eq!(pending.len(), 1, "the new round stands");
+        assert_eq!((pending[0].approvals, pending[0].reached), (1, false));
+        assert_eq!(pending[0].ballots.len(), 1);
+
+        // An application that starts after its round was applied and a new
+        // one begun does nothing.
+        let (t, late) = propose_policy_change(repo, &v1, web(), Vote::Approve, None).unwrap();
+        assert!(t.reached);
+        assert!(propose_site(repo, &alice, "web").unwrap().reached);
+        assert!(proposals(repo).is_empty());
+        assert!(!propose_site(repo, &v2, "web").unwrap().reached);
+        let asked = git.count("set_site");
+        run(super::apply_site_root(repo, &late.unwrap())).unwrap();
+        assert_eq!(git.count("set_site"), asked, "nothing to apply: its round was");
+        assert_eq!(proposals(repo).len(), 1, "a later round is not the late application's to clear");
+        assert_eq!(proposals(repo)[0].approvals, 1);
+        crate::to_git::set_test_side(None);
+    }
+
+    /// A caller who cannot pay for a repo is refused before the git side
+    /// is asked anything: an update the caller pays nothing for should
+    /// cost this canister no call and no walk of every repo. A canister
+    /// calling create_repo is not filtered at ingress, so this is the only
+    /// place that holds it.
+    #[test]
+    fn creating_a_repo_checks_the_fee_before_asking_the_git_side() {
+        let git = Rc::new(Flaky::new());
+        crate::to_git::set_test_side(Some(git.clone()));
+        let poor = p(174);
+        let fee = pricing().create_repo;
+        assert!(fee > 0);
+        credit(&poor, fee - 1);
+        let e = create_repo("t-poor", &poor, false).unwrap_err();
+        assert!(e.contains("insufficient balance"), "{e}");
+        assert_eq!(git.count("check_new_repo"), 0, "the git side was not asked");
+        assert_eq!(balance(&poor), fee - 1);
+        credit(&poor, 1);
+        create_repo("t-poor", &poor, false).unwrap();
+        assert_eq!(balance(&poor), 0);
+        crate::to_git::set_test_side(None);
+    }
+
+    /// Pending policy changes are kept apart from the repo's record, which
+    /// every call on the repo reads, and the rent tick and create_repo read
+    /// for every repo: what a repo's approvers propose, up to the cap each,
+    /// does not grow it.
+    #[test]
+    fn pending_policy_changes_are_kept_apart_from_the_repo_record() {
+        let alice = p(175);
+        let app = p(176);
+        credit(&alice, 10_000_000_000);
+        create_repo("t-fat", &alice, false).unwrap();
+        let voters: Vec<Principal> = (0..7).map(|i| p(180 + i)).collect();
+        for v in &voters {
+            add_member("t-fat", &alice, false, *v, Role::Voter).unwrap();
+        }
+        set_required_votes("t-fat", &alice, false, 2).unwrap();
+        let small = serde_json::to_vec(&meta("t-fat").unwrap()).unwrap().len();
+        let path = |v: usize, i: usize| format!("{v}-{i}-{}.wasm", "a".repeat(480));
+        for (n, who) in std::iter::once(&alice).chain(voters.iter()).enumerate() {
+            for i in 0..MAX_HELD_PROPOSALS {
+                let change = PolicyChange::WasmDeploy { target: app.to_text(), source_path: path(n, i) };
+                assert!(!propose_policy_change("t-fat", who, change, Vote::Approve, None).unwrap().0.reached);
+            }
+        }
+        assert_eq!(proposals("t-fat").len(), 8 * MAX_HELD_PROPOSALS);
+        let fat = serde_json::to_vec(&meta("t-fat").unwrap()).unwrap().len();
+        assert_eq!(fat, small, "the record does not grow with what is proposed");
+        // Applied, it leaves the list as it would have left the record.
+        let change = PolicyChange::WasmDeploy { target: app.to_text(), source_path: path(0, 0) };
+        assert!(propose_policy_change("t-fat", &voters[0], change.clone(), Vote::Approve, None).unwrap().0.reached);
+        assert!(!proposals("t-fat").iter().any(|p| p.change == change));
+        assert_eq!(proposals("t-fat").len(), 8 * MAX_HELD_PROPOSALS - 1);
+    }
+
+    /// A record written before the changes were kept apart still holds its
+    /// pending ones: they are listed, ballots and all, and the next ballot
+    /// on the repo's changes moves them out of the record.
+    #[test]
+    fn pending_changes_a_record_still_holds_are_read_and_moved_out() {
+        let (alice, v1, v2, x) = (p(190), p(191), p(192), p(193));
+        credit(&alice, 10_000_000_000);
+        create_repo("t-legacy-pending", &alice, false).unwrap();
+        add_member("t-legacy-pending", &alice, false, v1, Role::Voter).unwrap();
+        add_member("t-legacy-pending", &alice, false, v2, Role::Voter).unwrap();
+        set_required_votes("t-legacy-pending", &alice, false, 2).unwrap();
+        let add = PolicyChange::AddVoter { principal: x };
+        assert!(!propose_policy_change("t-legacy-pending", &v1, add.clone(), Vote::Approve, None).unwrap().0.reached);
+        // As an earlier release wrote it: the change in the record, and
+        // nothing kept apart.
+        let mut m = meta("t-legacy-pending").unwrap();
+        m.proposals = vec![add.clone()];
+        crate::records::repo_meta_set("t-legacy-pending", &m);
+        crate::kv::remove(&pending_key("t-legacy-pending"));
+        let listed = proposals("t-legacy-pending");
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].change.clone(), listed[0].approvals), (add.clone(), 1));
+        // A ballot on another change writes the list: the record's change
+        // moves out with it, ballots kept.
+        let k = PolicyChange::RequiredVotes { k: 1 };
+        propose_policy_change("t-legacy-pending", &v2, k.clone(), Vote::Approve, None).unwrap();
+        assert!(meta("t-legacy-pending").unwrap().proposals.is_empty());
+        let listed: Vec<PolicyChange> = proposals("t-legacy-pending").into_iter().map(|p| p.change).collect();
+        assert_eq!(listed, vec![add.clone(), k]);
+        assert!(propose_policy_change("t-legacy-pending", &v2, add, Vote::Approve, None).unwrap().0.reached);
+        assert!(has_role(&meta("t-legacy-pending").unwrap(), &x, Role::Voter));
     }
 
     // --- phase 3 step 8: the flows that await the git side, against one that

@@ -872,14 +872,25 @@ Governing locks the policy, or the owner could set `k` to 0, or make
 themselves sole approver, and push anything:
 
 - `set_required_votes`, adding or removing a voter, `transfer_repo`,
-  `set_wasm_deploy` and `set_deploy_mode` are refused on a governed repo;
-  each names the path that takes it. Writers stay the owner's to manage:
-  a writer pushes, and a push deploys only once approved.
+  `set_wasm_deploy`, `set_deploy_mode`, `set_evm_deploy` and `set_site`
+  are refused on a governed repo; each names the path that takes it.
+  Writers stay the owner's to manage: a writer pushes, and a push deploys
+  only once approved. The site root is the voters' because it picks
+  which page of an approved tree the site's users load, as the deploy
+  config picks which module the backend runs: an owner choosing alone
+  could serve a page the voters approved as something else, a test
+  fixture or an old copy. Until 2026-12 `set_site` was the owner's on a
+  governed repo too. Two site calls stay the owner's: `set_site_domains`
+  says where the site is served, not what, and each name it adds is the
+  one its DNS points here (no vote binds a domain's DNS, whose holder can
+  point it anywhere); `evm_registry_publish_site` records what the git
+  side serves, the approved commit at the voted root, and records nothing
+  else.
 - `propose_policy_change(repo, change, decision, reason)` is that path: a
   ballot on the change itself -- `RequiredVotes { k }`, `AddVoter`,
   `RemoveVoter`, `Transfer { new_owner }`, `WasmDeploy { target,
-  source_path }`, `DeployMode { mode }` or `EvmDeploy { source_path,
-  gas_limit }` -- under the same rule as a
+  source_path }`, `DeployMode { mode }`, `EvmDeploy { source_path,
+  gas_limit }` or `SiteRoot { root }` -- under the same rule as a
   commit: approve, reject or object with a reason, counted over the
   current approvers, applied by the approval that finds approvals minus
   objections at `k`. Only an approval applies a change: one that came to
@@ -891,7 +902,17 @@ themselves sole approver, and push anything:
   refused), and a pending change whose approvals fall to none -- its
   approvers having replaced theirs with rejections -- is withdrawn,
   ballots and all. Each approver holds at most 8 pending changes that
-  way, so one voter can fill no one else's slots. A change nobody could
+  way, so one voter can fill no one else's slots. They are kept apart
+  from the repo's record, which every call on the repo reads, and the
+  rent tick and `create_repo` read for every repo: kept in it until
+  2026-12, they let a repo's approvers grow it to some 160 KB for
+  nothing. A `SiteRoot` is applied by the git side, which keeps the site
+  config: one it did not take (it was away, or frozen for the move)
+  stays pending, reported as reached, and the next approval of it
+  applies it. Applying clears only the round that reached its votes:
+  two approvals may be applying it at once, and once one has cleared
+  it the same root proposed again is a new round, which the other,
+  answered later, leaves with its ballots. A change nobody could
   apply (`k` of 0 or above the approvers, an unknown mode, an install
   mode with no deploy config, a source that is not `.wasm`, removing a
   non-voter) is refused before any

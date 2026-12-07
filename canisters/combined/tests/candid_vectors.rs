@@ -32,6 +32,7 @@ enum PolicyChange {
     AddVoter { principal: Principal },
     WasmDeploy { target: String, source_path: String },
     EvmDeploy { source_path: String, gas_limit: u64 },
+    SiteRoot { root: String },
 }
 
 #[derive(CandidType, Deserialize)]
@@ -142,6 +143,7 @@ fn print_vectors() {
         ("args:propose_required_votes", encode_args(("r", PolicyChange::RequiredVotes { k: 2 }, Vote::Object, Some("too few"))).unwrap()),
         ("args:propose_evm_deploy", encode_args(("r", PolicyChange::EvmDeploy { source_path: "token.hex".into(), gas_limit: 3_000_000 }, Vote::Approve, None::<String>)).unwrap()),
         ("args:propose_wasm_deploy", encode_args(("r", PolicyChange::WasmDeploy { target: p.to_text(), source_path: "app.wasm".into() }, Vote::Approve, None::<String>)).unwrap()),
+        ("args:propose_site_root", encode_args(("r", PolicyChange::SiteRoot { root: "web".into() }, Vote::Approve, None::<String>)).unwrap()),
         ("args:cast_ballot_approve", encode_args(("r", "0123456789abcdef0123456789abcdef01234567", Vote::Approve, None::<String>)).unwrap()),
         ("args:text,nat32", encode_args(("r", 2u32)).unwrap()),
         ("args:text,opt_nat32_some", encode_args(("r", Some(30u32))).unwrap()),

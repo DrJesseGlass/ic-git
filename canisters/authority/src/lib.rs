@@ -796,6 +796,9 @@ async fn propose_policy_change(
         Some(tenancy::PolicyChange::WasmDeploy { target, source_path }) => configs::set_wasm(&repo, target, source_path).await?,
         Some(tenancy::PolicyChange::DeployMode { mode }) => configs::set_mode(&repo, deploy::DeployMode::parse(&mode)?).await?,
         Some(tenancy::PolicyChange::EvmDeploy { source_path, gas_limit }) => configs::set_evm(&repo, source_path, gas_limit).await?,
+        // The site config is the git side's: the change stays pending
+        // until it has taken it.
+        Some(c @ tenancy::PolicyChange::SiteRoot { .. }) => tenancy::apply_site_root(&repo, &c).await?,
         _ => {}
     }
     Ok(BallotTally {
@@ -1134,13 +1137,10 @@ fn get_evm_deploy_status(repo: String) -> Option<deploy::EvmDeployStatus> {
 /// commit (the deploy-branch tip, or with votes required the newest approved
 /// commit), each response bound to its commit via X-Ic-Git-Commit. The
 /// authority decides; the git side keeps the config (phase 3, step 12c).
+/// On a governed repo the root is a vote (`SiteRoot`, propose_policy_change).
 #[ic_cdk::update]
 async fn set_site(repo: String, root: String) -> Result<(), String> {
-    tenancy::can_admin(&repo, &caller(), operator())?;
-    match to_git::set_site(&repo, root).await {
-        Ok(r) => r,
-        Err(f) => Err(format!("the site config could not be set ({f}); try again")),
-    }
+    tenancy::set_site(&repo, &caller(), operator(), root).await
 }
 
 /// Name the site's own domains (docs/TENANCY.md, "Custom domains"): the
