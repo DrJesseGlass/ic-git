@@ -1007,6 +1007,38 @@ there under a certificate the IC had issued for the domain. The two
 domains held then, `ic-git.com` and `evm-test.jesse.glass`, are held
 still.
 
+A domain no site holds is served nothing. At a Host that could be a
+domain and that no site here holds -- one a site gave up, or one being
+moved from one site to another, which the boundary nodes may still route
+to the git canister -- every path answers 404 but
+`/.well-known/ic-domains` (site.rs `host_of`). Until 2026-12 such a Host
+was the canister's own, and any site here, the index and the API were
+served on that domain's origin (an audit medium). A move of a domain
+from one site to another is two calls, giving it up and naming it, and
+the domain answers the 404 between them. The 404 passes the gateway
+where no host has an entry at its path more specific than the root
+wildcard; where one does (`/`, a site's URLs under `/site/`), the
+gateway finds the entry made for the canister host, refuses the 404,
+and shows an error page of its own: nothing of the canister either way.
+
+Open (audit 2026-12-05, a medium, left to a change of its own): the
+entries made for the canister's own host certify the response alone and
+not the Host, and the root wildcard declares no certification for any
+Host (certify.rs). So a replica or boundary node that lies can still
+pass, at a site's domain, an answer certified for the canister host at
+the same path (another repo's page at `/site/<repo>/...`), and anything
+at all at a path no entry covers more closely than the root wildcard.
+The honest canister serves neither there. Closing it is a change of what
+is certified: the canister host's entries made, as a domain's are, with
+the Host covered, once for each of its own hosts (`<id>.icp0.io`,
+`<id>.ic0.app`, the local one), and the declaration of no certification
+moved from the root wildcard to the paths whose answers cannot be
+certified ahead (`/api/`, the feeds, each `/<repo>.git/`), with the
+canister's 404 certified at the root in its place. That multiplies the
+canister host's entries by its hosts and the two methods, against the
+instruction caps the entries are held to (`DOMAIN_ENTRY_CAP`,
+`CROSS_CAP`), and has to be measured as they were.
+
 The owner pays a push's base fee for each call the git side takes, as
 for a push that stores nothing: like a push, it has the git canister
 certify the site again, here at every domain, and the fee goes to the

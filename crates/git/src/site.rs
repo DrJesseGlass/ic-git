@@ -160,14 +160,43 @@ pub(crate) fn host_name(host: &str) -> String {
     name.trim_end_matches('.').to_string()
 }
 
+/// What a request's Host names.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HostOf {
+    /// The canister itself: a host that could not be a domain
+    /// (`check_domain`: a gateway host naming a canister by its id, the
+    /// local one, an IP), or none. Nothing is walked to know it.
+    Canister,
+    /// One of a site's domains: the repo whose site it is.
+    Site(String),
+    /// A domain no site here holds: one a site gave up, or that is being
+    /// moved from one site to another, which the boundary nodes may route
+    /// here still. Nothing of this canister is served there but the
+    /// domains file and a 404: its own routes, the other sites under
+    /// `/site/` among them, are served at its own hosts only. Until
+    /// 2026-12 such a Host was the canister's, and any site here, the
+    /// index and the API were served on that domain's origin (an audit
+    /// medium).
+    Unheld,
+}
+
+/// What a request's Host names (`HostOf`).
+pub fn host_of(host: Option<&str>) -> HostOf {
+    let Some(host) = host else { return HostOf::Canister };
+    let name = host_name(host);
+    if check_domain(&name).is_err() {
+        return HostOf::Canister;
+    }
+    repo_for_domain(&name).map_or(HostOf::Unheld, HostOf::Site)
+}
+
 /// The repo whose site a request is for, by its Host: one of the site's
-/// domains. A host that could not be a domain (`check_domain`: a gateway
-/// host naming a canister by its id, the local one, an IP) is nobody's,
-/// without a walk.
+/// domains (`host_of`).
 pub fn repo_for_host(host: Option<&str>) -> Option<String> {
-    let name = host_name(host?);
-    check_domain(&name).ok()?;
-    repo_for_domain(&name)
+    match host_of(host) {
+        HostOf::Site(repo) => Some(repo),
+        HostOf::Canister | HostOf::Unheld => None,
+    }
 }
 
 /// `/.well-known/ic-domains`: every domain any site here is served at, one
@@ -1865,6 +1894,14 @@ mod tests {
             assert_eq!(repo_for_host(Some(none)), None, "{none}");
         }
         assert_eq!(repo_for_host(None), None);
+        // Of those, the ones that could be a domain are one nobody holds:
+        // the rest are the canister's own.
+        assert_eq!(host_of(Some("Other.Example.:443")), HostOf::Unheld);
+        assert_eq!(host_of(Some("app.example")), HostOf::Site("dom-b".into()));
+        for own in ["umobs-yiaaa-aaaab-agyrq-cai.icp0.io", "localhost:4950", "127.0.0.1", "[::1]:4950", "app.example:x", ""] {
+            assert_eq!(host_of(Some(own)), HostOf::Canister, "{own}");
+        }
+        assert_eq!(host_of(None), HostOf::Canister);
 
         // The well-known file: every site's domains, sorted.
         let file = domains_file();

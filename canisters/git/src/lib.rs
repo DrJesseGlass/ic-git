@@ -279,15 +279,20 @@ fn route(req: &HttpRequest) -> Route {
         return if read { Route::Domains } else { Route::NotFound };
     }
     // A site at its own domain: the whole origin is the site, from its
-    // root, and nothing else of this canister is reached there.
-    if let Some(repo) = site::repo_for_host(http::get_header(&req.headers, "host")) {
-        if !read {
-            return Route::NotFound;
+    // root, and nothing else of this canister is reached there. At a
+    // domain no site holds, nothing at all (site::HostOf::Unheld).
+    match site::host_of(http::get_header(&req.headers, "host")) {
+        site::HostOf::Site(repo) => {
+            if !read {
+                return Route::NotFound;
+            }
+            return Route::Site {
+                repo,
+                path: site::domain_path(path).to_string(),
+            };
         }
-        return Route::Site {
-            repo,
-            path: site::domain_path(path).to_string(),
-        };
+        site::HostOf::Unheld => return Route::NotFound,
+        site::HostOf::Canister => {}
     }
     if path == "/" {
         return Route::Index;
@@ -1087,5 +1092,53 @@ mod tests {
         let did = include_str!("../git.did");
         assert_eq!(ingress::against_did(did, rule), Vec::<String>::new());
         assert_eq!(ingress::stale(did, RULES), Vec::<String>::new());
+    }
+
+    /// A Host that could be a domain and that no site here holds is
+    /// answered 404, at every path but the domains file: the canister's
+    /// own routes, its sites under `/site/` among them, answer at its own
+    /// hosts only. Until 2026-12 such a Host -- a domain its site gave up
+    /// and the boundary nodes still route here, or one being moved from
+    /// one site to another -- fell through to them, and any site here,
+    /// the index and the API were served on that domain's origin (an
+    /// audit medium).
+    #[test]
+    fn a_domain_nobody_holds_is_served_nothing() {
+        use ic_dev_kit_rs::http::HttpRequest;
+        use ic_git_git::store::{self, ObjectType};
+        use ic_git_git::{mirror, site};
+        store::create_repo("web").unwrap();
+        assert!(mirror::set_approved("web", 1, None));
+        let page = store::put_object(ObjectType::Blob, b"<h1>web</h1>");
+        let mut root = b"100644 index.html\0".to_vec();
+        root.extend_from_slice(page.as_slice());
+        let tree = store::put_object(ObjectType::Tree, &root);
+        let commit = store::put_object(ObjectType::Commit, format!("tree {}\n\nweb\n", store::oid_hex(&tree)).as_bytes());
+        store::set_ref("web", &store::head_target("web").unwrap(), commit).unwrap();
+        site::set_config("web", String::new()).unwrap();
+        site::set_domains("web", vec!["held.example".into()]).unwrap();
+        let get = |host: Option<&str>, url: &str| {
+            let headers = host.map(|h| vec![("host".to_string(), h.to_string())]).unwrap_or_default();
+            let res = super::routed(&HttpRequest { method: "GET".into(), url: url.into(), headers, body: vec![] });
+            (res.status_code, String::from_utf8_lossy(&res.body).to_string())
+        };
+        let canister = "34koz-jyaaa-aaaab-ahejq-cai.icp0.io";
+        // At its own hosts the canister is itself; at the held domain the
+        // site is the whole origin.
+        for host in [None, Some(canister), Some("localhost:4943")] {
+            assert_eq!(get(host, "/site/web/").1, "<h1>web</h1>", "{host:?}");
+            assert_eq!(get(host, "/").0, 200, "{host:?}");
+        }
+        assert_eq!(get(Some("held.example"), "/").1, "<h1>web</h1>");
+        // At a domain nobody holds: nothing of it, at any path, but the
+        // domains file.
+        for host in ["gone.example", "Gone.Example:443", "www.held.example"] {
+            for url in ["/", "/site/web/", "/site/web/index.html", "/api/repos", "/web.git/info/refs?service=git-upload-pack", "/index.html"] {
+                let (status, body) = get(Some(host), url);
+                assert_eq!(status, 404, "{host} {url}: {body}");
+                assert!(!body.contains("web"), "{host} {url}: {body}");
+            }
+            assert_eq!(get(Some(host), "/.well-known/ic-domains"), (200, "held.example\n".to_string()));
+        }
     }
 }
