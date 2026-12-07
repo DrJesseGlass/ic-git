@@ -337,7 +337,7 @@ async fn run(cfg: &crate::evm::EvmConfig, minter: Principal, ledger: Principal, 
         return Ok(format!("what tenants have paid toward refills ({pool} wei) is under the minter's minimum of {minimum}"));
     }
     let read = crate::evm::read_float(cfg).await?;
-    let view = crate::gas::float_view(cfg.chain_id, read.max_fee)?;
+    let view = crate::evm::float_view(cfg.chain_id, read.max_fee)?;
     let Some(amount) = refill_amount(read.wei, view.floor, view.target, pool, fees, minimum)? else {
         return Ok(format!("the EOA holds {} wei, at or over its floor of {}", read.wei, view.floor));
     };

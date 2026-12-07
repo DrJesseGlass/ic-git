@@ -8,8 +8,8 @@ docs/TENANCY.md.** It replaces a first draft the same day that gave
 each repo an EVM address of its own. That draft was dropped because it
 spread ic-git's ETH over one address per repo and ruled out putting many
 records in one transaction. Companion
-to docs/TENANCY.md (who pays, in cycles) and `crates/authority/src/evm.rs`
-(the signer).
+to docs/TENANCY.md (who pays, in cycles) and `crates/evm-signer` (the
+signer; `crates/authority/src/evm.rs` holds it for ic-git).
 
 ## 1. What is wrong today
 

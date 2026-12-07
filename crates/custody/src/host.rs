@@ -1,5 +1,6 @@
 //! Where a journal or a book of gas balances keeps its state, and what time
-//! it is: the canister's.
+//! it is: the canister's. The EVM signer (ic-evm-signer) keeps its state
+//! in the same host.
 //!
 //! Each is a few JSON values under keys the canister names. Keeping them in
 //! the canister's own key-value store, under keys it already uses, means a
@@ -15,6 +16,8 @@ pub trait Host {
     fn get(&self, key: &str) -> Option<Vec<u8>>;
     /// Store `bytes` under `key`, replacing what was there.
     fn set(&self, key: &str, bytes: Vec<u8>);
+    /// Drop `key`, if it is there.
+    fn remove(&self, key: &str);
     /// Every key that starts with `prefix`, in order.
     fn keys_with_prefix(&self, prefix: &str) -> Vec<String>;
     /// Nanoseconds since the epoch: the IC's time, or a test's.
@@ -54,6 +57,9 @@ pub(crate) mod testing {
         }
         fn set(&self, key: &str, bytes: Vec<u8>) {
             MAP.with(|m| m.borrow_mut().insert(key.to_string(), bytes));
+        }
+        fn remove(&self, key: &str) {
+            MAP.with(|m| m.borrow_mut().remove(key));
         }
         fn keys_with_prefix(&self, prefix: &str) -> Vec<String> {
             MAP.with(|m| m.borrow().keys().filter(|k| k.starts_with(prefix)).cloned().collect())

@@ -296,7 +296,7 @@ fn arm(key: &str, ask: u64, secs: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::evm::{SendLock, Turn};
+    use crate::evm::{Turn, SIGNER};
     use crate::provenance::{canister_record, git_record, CANISTER_KEY};
     use futures::executor::block_on;
 
@@ -407,9 +407,9 @@ mod tests {
     #[test]
     fn a_record_waits_for_the_send_in_flight_and_goes_first() {
         configured();
-        let tenant = SendLock::acquire(Turn::Next).expect("a tenant's send");
+        let tenant = SIGNER.lock(Turn::Next).expect("a tenant's send");
         let land = async |_: Record| -> Result<TxOutcome, SendError> {
-            let _own = SendLock::acquire(Turn::Reserved).map_err(SendError::before)?;
+            let _own = SIGNER.lock(Turn::Reserved).map_err(SendError::before)?;
             Ok(tx())
         };
         let e = block_on(ask_with(canister_record(COMMIT, HASH).unwrap(), &land, &no_info)).unwrap_err();
@@ -421,13 +421,13 @@ mod tests {
 
         drop(tenant);
         assert_eq!(armed(), vec![(CANISTER_KEY.to_string(), ask, 0)], "tried as soon as the lock is free");
-        let e = SendLock::acquire(Turn::Next).err().expect("another tenant's send must wait");
+        let e = SIGNER.lock(Turn::Next).err().expect("another tenant's send must wait");
         assert!(e.contains("ic-git's own registry record goes out first"), "{e}");
 
         assert_eq!(block_on(attempt(CANISTER_KEY, ask, &land, &no_info)), Tried::Published(tx()));
         assert!(!waiting() && pending().is_empty());
         assert!(armed().is_empty(), "nothing else waited");
-        drop(SendLock::acquire(Turn::Next).expect("tenants' sends go on"));
+        drop(SIGNER.lock(Turn::Next).expect("tenants' sends go on"));
     }
 
     /// Two records waiting go one after the other: the first one's send
@@ -441,10 +441,10 @@ mod tests {
             Ok(CanisterInfo { controllers: vec![], module_hash: Some(hex::decode(HASH).unwrap()) })
         };
         let land = async |_: Record| -> Result<TxOutcome, SendError> {
-            let _own = SendLock::acquire(Turn::Reserved).map_err(SendError::before)?;
+            let _own = SIGNER.lock(Turn::Reserved).map_err(SendError::before)?;
             Ok(tx())
         };
-        let tenant = SendLock::acquire(Turn::Next).unwrap();
+        let tenant = SIGNER.lock(Turn::Next).unwrap();
         block_on(ask_with(canister_record(COMMIT, HASH).unwrap(), &land, &runs)).unwrap_err();
         block_on(ask_with(git_record(COMMIT, HASH).unwrap(), &land, &runs)).unwrap_err();
         assert!(pending().iter().all(|p| p.waiting_for_lock));

@@ -339,7 +339,7 @@ contracts to EVM chains), with two changes:
 1. Send the deploy to the CREATE2 factory (salt + init code) instead of a raw
    CREATE, so the address is deterministic rather than nonce-dependent.
 2. Derive and record the CREATE2 address explicitly. The canister's current
-   derivation in `crates/authority/src/evm.rs`
+   derivation in `crates/evm-signer/src/signer.rs`
    (`contract_address: to.is_none().then(|| checksum_address(&create_address(&from, nonce)))`)
    only fires for a raw CREATE, where `to` is None. A factory deploy sets
    `to = Some(factory)`, so that field comes back None,
