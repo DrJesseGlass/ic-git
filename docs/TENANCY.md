@@ -1008,12 +1008,28 @@ path, and nothing else of the canister (no git, no `/api/`, no other
 site) is reached there. The bytes, and the `X-Ic-Git-*` headers that bind
 them to their commit, are the same as at `/site/<repo>/`.
 
-On the canister's own host every site shares one origin with every other
-site there, the console included: a page of one can script a page of
-another that the browser has open, and read what it keeps in the browser.
-A site that must be kept apart from the rest is served at a domain of its
-own, as the console is (see "Console" below). The shared host keeps one
-thing apart: `/site/<repo>` without the
+On the canister's own host every site is at one origin, the host's, with
+every other site there and with the canister's own pages. So every answer
+of the `/site` family there carries a sandbox, certified with the rest of
+the answer (`crates/git/src/site.rs`, `SITE_SANDBOX`):
+
+    Content-Security-Policy: sandbox allow-scripts allow-forms allow-modals
+      allow-popups allow-popups-to-escape-sandbox allow-downloads
+
+Without `allow-same-origin`, each page there has an origin of its own
+that no other page shares: a page of one site cannot script a page of
+another, nor read what it keeps in the browser. Until 2026-12 it could
+(audit 2026-12-05, H3b). What a page gives up at the shared host:
+cookies, `localStorage`, `sessionStorage` and IndexedDB (each throws),
+service workers, a wallet or an Internet Identity login that asks for the
+page's origin, and `history.pushState` to another path. Scripts, forms,
+dialogs, downloads and popups run; a popup opens outside the sandbox, and
+a site page it opens is sandboxed by its own answer. A site that needs
+any of what it gives up has it at a domain of its own, whose origin is
+the site's and is not sandboxed, as the console is kept apart at one
+(see "Console" below). The extensions keep the sandbox in the policy
+they pin on a checked page (docs/EXTENSION.md). The shared host keeps one
+more thing apart: `/site/<repo>` without the
 trailing slash answers with a redirect to `/site/<repo>/` (308), never
 with the root itself. That URL's directory is `/site/`, every site's, so
 a script answered there could be registered as a service worker for all of
@@ -1036,9 +1052,10 @@ or after a `--`, which a gateway takes as a prefix and drops), since the
 gateways add domains and a site holding `<this canister>.<one of
 them>` would be served there in the canister's place, index, git and
 API. One
-repo holds a domain at a time: a second repo is refused it until the first
-gives it up, which an operator may do on any repo. A site has at most
-eight. Naming a domain does not turn serving on: `set_site` first.
+repo holds a domain at a time: another repo names it only with the
+domain's proof (below), which moves it there in the one call, and an
+operator may take it off any repo. A site has at most eight. Naming a
+domain does not turn serving on: `set_site` first.
 
 A domain is a site's only with its proof: a TXT record at
 `_ic-git.<domain>` whose text is the repo's name (for the repo `my-app`
@@ -1051,9 +1068,12 @@ dns_proof.rs). Both must find it: neither alone can give a domain away,
 and a record one has and the other not yet is refused, to be asked
 again a few minutes later. An operator's call is proven as an owner's
 is. A name the site holds already is not looked up again, and taking
-names off needs no proof; the record may stay, since nothing reads it
-again unless the domain is given up and named anew. One change of a
-site's domains runs at a time. Until 2026-12 a domain was the first
+names off needs no proof; the record may stay while the repo keeps the
+domain, and nothing reads it again unless another list names the domain.
+Once the domain is another repo's, the record that reads the old repo's
+name should go: while it stays, that repo can take the domain back as
+below. One change of a site's domains runs at a time. Until 2026-12 a
+domain was the first
 repo's to name it (an audit medium): a repo could take a domain its
 owner had not named yet, keeping it from them, and where the domain's
 DNS already led to the git canister (records written before the domain
@@ -1063,15 +1083,38 @@ there under a certificate the IC had issued for the domain. The two
 domains held then, `ic-git.com` and `evm-test.jesse.glass`, are held
 still.
 
+A domain moves from one site to another in one call. Its owner makes the
+TXT record at `_ic-git.<domain>` read the new repo's name (and drops the
+one that reads the old repo's), and the new repo's owner names the
+domain in its list: the authority proves it as it proves any name a list
+adds, and sends the git side the names it proved with the list. A name
+another site holds moves when it is among them, and the holder loses
+that name and nothing else: its other domains, its root and its pages
+stay as they are (git site.rs `set_domains`). In the same message the
+git canister certifies the holder's entries at the domain away and the
+new site's in (certify.rs `domains_taken`), so the domain is served as
+the one site or the other, certified as that site, and never as neither.
+A site too large for one message's certification goes on in the steps
+after it (certify.rs, `IN_UPDATE`), as when a domain is named anew. The
+git side refuses a list that names a domain the site does not hold when
+the list lands and the call did not prove, whether another site holds it
+or none does: a name the site held when the authority read its list is
+not looked up again, so if another site takes it before the list lands
+(and even if that site gives it up again), the list fails rather than
+taking it back unproven. One call takes from one other site at a time,
+so the holder's entries it removes are at most one site's
+(`DOMAIN_ENTRY_CAP`) and fit the message beside the new site's. Until
+2026-12 a move was two calls, the holder's giving the domain up and the
+new site's naming it, and the domain answered the 404 below between
+them.
+
 A domain no site holds is served nothing. At a Host that could be a
-domain and that no site here holds -- one a site gave up, or one being
-moved from one site to another, which the boundary nodes may still route
-to the git canister -- every path answers 404 but
-`/.well-known/ic-domains` (site.rs `host_of`). Until 2026-12 such a Host
-was the canister's own, and any site here, the index and the API were
-served on that domain's origin (an audit medium). A move of a domain
-from one site to another is two calls, giving it up and naming it, and
-the domain answers the 404 between them. The 404 passes the gateway
+domain and that no site here holds -- one a site gave up, which the
+boundary nodes may still route to the git canister -- every path
+answers 404 but `/.well-known/ic-domains` (site.rs `host_of`). Until
+2026-12 such a Host was the canister's own, and any site here, the
+index and the API were served on that domain's origin (an audit
+medium). The 404 passes the gateway
 where no host has an entry at its path more specific than the root
 wildcard; where one does (`/`, a site's URLs under `/site/`), the
 gateway finds the entry made for the canister host, refuses the 404,
@@ -1100,6 +1143,8 @@ for a push that stores nothing: like a push, it has the git canister
 certify the site again, here at every domain, and the fee goes to the
 git canister's pool. A call the git side refuses, or that does not reach
 it, is refunded; an operator's call and an exempt repo pay nothing. A
+call that moves a domain is the new site's, paid for by its owner as
+any other: the holder's owner pays nothing for the name it loses. A
 list of more than eight is refused by both sides before anything else is
 done with it, a repeat counting, and the list the site already has is
 taken without certifying anything. Until 2026-11 the call was free and

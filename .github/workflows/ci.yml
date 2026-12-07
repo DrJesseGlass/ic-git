@@ -69,14 +69,18 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+      # Against main's release list too: a version listed there never
+      # changes (core/RELEASES).
       - name: Copies in step
         run: |
-          node tools/sync-core.mjs --check
+          git fetch -q --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+          node tools/sync-core.mjs --check --base origin/main
           node tools/extension-sums.mjs --check extension extension-firefox
           node tools/vendor-bls.mjs --check
       - name: Offline tests
         run: |
           node tools/certified-test.mjs
+          node tools/core-releases-test.mjs
           node tools/cycles-watch-test.mjs
           node tools/loader-test.mjs --offline
           node tools/extension-sums-test.mjs

@@ -549,8 +549,12 @@ const Routes = (() => {
   const GIT = Routes.originOf(HERE, Routes.hostOf(HERE));
   // Its headers reach the page only from its own origin: cross-origin the
   // gateway exposes none of ours (access-control-expose-headers is its
-  // own list), so there the commit comes from a body.
-  const SAME = GIT === location.origin;
+  // own list), so there the commit comes from a body. The page's origin
+  // is globalThis.origin, not location.origin: at /site/ on the canister's
+  // host the page is sandboxed (docs/TENANCY.md, "Custom domains"), its
+  // origin is "null" while its URL's is the host's, and every fetch it
+  // makes is cross-origin.
+  const SAME = GIT === globalThis.origin;
   async function api(path) {
     const r = await fetch(GIT + '/api/' + path, { headers: { 'Accept': 'application/json' } });
     const ct = r.headers.get('content-type') || '';
@@ -1325,7 +1329,7 @@ const Console = (() => {
         ? form('f-deploy', [{ name: 'path', placeholder: 'path in the commit, e.g. app.wasm (.wasm, .wat or .lang)' }], 'deploy on push into the app canister') + '<p id="f-deploy-st" class="status"></p>'
         : '<p class="muted">create the app canister above, then choose what each push deploys into it.</p>') +
       form('f-site', [{ name: 'root', placeholder: 'directory to serve, e.g. site (empty = repo root)' }], 'serve as site') + '<p id="f-site-st" class="status"></p>' +
-      form('f-domains', [{ name: 'domains', placeholder: 'its own domains, space-separated, e.g. app.example www.app.example (empty = none)' }], 'serve at these domains') + '<p class="muted">at most 8; each domain added needs a DNS TXT record at _ic-git.&lt;domain&gt; that reads this repo\'s name, which ic-git looks up; each change is charged to the owner as a push that stores nothing, and the lookups of the domains it adds.</p><p id="f-domains-st" class="status"></p>' +
+      form('f-domains', [{ name: 'domains', placeholder: 'its own domains, space-separated, e.g. app.example www.app.example (empty = none)' }], 'serve at these domains') + '<p class="muted">at most 8; each domain added needs a DNS TXT record at _ic-git.&lt;domain&gt; that reads this repo\'s name, which ic-git looks up, and one another site holds moves here with it; each change is charged to the owner as a push that stores nothing, and the lookups of the domains it adds.</p><p id="f-domains-st" class="status"></p>' +
       // Shown once the site config lands and says the repo is served: the
       // record attests the served entrypoint, so there is nothing to publish
       // for a repo that serves no site.

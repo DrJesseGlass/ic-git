@@ -121,6 +121,23 @@ as `bls12-381.js` in both extension packages, which load it first
 registry record is its hash, so the loader is republished when the core
 changes; the extensions' SHA256SUMS likewise.
 
+Other projects carry a copy too: ic-vote vendors both files
+(`tools/sync-ic-git-core.mjs` there) to read its canisters' module
+hashes and controllers. For them the core is a package with versions.
+`Verifier.VERSION` names the text, and `core/RELEASES` lists each
+version, oldest first, with the sha256 of `core/verifier.js` and of
+`core/bls12-381.js` (each file's text without its final newline, the
+hash ic-vote's header records) and what changed, security fixes named:
+1.0.0 is the first, the core with the hash-tree shape fix of the
+2026-12-05 review, and any copy from before it should be replaced. A
+listed version never changes, so a change to either file is a new
+version: raise `VERSION`, run `node tools/sync-core.mjs --release`, and
+write the notes. `node tools/sync-core.mjs --check` fails until the list
+names the files as they are, and CI runs it with `--base origin/main`,
+which also fails if a version main lists was changed or dropped
+(`tools/core-releases-test.mjs`). A consumer pins a version and checks
+its copy's hashes against the list.
+
 ## Tests
 
 `tools/certified-test.mjs`:

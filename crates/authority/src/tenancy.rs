@@ -2357,6 +2357,14 @@ pub async fn set_site(repo: &str, who: &Principal, operator: bool, root: String)
 /// resolver answers it. An operator's call is proven as an owner's is.
 /// Until 2026-12 a domain was the first repo's to name it.
 ///
+/// The names proven go to the git side with the list, and a domain
+/// another site holds moves to this one if it is among them: in the one
+/// call, the holder losing that name and nothing else (git site.rs
+/// `set_domains`). A held name not proven in this call is refused there.
+/// Until 2026-12 every held name was, and a move was two calls, the
+/// holder's giving the domain up and this one's naming it, with the
+/// domain served nothing between them.
+///
 /// The owner pays a push's base fee for it, as for a push that stores
 /// nothing: like a push it has the git side certify the site again, at
 /// each domain, and the fee funds the git canister. The owner also pays
@@ -2377,8 +2385,12 @@ thread_local! {
     /// The repos whose domains a call is changing. The names a list adds
     /// are proven against what the site held when it was read, so no other
     /// change of its domains may land in between (a list read before an
-    /// operator cleared a domain would put it back unproven). Heap: an
-    /// upgrade ends every call.
+    /// operator cleared a domain would put it back unproven). Another
+    /// site's call may still take one of its names in between, with that
+    /// name's proof: the git side then refuses the list, since the name
+    /// is not among those this call proved, rather than give it back
+    /// unproven, whether that site still holds it or has given it up
+    /// since. Heap: an upgrade ends every call.
     static DOMAINS_BUSY: std::cell::RefCell<std::collections::BTreeSet<String>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
 }
 
@@ -2450,7 +2462,10 @@ pub(crate) async fn set_site_domains_with<D: crate::dns_proof::Dns>(dns: &D, rep
             crate::funding::earn(fee);
         }
     };
-    match crate::to_git::set_site_domains(repo, names).await {
+    // What this call proved, by which the git side moves a name another
+    // site holds; nothing else of the list is taken from anyone.
+    let proven: Vec<String> = added.iter().map(|d| d.to_string()).collect();
+    match crate::to_git::set_site_domains(repo, names, proven).await {
         Ok(Ok(())) => {
             earned();
             Ok(())
@@ -4430,6 +4445,63 @@ mod tests {
         crate::to_git::set_test_side(None);
     }
 
+    /// A domain another site holds moves to this one with its proof, in
+    /// the one call: the names the authority proved go to the git side
+    /// with the list, and only those are taken. A name the site held when
+    /// its list was read is not looked up again, so one another site
+    /// takes before the list lands is not taken back: the list is
+    /// refused, and its fee refunded.
+    #[test]
+    fn a_held_domain_moves_with_its_proof_and_only_with_it() {
+        let git = Rc::new(Flaky::new());
+        crate::to_git::set_test_side(Some(git.clone()));
+        let (ann, ben) = (p(76), p(77));
+        for (who, repo) in [(&ann, "t-mv-a"), (&ben, "t-mv-b")] {
+            credit(who, 10_000_000_000);
+            create_repo(repo, who, false).unwrap();
+            run(crate::to_git::set_site(repo, String::new())).unwrap().unwrap();
+        }
+        let fee = pricing().push_base;
+        let held = |repo: &str| run(crate::to_git::site_domains(repo)).unwrap().unwrap();
+        let name = |dns: &Proofs, repo: &str, who: &Principal, domains: &[&str]| {
+            run(super::set_site_domains_with(dns, repo, who, false, domains.iter().map(|d| d.to_string()).collect()))
+        };
+        let ann_dns = Proofs(vec![("app.example", "t-mv-a"), ("www.app.example", "t-mv-a"), ("new.example", "t-mv-a")], Default::default());
+        name(&ann_dns, "t-mv-a", &ann, &["app.example", "www.app.example"]).unwrap();
+
+        // A record that reads the holder's name proves nothing for another.
+        let before = balance(&ben);
+        let e = name(&ann_dns, "t-mv-b", &ben, &["app.example"]).unwrap_err();
+        assert!(e.contains("app.example is not shown to be this site's"), "{e}");
+        assert_eq!(held("t-mv-a"), ["app.example", "www.app.example"]);
+        assert_eq!(balance(&ben), before - 2_000);
+
+        // One that reads the taker's: the domain moves, in the one call,
+        // paid for as any change of the taker's domains is.
+        let ben_dns = Proofs(vec![("app.example", "t-mv-b"), ("www.app.example", "t-mv-b")], Default::default());
+        let (ann_before, ben_before) = (balance(&ann), balance(&ben));
+        let calls = git.count("set_site_domains");
+        name(&ben_dns, "t-mv-b", &ben, &["app.example"]).unwrap();
+        assert_eq!(git.count("set_site_domains"), calls + 1);
+        assert_eq!(held("t-mv-b"), ["app.example"]);
+        assert_eq!(held("t-mv-a"), ["www.app.example"], "the holder keeps the rest");
+        assert_eq!((balance(&ann), balance(&ben)), (ann_before, ben_before - fee - 2_000));
+
+        // ann's list keeps www.app.example, held when it is read, and adds
+        // new.example; ben takes www.app.example while the list is on its
+        // way. It lands refused: www.app.example was not proven for it.
+        git.meanwhile("set_site_domains", || {
+            ic_git_git::site::set_domains("t-mv-b", vec!["app.example".into(), "www.app.example".into()], vec!["www.app.example".into()]).unwrap();
+        });
+        let ann_before = balance(&ann);
+        let e = name(&ann_dns, "t-mv-a", &ann, &["www.app.example", "new.example"]).unwrap_err();
+        assert!(e.contains("\"www.app.example\" is held by t-mv-b"), "{e}");
+        assert_eq!(held("t-mv-b"), ["app.example", "www.app.example"]);
+        assert!(held("t-mv-a").is_empty());
+        assert_eq!(balance(&ann), ann_before - 2_000, "the lookups of new.example made, the fee refunded");
+        crate::to_git::set_test_side(None);
+    }
+
     /// While one change of a site's domains waits on its lookups, another
     /// of the same site's is refused: what the first read of the site could
     /// change before it lands. Once it has landed, the next is taken.
@@ -4515,8 +4587,8 @@ mod tests {
             self.real.set_site(repo, root)
         }
 
-        fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
-            self.real.set_site_domains(repo, domains)
+        fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
+            self.real.set_site_domains(repo, domains, proven)
         }
         fn site_domains<'a>(&'a self, repo: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Option<Vec<String>>>> {
             self.real.site_domains(repo)
@@ -4616,8 +4688,8 @@ mod tests {
         fn set_site<'a>(&'a self, repo: &'a str, root: String) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
             self.real.set_site(repo, root)
         }
-        fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
-            self.real.set_site_domains(repo, domains)
+        fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Result<(), String>>> {
+            self.real.set_site_domains(repo, domains, proven)
         }
         fn site_domains<'a>(&'a self, repo: &'a str) -> ic_git_types::side::Fut<'a, ic_git_types::side::Reply<Option<Vec<String>>>> {
             self.real.site_domains(repo)

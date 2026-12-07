@@ -140,8 +140,8 @@ impl GitSide for Git {
         ready(Ok(crate::transfer::check_unfrozen().and_then(|()| crate::site::set_config(repo, root))))
     }
 
-    fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>) -> Fut<'a, Reply<Result<(), String>>> {
-        ready(Ok(crate::transfer::check_unfrozen().and_then(|()| crate::site::set_domains(repo, domains))))
+    fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>) -> Fut<'a, Reply<Result<(), String>>> {
+        ready(Ok(crate::transfer::check_unfrozen().and_then(|()| crate::site::set_domains(repo, domains, proven))))
     }
 
     fn site_domains<'a>(&'a self, repo: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>> {

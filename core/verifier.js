@@ -18,8 +18,15 @@
 // worker can importScripts it, and node can evaluate it. It also runs
 // inside the loader's <script>, so its text must never hold the comment
 // opener or a script end tag (see the scanner block below).
+//
+// It is also a package other projects carry a copy of (ic-vote vendors it
+// whole): Verifier.VERSION names this text, and core/RELEASES lists every
+// version with the sha256 of this file and of core/bls12-381.js, and what
+// changed. A change here is a new version: tools/sync-core.mjs --check
+// fails until VERSION and core/RELEASES say so (`--release`).
 const Verifier = (() => {
   'use strict';
+  const VERSION = '1.0.0';
   const te = new TextEncoder(), td = new TextDecoder();
   // The IC's DER wrapping of a 96-byte BLS12-381 G2 public key: a fixed
   // 37-byte prefix, the algorithm identifier, then the key.
@@ -1084,6 +1091,6 @@ function unverifiableSubresource(servedPath, body) {
     return out;
   }
 
-  return { verify, derivePolicy, readCanisterState, checkBackends, DEFAULTS };
+  return { verify, derivePolicy, readCanisterState, checkBackends, DEFAULTS, VERSION };
 })();
 // === end core ===

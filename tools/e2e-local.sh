@@ -696,6 +696,16 @@ expect "  ...and HEAD, which is the same answer" "$(curl -s -I -o /dev/null -w '
 expect "  ...its miss" "$(at_gateway /site/e2e-app/nope)" '^not found in site bundle +404$'
 expect "  ...a slash after a file is a miss" "$(at_gateway /site/e2e-app/b.txt/)" '^not found in site bundle +404$'
 expect "  ...a repo with no site" "$(at_gateway /site/nope/)" '^no site configured for repo +404$'
+# Every answer of the /site family at the canister's host is sandboxed:
+# the sites share the host's origin, and the sandbox gives each page one
+# of its own (crates/git/src/site.rs, SITE_SANDBOX). The verifying
+# gateway checks the header with the rest of the answer.
+csp_at() { curl -s -D - -o /dev/null "$1" | tr -d '\r' | sed -n 's/^[Cc]ontent-[Ss]ecurity-[Pp]olicy: //p'; }
+SANDBOX='^sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads$'
+expect "a site page at the canister host is sandboxed, through the verifying gateway" "$(csp_at "http://$NHOST/site/e2e-app/")" "$SANDBOX"
+expect "  ...its miss" "$(csp_at "http://$NHOST/site/e2e-app/nope")" "$SANDBOX"
+expect "  ...a repo with no site" "$(csp_at "http://$NHOST/site/nope/")" "$SANDBOX"
+expect "  ...and at the raw host" "$(csp_at "http://$HOST/site/e2e-app/")" "$SANDBOX"
 # Without the slash, a site's address is a redirect to its root, never the
 # root itself: that URL's directory is every site's (docs/TENANCY.md,
 # "Custom domains"). Certified as a redirect, so the query is dropped.
@@ -752,6 +762,7 @@ expect "  ...certified, at the verifying gateway" "$(at_gateway /.well-known/ic-
 # same paths, the index and its 404 beside them, through the gateway.
 # (candid prints the quotes inside the expression's text escaped)
 expect "the site at its domain, certified by its Host" "$(at_host app.example /)" 'certified_request_headers:\[\\"host\\"\].*"IC-Certificate"'
+refuse "  ...and not sandboxed: the domain's origin is the site's own" "$(at_host app.example /)" '"Content-Security-Policy"; "sandbox'
 expect "  ...a file of it, at its other domain" "$(at_host www.app.example /index.html)" 'certified_request_headers:\[\\"host\\"\].*"IC-Certificate"'
 expect "  ...and its miss, at the root wildcard" "$(at_host app.example /nope)" 'not found in site bundle.*expr_path=:2dn3gmlodHRwX2V4cHJjPCo\+:'
 # Under /site/ the canister host holds its sites: the domain's 404 is at
@@ -791,6 +802,27 @@ expect "a domain given up is served nothing: not a site under /site/" "$(at_host
 refuse "  ...nor the index" "$(at_host www.app.example /)" 'repos:'
 expect "  ...nor the API" "$(at_host www.app.example /api/e2e-app/info)" 'status_code = 404'
 expect "  ...but the domains file" "$(at_host www.app.example /.well-known/ic-domains)" 'status_code = 200'
+# A domain moves from one site to another in one call, with its proof
+# (docs/TENANCY.md, "Custom domains"): the holder loses that name and
+# nothing else, and the domain is served as the one site or the other,
+# each certified there as itself. Until 2026-12 a move was two calls, and
+# the domain answered the 404 above between them.
+expect "the site names the domain it gave up again" "$(ic "$TEN" set_site_domains '("e2e-app", vec { "app.example"; "www.app.example" })')" 'Ok'
+expect "another site is refused a held domain without its proof" "$(ic "$TEN" set_site_domains '("e2e-doubled", vec { "www.app.example" })')" 'www.app.example is not shown to be this site..?s: .*reads .{1,2}e2e-doubled'
+expect "  ...which stays the holder's" "$(at_host www.app.example /index.html)" 'X-Ic-Git-Repo"; "e2e-app".*status_code = 200'
+dns '{"a": {"_ic-git.app.example": ["e2e-app"], "_ic-git.www.app.example": ["e2e-doubled"]}, "b": {"_ic-git.app.example": ["other", "e2e-app"], "_ic-git.www.app.example": ["e2e-doubled"]}}'
+expect "with its proof the other site takes it, in one call" "$(ic "$TEN" set_site_domains '("e2e-doubled", vec { "www.app.example" })')" 'Ok'
+expect "  ...served there as that site" "$(at_host www.app.example /)" 'X-Ic-Git-Repo"; "e2e-doubled".*status_code = 200'
+expect "  ...the holder keeps its other domain" "$(flat "$(ic "$TEN" get_site '("e2e-app")' --query)")" 'domains = vec \{ "app.example" \}'
+expect "  ...served there as before" "$(at_host app.example /)" "X-Ic-Git-Commit\"; \"$TIP\".*status_code = 200"
+expect "  ...and certified by its Host" "$(at_host app.example /)" 'certified_request_headers:\[\\"host\\"\].*"IC-Certificate"'
+expect "  ...and the domains file lists each once" "$(curl -s "http://$HOST/.well-known/ic-domains" | tr '\n' ' ')" '^app.example www.app.example $'
+dns '{"a": {"_ic-git.app.example": ["e2e-app"], "_ic-git.www.app.example": ["e2e-app"]}, "b": {"_ic-git.app.example": ["other", "e2e-app"], "_ic-git.www.app.example": ["e2e-app"]}}'
+expect "the first site takes it back with its own proof" "$(ic "$TEN" set_site_domains '("e2e-app", vec { "app.example"; "www.app.example" })')" 'Ok'
+expect "  ...served there as that site" "$(at_host www.app.example /index.html)" "X-Ic-Git-Commit\"; \"$TIP\".*status_code = 200"
+expect "  ...certified for its Host in the call that moved it" "$(at_host www.app.example /index.html)" 'certified_request_headers:\[\\"host\\"\].*"IC-Certificate"'
+expect "  ...and the other site holds no domain" "$(flat "$(ic "$TEN" get_site '("e2e-doubled")' --query)")" 'domains = vec \{\}'
+expect "one domain is kept for the cut, again" "$(ic "$TEN" set_site_domains '("e2e-app", vec { "app.example" })')" 'Ok'
 
 ic "$TEN" set_required_votes '("e2e-app", 1 : nat32)' >/dev/null
 expect "votes required, nothing approved: 404" "$(served)" '^404'
