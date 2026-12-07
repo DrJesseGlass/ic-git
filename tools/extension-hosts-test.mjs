@@ -15,7 +15,14 @@
 //   - each worker's own badge logic, run here over stubbed browser APIs:
 //     a page that moves its own address keeps OK only at its site's
 //     entrypoint, and loses it anywhere else; and Chrome clears a tab's
-//     verdict when the tab leaves for an address it does not cover.
+//     verdict when the tab leaves for an address it does not cover;
+//   - and the sandbox (H3b): every site page on the shared hosts runs in an
+//     origin of its own, as the git canister serves it (a certified
+//     Content-Security-Policy: sandbox ..., crates/git/src/site.rs
+//     SITE_SANDBOX). Both extensions replace a page's policy, so both put
+//     the same directive back on what they set for a host's /site/ page --
+//     the pinned policy, and "open anyway" -- and never at a domain, which
+//     is an origin of its own already.
 // The rules are read as in tools/extension-domains-test.mjs: a regexFilter
 // as a regular expression, case-insensitively unless the rule says
 // otherwise, against the URL as the browser presents it.
@@ -56,6 +63,18 @@ const sets = (rule, header, value) => rule.action.type === 'modifyHeaders'
   && (rule.action.responseHeaders || []).some(h => h.header.toLowerCase() === header.toLowerCase() && h.operation === 'set' && (value === undefined || h.value === value));
 
 const chromeRules = JSON.parse(read('extension/rules.json'));
+
+// The directive the git canister sends on every page of its /site family:
+// crates/git/src/site.rs SITE_SANDBOX. Read from there; until the
+// canister's half of H3b is on this branch, the literal it will send.
+const SANDBOX_LITERAL = 'sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads';
+const SANDBOX = (() => {
+  let src = '';
+  try { src = read('crates/git/src/site.rs'); } catch (_) { src = ''; }
+  const m = /pub const SITE_SANDBOX:\s*&str\s*=\s*"([^"]*)";/.exec(src);
+  return m ? m[1] : SANDBOX_LITERAL;
+})();
+const cspOf = headers => headers.filter(h => h.name.toLowerCase() === 'content-security-policy').map(h => h.value);
 
 step('Chrome: every document of both hosts gets the no-script policy, a user name in the URL or not', () => {
   for (const h of HOSTS) {
@@ -113,8 +132,9 @@ step('Chrome: calls to the IC\'s API from a page are blocked whatever kind of re
 // enough for a worker's top level to run and its listeners to be called;
 // storage.session is kept in `store`, which a worker started again (the
 // browser ends an idle one) shares with the one before it.
-function api(log, store) {
+function api(log, store, extra = {}) {
   const session = {
+    ...extra,
     'api.storage.session.get': k => {
       const keys = k == null ? Object.keys(store) : typeof k === 'string' ? [k] : Array.isArray(k) ? k : Object.keys(k);
       return Object.fromEntries(keys.filter(x => x in store).map(x => [x, structuredClone(store[x])]));
@@ -133,11 +153,11 @@ const lastBadge = (log, tabId) => {
   const title = log.filter(([p, a]) => p === 'api.action.setTitle' && a[0].tabId === tabId).pop();
   return text ? { text: text[1][0].text, title: title[1][0].title } : null;
 };
-const load = (file, names, store = {}) => {
+const load = (file, names, store = {}, extra = {}) => {
   const log = [];
   const src = read(file);
   const ret = '\nreturn { ' + names.map(n => n + ': typeof ' + n + ' === "undefined" ? undefined : ' + n).join(', ') + ' };';
-  const w = new Function('Verifier', 'chrome', 'browser', 'importScripts', src + ret)(Verifier, api(log, store), api(log, store), () => {});
+  const w = new Function('Verifier', 'chrome', 'browser', 'importScripts', src + ret)(Verifier, api(log, store, extra), api(log, store, extra), () => {});
   return { w, log, store };
 };
 const git = Verifier.DEFAULTS.git + '.raw.icp0.io';
@@ -269,11 +289,179 @@ await stepAsync('Firefox: the hosts\' other documents get the no-script policy, 
   const out = d => listener({ responseHeaders: [{ name: 'Content-Security-Policy', value: "script-src 'unsafe-inline'" }, { name: 'Content-Type', value: 'text/plain' }], ...d });
   for (const d of [{ type: 'main_frame', url: 'https://' + git + '/' }, { type: 'main_frame', url: 'https://' + git + '/api/r/raw/main/x.svg' }, { type: 'sub_frame', url: 'https://' + git + '/site/a/' }]) {
     const h = out(d).responseHeaders;
-    assert.deepEqual(h.filter(x => x.name.toLowerCase() === 'content-security-policy').map(x => x.value), [w.BLOCK], JSON.stringify(d));
+    // A site's page in a frame keeps the canister's sandbox too.
+    const want = new URL(d.url).pathname.startsWith('/site/') ? w.BLOCK + '; ' + SANDBOX : w.BLOCK;
+    assert.deepEqual(cspOf(h), [want], JSON.stringify(d));
     assert.ok(h.some(x => x.name === 'Content-Type' && x.value === 'text/plain'), 'retyped ' + JSON.stringify(d));
   }
   assert.deepEqual(out({ type: 'main_frame', url: A }), {}, 'a page under /site/ is the page listener\'s');
   for (const t of ['xmlhttprequest', 'beacon', 'ping', 'main_frame', 'sub_frame', 'websocket', 'other']) assert.ok(w.API_FILTER.types.includes(t), t + ' is not held');
+});
+
+// --- the sandbox (H3b) ---
+
+step('both extensions put back the git canister\'s sandbox, word for word', () => {
+  for (const file of ['extension/background.js', 'extension-firefox/background.js']) {
+    const { w } = load(file, ['SITE_SANDBOX']);
+    assert.equal(w.SITE_SANDBOX, SANDBOX, file);
+  }
+  assert.ok(!/allow-same-origin/.test(SANDBOX), 'a sandbox with allow-same-origin keeps the shared origin');
+});
+
+const P = "script-src 'sha256-AAAA'; style-src 'sha256-BBBB'; object-src 'none'";
+
+await stepAsync('Chrome: a pinned page keeps the sandbox on the host, and has none at its domain', async () => {
+  const { w, log } = load('extension/background.js', ['pin', 'unpin']);
+  const rules = async (fn) => {
+    log.length = 0;
+    await fn();
+    const calls = log.filter(([p]) => p === 'api.declarativeNetRequest.updateSessionRules');
+    assert.equal(calls.length, 1, 'one change of the session rules');
+    return calls[0][1][0];
+  };
+  const csp = r => r.action.responseHeaders.find(h => h.header === 'Content-Security-Policy');
+  // ic-git's site, pinned to ic-git.com (Verifier.DEFAULTS.domains).
+  const pinned = await rules(() => w.pin(101, Verifier.DEFAULTS.git, 'ic-git', P));
+  const at = url => pinned.addRules.filter(r => applies(r, url, 'main_frame'));
+  for (const url of ['https://' + git + '/site/ic-git/', 'https://u@' + git + '/site/ic-git/index.html?x#y']) {
+    const hit = at(url);
+    assert.equal(hit.length, 1, url);
+    assert.deepEqual([csp(hit[0]).operation, csp(hit[0]).value], ['set', P + '; ' + SANDBOX], url);
+  }
+  for (const url of ['https://ic-git.com/', 'https://ic-git.com/index.html?x']) {
+    const hit = at(url);
+    assert.equal(hit.length, 1, url);
+    assert.deepEqual([csp(hit[0]).operation, csp(hit[0]).value], ['set', P], url + ' is an origin of its own: no sandbox');
+  }
+  for (const r of pinned.addRules) assert.ok(pinned.removeRuleIds.includes(r.id), 'rule ' + r.id + ' is not replaced when pinned again');
+  const domainRule = pinned.addRules.find(r => r.id !== 101);
+  assert.ok(domainRule && domainRule.id >= 1_000_000, 'the domain\'s rule id is in a range of its own');
+  // A site with no domain: the host's rule alone; a policy ending in ';' gets no empty directive.
+  const lone = await rules(() => w.pin(102, Verifier.DEFAULTS.git, 'a', P + ';'));
+  assert.equal(lone.addRules.length, 1);
+  assert.equal(csp(lone.addRules[0]).value, P + '; ' + SANDBOX);
+  // Unpinned: both rules go.
+  const gone = await rules(() => w.unpin(101));
+  for (const id of [101, domainRule.id]) assert.ok(gone.removeRuleIds.includes(id), 'unpin leaves rule ' + id);
+});
+
+await stepAsync('Chrome: "open anyway" on the host sets the sandbox, not no policy at all', async () => {
+  const { w, log } = load('extension/background.js', ['allow']);
+  await w.allow(7, Verifier.DEFAULTS.git, 'a');
+  const call = log.filter(([p]) => p === 'api.declarativeNetRequest.updateSessionRules').pop();
+  assert.ok(call, 'no rule installed');
+  const rule = call[1][0].addRules.find(r => r.action.type === 'modifyHeaders');
+  const h = rule.action.responseHeaders.find(x => x.header === 'Content-Security-Policy');
+  assert.deepEqual([h.operation, h.value], ['set', SANDBOX]);
+  assert.ok(applies(rule, A, 'main_frame'));
+});
+
+await stepAsync('Firefox: a verified page keeps the sandbox on the host, and has none at its domain; "open anyway" gets the sandbox alone', async () => {
+  const store = {};
+  const { w, log } = load('extension-firefox/background.js', ['FILTER', 'keyOf', 'applied'], store);
+  const reg = log.find(([p, a]) => p === 'api.webRequest.onHeadersReceived.addListener' && a[1] === w.FILTER);
+  assert.ok(reg, 'no page listener');
+  const listener = reg[1][0];
+  const site = repo => ({ repo, status: 'verified', checkedAt: Date.now(), policy: P, bundleHash: 'x' });
+  store.sites = { [w.keyOf(Verifier.DEFAULTS.git, 'ic-git')]: site('ic-git'), [w.keyOf(Verifier.DEFAULTS.git, 'a')]: site('a') };
+  const served = [{ name: 'Content-Security-Policy', value: SANDBOX }, { name: 'Content-Type', value: 'text/html' }];
+  const ask = (requestId, url, headers = served) => listener({ tabId: 7, requestId, statusCode: 200, type: 'main_frame', url, responseHeaders: headers });
+  let out = await ask('q1', A);
+  assert.deepEqual(cspOf(out.responseHeaders), [P + '; ' + SANDBOX], 'the host\'s page');
+  assert.equal(w.applied.get('q1'), P, 'the policy kept for the body\'s check is the record\'s: with the sandbox in it a verified page would never match and reload');
+  out = await ask('q2', 'https://' + git + '/site/ic-git/');
+  assert.deepEqual(cspOf(out.responseHeaders), [P + '; ' + SANDBOX]);
+  out = await ask('q3', 'https://ic-git.com/');
+  assert.deepEqual(cspOf(out.responseHeaders), [P], 'a domain is an origin of its own: no sandbox');
+  assert.equal(w.applied.get('q3'), P);
+  // Open anyway: run as the canister serves it, sandboxed, whatever this
+  // response says (a raw host's answer is not certified).
+  store.allowed = { ['7:' + w.keyOf(Verifier.DEFAULTS.git, 'a')]: true };
+  out = await ask('q4', A, [{ name: 'Content-Security-Policy', value: "script-src *" }, { name: 'Set-Cookie', value: 'x=1' }]);
+  assert.deepEqual(cspOf(out.responseHeaders), [SANDBOX]);
+  assert.ok(!out.responseHeaders.some(h => h.name.toLowerCase() === 'set-cookie'), 'the headers that act are still stripped');
+});
+
+// A sandboxed page's requests have an opaque initiator, which a rule
+// naming initiatorDomains does not match (Chromium matches an opaque
+// initiator to a rule only when its domain list excludes and never
+// includes). Chrome's verdict on such a call, from its static and session
+// rules: the highest priority wins, allow over block at the same.
+const judge = (rules, url, type, tabId) => {
+  const hit = rules.filter(r => {
+    const c = r.condition;
+    if (c.initiatorDomains) return false; // opaque: no domain to match
+    if (c.tabIds && !c.tabIds.includes(tabId)) return false;
+    if (r.action.type !== 'allow' && r.action.type !== 'block') return false;
+    return applies(r, url, type);
+  }).sort((a, b) => b.priority - a.priority || (a.action.type === 'allow' ? -1 : 1));
+  return hit.length ? hit[0].action.type : 'pass';
+};
+
+await stepAsync('Chrome: a site\'s tab judges its pages\' calls by the tab, not by an initiator a sandboxed page does not have', async () => {
+  const store = {};
+  const { w, log } = load('extension/background.js', ['tabRules', 'keyOf', 'moved', 'given'], store);
+  const session = new Map();
+  const apply = () => {
+    for (const [p, a] of log.splice(0)) {
+      if (p !== 'api.declarativeNetRequest.updateSessionRules') continue;
+      for (const id of a[0].removeRuleIds || []) session.delete(id);
+      for (const r of a[0].addRules || []) session.set(r.id, r);
+    }
+  };
+  const verdict = (id, tab = 7, type = 'xmlhttprequest') => judge([...chromeRules, ...session.values()], 'https://icp-api.io/api/v2/canister/' + id + '/call', type, tab);
+  const key = w.keyOf(Verifier.DEFAULTS.git, 'a');
+  // Before any site: nothing is judged by initiator for an opaque page (the gap).
+  assert.equal(verdict('aaaaa-aa'), 'pass', 'the static block was expected not to see an opaque initiator');
+  await w.tabRules(7, key, ['ryjl3-tyaaa-aaaaa-aaaba-cai']); apply();
+  assert.equal(verdict('ryjl3-tyaaa-aaaaa-aaaba-cai'), 'allow', 'a judged backend is refused');
+  for (const type of ['xmlhttprequest', 'ping', 'other', 'websocket', 'main_frame', 'sub_frame']) assert.equal(verdict('aaaaa-aa', 7, type), 'block', 'an unjudged canister is called by ' + type);
+  assert.equal(verdict('aaaaa-aa', 8), 'pass', 'another tab is judged by this one\'s site');
+  // A site that may call nothing still has its calls blocked.
+  await w.tabRules(7, key, []); apply();
+  assert.equal(verdict('ryjl3-tyaaa-aaaaa-aaaba-cai'), 'block');
+  // The tab leaving for another origin takes the tab's rules with it, so
+  // the next site's calls there are its own business.
+  w.given.set(7, { key, navStart: 1, written: true });
+  await w.moved(7, { url: 'https://example.com/' }, { url: 'https://example.com/' });
+  await new Promise(r => setTimeout(r, 0)); apply();
+  assert.equal(verdict('aaaaa-aa'), 'pass', 'the tab\'s block outlived its site');
+  // Cleared outright (a failed page, a closed tab): nothing left either.
+  await w.tabRules(7, key, []); apply();
+  await w.tabRules(7, null, []); apply();
+  assert.equal([...session.values()].filter(r => (r.condition.tabIds || []).includes(7)).length, 0);
+});
+
+await stepAsync('Chrome: "open anyway" opens a sandboxed page\'s calls too', async () => {
+  const { w, log } = load('extension/background.js', ['allow']);
+  await w.allow(7, Verifier.DEFAULTS.git, 'a');
+  const added = log.filter(([p]) => p === 'api.declarativeNetRequest.updateSessionRules').flatMap(([, a]) => a[0].addRules || []);
+  const calls = added.find(r => r.action.type === 'allow');
+  assert.ok(calls, 'no allow rule for the tab\'s calls');
+  assert.ok(!calls.condition.initiatorDomains, 'the calls rule names an initiator a sandboxed page does not have');
+  assert.equal(judge([...chromeRules, ...added, { id: 1e9, priority: 1, action: { type: 'block' }, condition: { regexFilter: '^https://icp-api\\.io/', tabIds: [7] } }], 'https://icp-api.io/api/v2/canister/aaaaa-aa/call', 'xmlhttprequest', 7), 'allow');
+});
+
+await stepAsync('Firefox: a sandboxed page\'s calls are judged by its tab\'s page, not passed as no page\'s', async () => {
+  // Firefox names a sandboxed document by its null principal, not its
+  // address, as a request's document and origin.
+  const NULL = 'moz-nullprincipal:{00000000-0000-0000-0000-000000000000}';
+  const tabs = { 7: A, 8: 'https://example.com/' };
+  const { w, log } = load('extension-firefox/background.js', ['API_FILTER'], {}, { 'api.tabs.get': id => ({ id, url: tabs[id] }) });
+  const reg = log.find(([p, a]) => p === 'api.webRequest.onBeforeRequest.addListener' && a[1] === w.API_FILTER);
+  assert.ok(reg, 'no API listener');
+  const listener = reg[1][0];
+  const call = (tabId, url, documentUrl = NULL) => listener({ tabId, url, documentUrl, originUrl: documentUrl, type: 'xmlhttprequest' });
+  // From a site's page on a host: unjudged, cancelled -- another IC host,
+  // or the API off a canister call.
+  for (const url of ['https://icp0.io/api/v2/canister/aaaaa-aa/call', 'https://icp-api.io/api/v2/status']) {
+    assert.deepEqual(await call(7, url), { cancel: true }, url + ' from a sandboxed /site/ page went through');
+    assert.deepEqual(await call(7, url, A), { cancel: true }, url + ' from a page named by its address went through');
+  }
+  // A sandboxed document in a tab of another site's: not ours.
+  assert.deepEqual(await call(8, 'https://icp0.io/api/v2/canister/aaaaa-aa/call'), {});
+  // The extension's own reads (no tab): not ours either.
+  assert.deepEqual(await call(-1, 'https://icp0.io/api/v2/canister/aaaaa-aa/call', ''), {});
 });
 
 if (failed) { console.log('\n' + failed + ' failed'); process.exit(1); }
