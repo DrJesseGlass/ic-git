@@ -10,8 +10,10 @@
 //   aborted so, and rules.json types every page under /site/ as one,
 //   whatever the response said. The badge says OK only once the content
 //   script reports the checked bytes written.
-// - Every page under /site/ on an ic-git host is covered by the static
-//   rule in rules.json: a Content-Security-Policy that runs no script. Once
+// - Every document on an ic-git host is covered by the static rules in
+//   rules.json: a Content-Security-Policy that runs no script (script at
+//   any address of a host is on the checked page's origin, and could reach
+//   into a checked tab). Once
 //   a site's entrypoint verifies, this worker installs a higher-priority
 //   session rule that replaces it with the policy derivePolicy pins for the
 //   verified page: its own scripts and styles, nothing else. The written
@@ -22,7 +24,9 @@
 // IC's API, and session allow rules scoped to the tab, installed before
 // the page runs, open exactly the canisters checkBackends judged for that
 // tab's site -- governed ones running their approved build, and the NNS's
-// system canisters -- plus, with a warning, ungoverned ones. Per tab,
+// system canisters -- plus, with a warning, ungoverned ones. The block
+// takes every kind of request (a beacon, a ping, a form's navigation as
+// much as fetch); the allow rules, fetch and XHR only. Per tab,
 // because the verdict is per site and every site on a host shares its
 // origin. A
 // canister controlled by ic-git that runs no approved build fails the
@@ -292,6 +296,8 @@ function badge(tabId, state, site) {
     unpinnable: ['!', '#b3261e', 'verified, but its scripts cannot be pinned -- they are blocked'],
     allowed: ['!', '#b35c00', 'NOT verified -- running anyway, as you chose'],
     uncovered: ['', '#6b6b6b', 'this page is covered by no record; its scripts are blocked'],
+    moved: ['!', '#b35c00', 'the checked page moved the tab to an address it was not checked for: what the tab shows there is not verified'],
+    none: ['', '#6b6b6b', 'no verdict on this page'],
   }[state];
   chrome.action.setBadgeText({ tabId, text: look[0] }).catch(() => {});
   chrome.action.setBadgeBackgroundColor({ tabId, color: look[1] }).catch(() => {});
@@ -307,6 +313,39 @@ const tell = (tabId, msg) => chrome.tabs.sendMessage(tabId, msg).catch(() => {})
 // anything else (a failed refresh, a reload, another page), so a report
 // that comes later cannot put OK on a stop page or on another page.
 const given = new Map();
+
+// The badge is a verdict on the page at the address the tab shows, and
+// Chrome keeps a tab's badge until it is set again. Nothing of this
+// package runs on a page it does not cover, nor when a page moves its own
+// address (history.pushState loads nothing), so the tab's address is
+// watched and a verdict no longer about it is taken back:
+// - at an origin of ours, a page that loads reports itself (content.js) and
+//   visit() answers it; what is left is a page moving its own address,
+//   which keeps OK only at the same site's entrypoint (another query or
+//   fragment) -- elsewhere, at another site's address above all, the page
+//   still running is not the one that was checked for it;
+// - anywhere else (an address this package may not even see) the verdict
+//   of the page before says nothing, and is cleared.
+// The page keeps its backend rules: it is still the page they were judged
+// for.
+const ORIGINS = SITE_DOMAINS.map(d => 'https://' + d);
+const ours = href => { try { return ORIGINS.includes(new URL(href).origin); } catch (_) { return false; } };
+function moved(tabId, info, tab) {
+  if (!('url' in info) && info.status !== 'loading') return;
+  const href = info.url || (tab && tab.url) || '';
+  const g = given.get(tabId);
+  if (ours(href)) {
+    const at = siteOf(href);
+    if (g && !(at && keyOf(at.host, at.repo) === g.key)) {
+      given.delete(tabId);
+      badge(tabId, 'moved', { repo: g.key.slice(g.key.indexOf('/') + 1) });
+    }
+    return;
+  }
+  given.delete(tabId);
+  badge(tabId, 'none');
+}
+chrome.tabs.onUpdated.addListener(moved);
 
 // A page under /site/ has started loading in `tabId` (its delivered bytes
 // already dropped by main.js). Answer at once with what the tab should show,
