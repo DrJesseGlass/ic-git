@@ -1168,13 +1168,16 @@ pub async fn add_member(
     Ok(m.members)
 }
 
-/// How many members (writers and voters) a repo may have besides its
-/// owner. The list is part of the repo's metadata, read on every call
-/// that touches the repo and by the rent tick for every repo, and sent to
-/// the git side whole; adding a member costs nothing. It also bounds the
-/// pending policy changes, which are `MAX_HELD_PROPOSALS` for each
-/// approver. A member already on the list can always change role. Until
-/// 2026-11 there was no limit.
+/// How many writers, and how many voters, a repo may have besides its
+/// owner: each role its own places. The list is part of the repo's
+/// metadata, read on every call that touches the repo and by the rent tick
+/// for every repo, and sent to the git side whole; adding a member costs
+/// nothing. The voters' places also bound the pending policy changes,
+/// which are `MAX_HELD_PROPOSALS` for each approver. A member moves to a
+/// role that has a place. Until 2026-11 there was no limit; until 2026-12
+/// one limit held both roles, and the owner, who manages writers alone
+/// even on a governed repo, could fill it with writers and keep the
+/// voters from adding a voter.
 pub const MAX_MEMBERS: usize = 32;
 
 fn add_member_in(m: &mut RepoMeta, target: Principal, role: Role) -> Result<(), String> {
@@ -1184,8 +1187,12 @@ fn add_member_in(m: &mut RepoMeta, target: Principal, role: Role) -> Result<(), 
     if is_owner(m, &target) {
         return Err("the owner already has every role".into());
     }
-    if m.members.len() >= MAX_MEMBERS && !m.members.iter().any(|x| x.principal == target) {
-        return Err(format!("a repo has at most {MAX_MEMBERS} members; remove one first"));
+    if m.members.iter().filter(|x| x.principal != target && x.role == role).count() >= MAX_MEMBERS {
+        let roles = match role {
+            Role::Writer => "writers",
+            Role::Voter => "voters",
+        };
+        return Err(format!("a repo has at most {MAX_MEMBERS} {roles}; remove one first"));
     }
     let was_voter = has_role(m, &target, Role::Voter);
     m.members.retain(|x| x.principal != target);
@@ -1246,6 +1253,7 @@ pub async fn transfer_repo(
 ) -> Result<(), String> {
     let mut m = can_admin(repo, who, operator)?;
     locked(&m, "transferring the repo", Some("Transfer"))?;
+    let before = m.owner;
     if new_owner == *who {
         transfer_in(&mut m, new_owner)?;
         drop_pending_transfers(&mut m, repo);
@@ -1253,6 +1261,9 @@ pub async fn transfer_repo(
         offer_in(&mut m, new_owner)?;
     }
     save_meta(repo, &m);
+    if m.owner != before {
+        owe_app_handover(repo, &m);
+    }
     crate::mirrors::flush(repo).await;
     Ok(())
 }
@@ -1275,11 +1286,17 @@ fn offer_in(m: &mut RepoMeta, new_owner: Principal) -> Result<(), String> {
 pub async fn accept_transfer(repo: &str, who: &Principal) -> Result<(), String> {
     let mut m = existing(repo)?;
     if m.pending_owner != Some(*who) {
+        // Taken already, and its app canister's controllers not yet
+        // changed: the caller (the endpoint) tries that again.
+        if is_owner(&m, who) && app_handover_owed(repo).is_some() {
+            return Ok(());
+        }
         return Err(format!("{repo} is not offered to {who}"));
     }
     transfer_in(&mut m, *who)?;
     drop_pending_transfers(&mut m, repo);
     save_meta(repo, &m);
+    owe_app_handover(repo, &m);
     crate::mirrors::flush(repo).await;
     Ok(())
 }
@@ -1515,6 +1532,14 @@ pub fn mark_governed(repo: &str, who: &Principal) -> Result<Principal, String> {
     if let Some(cfg) = crate::configs::get_wasm(repo) {
         crate::deploy::SourceKind::for_repo(true, &cfg.source_path)
             .map_err(|e| format!("{e}; point the deploy config at a committed .wasm first"))?;
+    }
+    // The handover's controller call and this one's must not race: the
+    // later to land would decide, and the handover's names the owner.
+    if app_handover_owed(repo).is_some() {
+        return Err(format!(
+            "{repo}'s app canister's controllers have not yet followed its last change of owner; \
+             call accept_transfer to finish that first"
+        ));
     }
     m.governed = true;
     // An offer the owner made alone does not outlive the owner's say: from
@@ -2447,11 +2472,75 @@ pub async fn set_require_signed_push(repo: &str, who: &Principal, operator: bool
     Ok(())
 }
 
+/// Record the repo's app canister, once. Two creations can race, each
+/// awaiting the management canister: the second must not replace the
+/// first, or a repo governed meanwhile would name a canister its owner
+/// still controls, with this canister's lock on the first one.
 pub fn set_app_canister(repo: &str, canister: Principal) -> Result<(), String> {
     let mut m = existing(repo)?;
+    if let Some(existing) = m.app_canister {
+        return Err(format!("repo {repo} already has an app canister: {existing}"));
+    }
     m.app_canister = Some(canister);
     save_meta(repo, &m);
     Ok(())
+}
+
+/// Repos whose owner changed and whose app canister's controllers have not
+/// yet followed (`apps::settle_app_controllers`).
+const APP_HANDOVER: &str = "tenancy:app-handover:";
+
+fn app_handover_key(repo: &str) -> String {
+    format!("{APP_HANDOVER}{repo}")
+}
+
+/// The owner of `m` is new: its app canister, if it has one this canister
+/// does not hold alone, owes its controllers to them.
+fn owe_app_handover(repo: &str, m: &RepoMeta) {
+    if m.app_canister.is_some() && !m.governed {
+        crate::kv::set_json(&app_handover_key(repo), &true);
+    }
+}
+
+/// The repo's app canister was made with `owner` as a controller: if the
+/// repo changed owner while it was being made, its controllers are owed to
+/// the one who owns it now.
+pub fn app_made_for(repo: &str, owner: Principal) {
+    if let Some(m) = meta(repo) {
+        if m.owner.is_some_and(|o| o != owner) {
+            owe_app_handover(repo, &m);
+        }
+    }
+}
+
+/// The app canister and the owner its controllers are owed to, if the repo
+/// changed owner and they have not followed. None for a governed repo,
+/// whose canister's only controller is this one whoever owns the repo.
+pub fn app_handover_owed(repo: &str) -> Option<(Principal, Principal)> {
+    if !crate::kv::get_json::<bool>(&app_handover_key(repo)).unwrap_or(false) {
+        return None;
+    }
+    let m = meta(repo)?;
+    if m.governed {
+        return None;
+    }
+    Some((m.app_canister?, m.owner?))
+}
+
+/// The app canister's controllers were set to `owner` and this canister:
+/// owed no more if `owner` still owns the repo. If it changed owner again
+/// while the call was out, owed again, whatever the later owner's own call
+/// cleared: that one may have landed first, and this one replaced it.
+pub fn app_handover_done(repo: &str, app: Principal, owner: Principal) {
+    let Some(m) = meta(repo) else { return };
+    if m.app_canister != Some(app) {
+        return;
+    }
+    if m.owner == Some(owner) {
+        crate::kv::remove(&app_handover_key(repo));
+    } else {
+        owe_app_handover(repo, &m);
+    }
 }
 
 #[cfg(test)]
@@ -2647,23 +2736,38 @@ mod tests {
         assert!(can_vote("t-roles", &bob).is_ok());
         remove_member("t-roles", &alice, false, bob).unwrap();
         assert!(remove_member("t-roles", &alice, false, bob).is_err());
-        // The list has an end: a member on it changes role, a new one
-        // waits for a place.
+        // Each role's list has an end of its own: writers fill only the
+        // writers' places, so the owner, who manages writers alone even on
+        // a governed repo, cannot fill the voters' and keep a vote from
+        // adding one. A member moves to a role that has a place.
         let extra = |i: usize| Principal::from_slice(&[200, i as u8]);
-        let had = meta("t-roles").unwrap().members.len();
-        for i in had..MAX_MEMBERS {
+        for i in 0..MAX_MEMBERS {
             add_member("t-roles", &alice, false, extra(i), Role::Writer).unwrap();
         }
         let e = add_member("t-roles", &alice, false, bob, Role::Writer).unwrap_err();
-        assert!(e.contains("at most 32 members"), "{e}");
-        add_member("t-roles", &alice, false, extra(had), Role::Voter).unwrap();
-        assert_eq!(meta("t-roles").unwrap().members.len(), MAX_MEMBERS);
-        remove_member("t-roles", &alice, false, extra(had)).unwrap();
-        add_member("t-roles", &alice, false, bob, Role::Writer).unwrap();
-        for i in had + 1..MAX_MEMBERS {
+        assert!(e.contains("at most 32 writers"), "{e}");
+        add_member("t-roles", &alice, false, bob, Role::Voter).unwrap();
+        add_member("t-roles", &alice, false, extra(0), Role::Voter).unwrap();
+        add_member("t-roles", &alice, false, dave, Role::Writer).unwrap();
+        for i in 1..=MAX_MEMBERS {
+            let voter = Principal::from_slice(&[201, i as u8]);
+            let r = add_member("t-roles", &alice, false, voter, Role::Voter);
+            if i <= MAX_MEMBERS - 3 {
+                r.unwrap();
+            } else {
+                assert!(r.unwrap_err().contains("at most 32 voters"));
+            }
+        }
+        let e = add_member("t-roles", &alice, false, dave, Role::Voter).unwrap_err();
+        assert!(e.contains("at most 32 voters"), "a writer moves to a role that has a place: {e}");
+        for i in 1..=MAX_MEMBERS - 3 {
+            remove_member("t-roles", &alice, false, Principal::from_slice(&[201, i as u8])).unwrap();
+        }
+        for i in 0..MAX_MEMBERS {
             remove_member("t-roles", &alice, false, extra(i)).unwrap();
         }
         remove_member("t-roles", &alice, false, bob).unwrap();
+        remove_member("t-roles", &alice, false, dave).unwrap();
         // Transfer: the new owner pays and loses any member row.
         add_member("t-roles", &alice, false, dave, Role::Writer).unwrap();
         transfer_repo("t-roles", &alice, false, dave).unwrap();
@@ -2744,6 +2848,77 @@ mod tests {
         assert_eq!(meta("t-offer").unwrap().owner, Some(op));
         assert!(repo_info("t-offer").unwrap().exempt);
         set_test_controller(op, false);
+    }
+
+    /// A change of owner owes the app canister's controllers to the new
+    /// owner, in the previous one's place, until the management canister
+    /// has taken them (apps::settle_app_controllers). Until 2026-12 the
+    /// previous owner stayed a controller, able to install into the
+    /// backend the repo deploys or delete it, and the new owner was none.
+    #[test]
+    fn a_new_owner_takes_the_previous_ones_place_on_the_app_canister() {
+        let (alice, bob, carol, op, app) = (p(151), p(152), p(153), p(154), p(155));
+        credit(&alice, pricing().create_repo);
+        create_repo("t-handover", &alice, false).unwrap();
+        // Without an app canister there is nothing to hand over.
+        run(super::transfer_repo("t-handover", &alice, false, bob)).unwrap();
+        run(accept_transfer("t-handover", &bob)).unwrap();
+        assert_eq!(app_handover_owed("t-handover"), None);
+
+        // Recorded once: a second creation that lands later does not
+        // replace the first.
+        set_app_canister("t-handover", app).unwrap();
+        let e = set_app_canister("t-handover", p(156)).unwrap_err();
+        assert!(e.contains("already has an app canister"), "{e}");
+        assert_eq!(meta("t-handover").unwrap().app_canister, Some(app));
+
+        // An offer owes nothing; taking it does.
+        run(super::transfer_repo("t-handover", &bob, false, carol)).unwrap();
+        assert_eq!(app_handover_owed("t-handover"), None);
+        run(accept_transfer("t-handover", &carol)).unwrap();
+        assert_eq!(app_handover_owed("t-handover"), Some((app, carol)));
+        // Until it is done the new owner may ask again, and nobody else;
+        // and the repo is not governed over it.
+        run(accept_transfer("t-handover", &carol)).unwrap();
+        assert!(run(accept_transfer("t-handover", &bob)).unwrap_err().contains("is not offered to"));
+        set_required_votes("t-handover", &carol, false, 1).unwrap();
+        let e = mark_governed("t-handover", &carol).unwrap_err();
+        assert!(e.contains("have not yet followed"), "{e}");
+        app_handover_done("t-handover", app, carol);
+        assert_eq!(app_handover_owed("t-handover"), None);
+        assert!(run(accept_transfer("t-handover", &carol)).unwrap_err().contains("is not offered to"));
+
+        // Two changes of owner, their calls landing in either order: the
+        // earlier owner's call, landing last, leaves it owed again.
+        run(super::transfer_repo("t-handover", &carol, false, bob)).unwrap();
+        run(accept_transfer("t-handover", &bob)).unwrap();
+        app_handover_done("t-handover", app, bob);
+        assert_eq!(app_handover_owed("t-handover"), None);
+        app_handover_done("t-handover", app, carol);
+        assert_eq!(app_handover_owed("t-handover"), Some((app, bob)));
+        app_handover_done("t-handover", app, bob);
+        assert_eq!(app_handover_owed("t-handover"), None);
+
+        // A canister made while the repo changed owner is owed to the one
+        // who owns it now; one made for them owes nothing.
+        app_made_for("t-handover", bob);
+        assert_eq!(app_handover_owed("t-handover"), None);
+        app_made_for("t-handover", alice);
+        assert_eq!(app_handover_owed("t-handover"), Some((app, bob)));
+        app_handover_done("t-handover", app, bob);
+
+        // An operator taking the repo over owes it too.
+        set_test_controller(op, true);
+        run(super::transfer_repo("t-handover", &op, true, op)).unwrap();
+        assert_eq!(app_handover_owed("t-handover"), Some((app, op)));
+        app_handover_done("t-handover", app, op);
+        set_test_controller(op, false);
+
+        // Governed, the canister's only controller is this one whoever
+        // owns the repo: nothing is owed.
+        mark_governed("t-handover", &op).unwrap();
+        app_made_for("t-handover", alice);
+        assert_eq!(app_handover_owed("t-handover"), None);
     }
 
     #[test]

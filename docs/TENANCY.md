@@ -98,8 +98,11 @@ bound to a key. It is off by default.
 
 What a repo keeps besides its objects is bounded, since none of it is
 paid for and all of it is read whenever the repo is touched, by the
-hourly rent tick for one: at most 32 members besides the owner (one
-already on the list can always change role); a deploy's `source_path`
+hourly rent tick for one: at most 32 writers and 32 voters besides the
+owner, each role its own places (a member moves to a role that has a
+place; until 2026-12 one limit of 32 held both, and an owner, who adds
+writers alone even on a governed repo, could fill it with writers and
+keep a vote from adding a voter); a deploy's `source_path`
 and a site's root of at most 512 bytes, in the configs and in a pending
 policy change that names one; at most 8 pending policy changes for each
 approver, so 264 at the very most; at most eight domains. Until 2026-11
@@ -579,7 +582,13 @@ A transfer is an offer. `transfer_repo(repo, p)` names who the repo is
 offered to and changes nothing else: the owner still owns, pays and
 administers. It is theirs when they call `accept_transfer(repo)`, and
 from then they pay, the old owner has no right over it (their push
-tokens are revoked), and the members keep their roles. Until then the
+tokens are revoked), and the members keep their roles. Its app canister,
+if it has one and is not governed, follows: its controllers become the
+new owner and ic-git, in one management call as the offer is taken, and
+should that call fail the new owner calls `accept_transfer(repo)` again
+to finish it (the repo cannot be governed until it is). Until 2026-12
+the old owner stayed a controller of the app canister and the new owner
+was none. Until then the
 one it was offered to can decline and the owner can withdraw
 (`cancel_transfer(repo)`); a new offer replaces the last, and naming the
 owner withdraws it. Governing the repo withdraws an offer too: from then
@@ -801,7 +810,12 @@ An app deployed to the IC should burn its own owner's cycles, not ic-git's.
 to create a canister with the owner and ic-git as controllers, records it on
 the repo, and `set_wasm_deploy(repo, "app", path)` then targets it by name.
 `top_up_app_canister(repo, cycles)` moves more balance into it. The owner
-can also top it up from any wallet, since it is theirs.
+can also top it up from any wallet, since it is theirs. One call at a
+time creates a repo's app canister or changes its controllers, and the
+first canister recorded is the repo's: until 2026-12 two creations in
+flight together each paid for a canister and the later replaced the
+earlier on the repo, which might have been governed meanwhile and so
+ended governed with a canister its owner still controlled.
 
 A deploy config names its target by id, and any id may be named: ic-git
 is a controller of every repo's app canister, the only one of a governed

@@ -877,6 +877,11 @@ P1=$(dfx identity get-principal --identity "$V1")
 # A transfer is an offer: nothing moves until the one named takes it. On
 # a repo of its own, since a transfer revokes the old owner's push tokens.
 expect "a repo to hand over" "$(ic "$TEN" create_repo '("e2e-offer")')" 'Ok'
+# With an app canister, if the tenant's balance still holds one: its
+# controllers follow the repo to the new owner (docs/TENANCY.md, Roles).
+OFFER_OUT=$(ic "$TEN" create_app_canister '("e2e-offer", 1_000_000_000_000 : nat64)')
+OFFER_APP=$(printf '%s' "$OFFER_OUT" | sed -n 's/.*principal "\([^"]*\)".*/\1/p')
+[ -n "$OFFER_APP" ] || printf 'NOTE  no app canister for e2e-offer, its handover is not checked: %s\n' "$(flat "$OFFER_OUT" | cut -c1-200)"
 expect "owner: a transfer is offered" "$(ic "$TEN" transfer_repo "(\"e2e-offer\", principal \"$P1\")")" 'Ok'
 INFO=$(ic "$OP" get_repo_info '("e2e-offer")')
 expect "  ...the owner is who it was" "$INFO" "owner = opt principal \"$T\""
@@ -888,6 +893,13 @@ expect "  ...and can no longer take it" "$(ic "$V1" accept_transfer '("e2e-offer
 ic "$TEN" transfer_repo "(\"e2e-offer\", principal \"$P1\")" >/dev/null
 expect "offered again and taken" "$(ic "$V1" accept_transfer '("e2e-offer")')" 'Ok'
 expect "  ...the new owner owns it" "$(ic "$OP" get_repo_info '("e2e-offer")')" "owner = opt principal \"$P1\""
+if [ -n "$OFFER_APP" ]; then
+  INFO=$(flat "$(cd "$WORK" && dfx canister info "$OFFER_APP" --identity "$OP" 2>&1)")
+  expect "  ...and controls its app canister, with ic-git" "$INFO" "Controllers:.*$P1"
+  expect "  ...ic-git still one" "$INFO" "Controllers:.*$A"
+  refuse "  ...the old owner no longer" "$INFO" "$T"
+  expect "  ...nothing is left to finish" "$(ic "$V1" accept_transfer '("e2e-offer")')" 'is not offered to'
+fi
 expect "  ...and the old one administers nothing" "$(ic "$TEN" set_required_votes '("e2e-offer", 0 : nat32)')" 'has no part in a repo named e2e-offer'
 P2=$(dfx identity get-principal --identity "$V2")
 ic "$TEN" add_member "(\"e2e-app\", principal \"$P1\", \"voter\")" >/dev/null

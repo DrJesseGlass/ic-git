@@ -7,10 +7,13 @@
 //! An item carries its sequence number, so the authority can take it once
 //! however often it arrives: a lost answer is settled by sending again.
 //! Delivery stops at the first item the authority does not answer, so the
-//! authority sees the items in order and one high-water mark is enough
-//! there. A job the authority refuses for good (too large to carry across;
-//! it records why) is dropped, or it would hold every item behind it. In
-//! one canister every item is answered at once and nothing waits.
+//! authority sees the items in order, and an item sent again is always the
+//! last one it took: it keeps that one's number (authority
+//! `for_git::taken`), not the highest it has seen, so no one number can
+//! make the items after it read as taken. A job the authority refuses for
+//! good (too large to carry across; it records why) is dropped, or it
+//! would hold every item behind it. In one canister every item is
+//! answered at once and nothing waits.
 //!
 //! A job is indexed by (repo, commit), so a commit whose job waits is not
 //! built again, and a deploy-config change rebuilds the repo's waiting
