@@ -112,12 +112,27 @@ function releaseProblems(base) {
     problems.push(`core/RELEASES lists ${version} with other hashes than the files have: a change to the core is a new version (raise VERSION, then node tools/sync-core.mjs --release)`);
   }
   if (base) {
-    let was = '';
-    try { was = execFileSync('git', ['show', `${base}:core/RELEASES`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch (_) { was = ''; }
-    let before = [];
-    try { before = parseReleases(was, `${base}:core/RELEASES`); } catch (e) { problems.push(e.message); }
-    for (const [i, e] of before.entries()) {
-      if (!list[i] || list[i].line !== e.line) problems.push(`core/RELEASES: ${e.version}, listed at ${base}, was changed or dropped: a listed version never changes`);
+    // A base this checkout cannot read is a failure, not an empty list: a
+    // CI job that forgot to fetch main would otherwise pass any rewrite.
+    // A commit from before core/RELEASES existed is an empty list.
+    const root = new URL('..', import.meta.url).pathname;
+    const git = args => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    let commit = '';
+    try { commit = git(['rev-parse', '--verify', '--quiet', `${base}^{commit}`]).trim(); } catch (_) { commit = ''; }
+    if (!commit) {
+      problems.push(`--base ${base} names no commit this checkout has (fetch it first): the versions listed there cannot be compared`);
+    } else {
+      let was = '';
+      let listed = true;
+      try { git(['cat-file', '-e', `${commit}:core/RELEASES`]); } catch (_) { listed = false; }
+      if (listed) {
+        try { was = git(['show', `${commit}:core/RELEASES`]); } catch (_) { problems.push(`core/RELEASES at ${base} cannot be read`); }
+      }
+      let before = [];
+      try { before = parseReleases(was, `${base}:core/RELEASES`); } catch (e) { problems.push(e.message); }
+      for (const [i, e] of before.entries()) {
+        if (!list[i] || list[i].line !== e.line) problems.push(`core/RELEASES: ${e.version}, listed at ${base}, was changed or dropped: a listed version never changes`);
+      }
     }
   }
   return problems;

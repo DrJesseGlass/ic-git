@@ -90,6 +90,22 @@ step('a version listed at the base cannot be dropped', () => {
   write('core/RELEASES', t);
 });
 
+step('a base that names no commit fails the check, not skips it', () => {
+  for (const base of ['definitely-not-a-real-ref', 'main~5']) {
+    const r = sync('--check', '--base', base);
+    assert.equal(r.code, 1, `${base}: ${r.out}`);
+    assert.match(r.out, new RegExp(`--base ${base.replace(/~/g, '~')} names no commit`));
+  }
+});
+
+step('...while a commit from before the release list is an empty one', () => {
+  const empty = git('hash-object', '-t', 'tree', '/dev/null').trim();
+  const before = git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit-tree', empty, '-m', 'before the list').trim();
+  git('update-ref', 'refs/heads/before', before);
+  const r = sync('--check', '--base', 'before');
+  assert.equal(r.code, 0, r.out);
+});
+
 step('a core that names no version, or two, fails', () => {
   const t = read('core/verifier.js');
   write('core/verifier.js', t.replace(/^  const VERSION = '[^']*';\n/m, '')); sync();

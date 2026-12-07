@@ -73,7 +73,7 @@ jobs:
       # changes (core/RELEASES).
       - name: Copies in step
         run: |
-          git fetch -q --depth=1 origin main
+          git fetch -q --depth=1 origin +refs/heads/main:refs/remotes/origin/main
           node tools/sync-core.mjs --check --base origin/main
           node tools/extension-sums.mjs --check extension extension-firefox
           node tools/vendor-bls.mjs --check
