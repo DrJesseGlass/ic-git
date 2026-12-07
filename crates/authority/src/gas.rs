@@ -1,30 +1,21 @@
 //! Gas balances (docs/EVM_GAS.md, section 3): what a tenant holds of the
 //! EVM chain's asset on the IC side -- ckETH for Ethereum, ckSepoliaETH
 //! for Sepolia -- to pay for the gas of the transactions ic-git sends for
-//! them. This module holds the balance, moves the asset in and out, and
-//! charges each transaction against it (section 4):
-//!
-//! - **Reserve before signing.** `reserve` takes `gas_limit * max_fee`,
-//!   with the markup on it, from what is available into what is reserved,
-//!   and refuses when it is short. The hold is stored at once, before any
-//!   await, so an upgrade between the reserve and the broadcast leaves it
-//!   on record rather than reserved and forgotten.
-//! - **Settle on the receipt.** `settle_tx` charges the receipt's
-//!   `gas_used * effective_gas_price` plus the markup, never more than the
-//!   hold, and makes the rest available again. A reverted transaction used
-//!   gas and is charged for it.
-//! - **Release what never went out.** A send refused before any provider
-//!   could hold it releases its hold whole; one whose outcome is unknown
-//!   keeps it until a receipt settles it, or the operators release it
-//!   (`release_hold`) for a transaction that never landed.
+//! them. The balances, the holds on them and what each transaction is
+//! charged are ic_custody's book (`ic_custody::gas`, which has the rules:
+//! reserve before signing, settle on the receipt, release what never went
+//! out); this module keeps the book under the META keys it has always
+//! had, prices it, moves the asset in and out, and is the payer the EVM
+//! signer charges (`Payer`, evm.rs):
 //!
 //! - **One ledger at a time.** The asset is the ledger the operators set
 //!   (`set_gas_ledger`), or else the ck ledger of the chain the EVM config
 //!   names. Balances are kept per ledger, so a change of ledger leaves
 //!   what was held on the old one where it is, and never relabels it.
-//! - **Amounts are the ledger's base units.** ckETH has 18 decimals, so a
-//!   unit is one wei of the chain's own token: the same number a receipt
-//!   gives as `gas_used * effective_gas_price`.
+//! - **The markup** in force when a transaction is reserved is the
+//!   tenancy pricing's (`gas_markup_bps`), and its settlement uses it.
+//! - **A hold whose transaction never landed** (dropped from every
+//!   mempool) is the operators' to release (`release_hold`).
 //! - **A deposit** is the tenant's `icrc2_approve` of this canister for the
 //!   amount plus one ledger fee, then `deposit_gas(amount)`, which pulls the
 //!   amount with `icrc2_transfer_from` into this canister's own account and
@@ -53,6 +44,7 @@
 //! a transfer forward (#186).
 
 use candid::{CandidType, Nat, Principal};
+use ic_custody::gas::{Book, GasPayer, Keys as BookKeys};
 use ic_custody::icrc::{Account, TransferArg, TransferFromArgs};
 use ic_custody::journal::{Attempt, Claim, Entry, Id, Journal, Keys, Resolution};
 use ic_custody::outcome::{classify_transfer, classify_transfer_from, Moved};
@@ -61,10 +53,11 @@ use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
-/// The ckETH ledger on mainnet (fee 2,000,000,000,000 wei).
-pub const CKETH_LEDGER: &str = "ss2fx-dyaaa-aaaar-qacoq-cai";
-/// The ckSepoliaETH ledger on mainnet (fee 10,000,000,000 wei).
-pub const CKSEPOLIAETH_LEDGER: &str = "apia6-jaaaa-aaaar-qabma-cai";
+pub use ic_custody::gas::{
+    amount_text, default_ledger, markup_of, GasAccount, GasCharge, GasHold, GasTotals, SignedTx, CKETH_LEDGER,
+    CKSEPOLIAETH_LEDGER,
+};
+
 /// The smallest deposit, in ledger fees: a deposit worth less than a few
 /// fees costs the tenant more in fees than it holds.
 pub const MIN_DEPOSIT_FEES: u128 = 10;
@@ -76,17 +69,24 @@ const SETTLED_KEY: &str = "gas:settled";
 const LAST_ID_KEY: &str = "gas:last_id";
 /// How many settled transfers are remembered, to answer a late finish.
 const SETTLED_KEEP: usize = 200;
+/// How many settled charges an account keeps, for the console.
+const CHARGES_KEEP: usize = 50;
+
+/// The balances, holds and charges, under the META keys they have always
+/// had.
+const BOOK: Book = Book::new(
+    &crate::Meta,
+    BookKeys {
+        account: "gas:account:",
+        charges: "gas:charges:",
+        totals: "gas:totals:",
+        holds: "gas:holds",
+        last_hold: "gas:last_hold",
+    },
+    CHARGES_KEEP,
+);
 
 // --- the ledger ------------------------------------------------------------------
-
-/// The ck ledger of an EVM chain, by its chain id.
-pub fn default_ledger(chain_id: u64) -> Option<Principal> {
-    match chain_id {
-        1 => Principal::from_text(CKETH_LEDGER).ok(),
-        11_155_111 => Principal::from_text(CKSEPOLIAETH_LEDGER).ok(),
-        _ => None,
-    }
-}
 
 /// The ledger gas is held on: the operators' choice, or the ck ledger of
 /// the configured chain.
@@ -120,70 +120,11 @@ pub fn set_ledger(p: Option<Principal>) {
     crate::kv::set_json(LEDGER_KEY, &p.map(|p| p.to_text()));
 }
 
-/// What a person reads an amount on `ledger` as: in ETH for the known ck
-/// ledgers, which have 18 decimals, else in the ledger's base units.
-pub fn amount_text(ledger: &Principal, amount: u128) -> String {
-    let symbol = match ledger.to_text().as_str() {
-        CKETH_LEDGER => "ckETH",
-        CKSEPOLIAETH_LEDGER => "ckSepoliaETH",
-        _ => return format!("{amount} units of the gas ledger {ledger}"),
-    };
-    const ONE: u128 = 1_000_000_000_000_000_000;
-    let frac = format!("{:018}", amount % ONE);
-    let frac = frac.trim_end_matches('0');
-    if frac.is_empty() {
-        format!("{} {symbol}", amount / ONE)
-    } else {
-        format!("{}.{frac} {symbol}", amount / ONE)
-    }
-}
-
 // --- balances ----------------------------------------------------------------------
-
-/// One principal's gas balance on one ledger.
-#[derive(CandidType, Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct GasAccount {
-    /// The ledger this balance is held on.
-    #[serde(default = "anonymous")]
-    pub ledger: Principal,
-    /// What may be spent or withdrawn, in the ledger's base units.
-    pub available: u128,
-    /// Lifetime totals, for the console.
-    pub deposited: u128,
-    pub withdrawn: u128,
-    pub created_ns: u64,
-    /// Held for transactions sent and not yet settled.
-    #[serde(default)]
-    pub reserved: u128,
-    /// What settled transactions cost on the chain, and the markup on it.
-    #[serde(default)]
-    pub spent: u128,
-    #[serde(default)]
-    pub markup: u128,
-    /// What has come back to it out of the markup's surplus.
-    #[serde(default)]
-    pub credited: u128,
-}
-
-impl Default for GasAccount {
-    fn default() -> Self {
-        GasAccount { ledger: anonymous(), available: 0, deposited: 0, withdrawn: 0, created_ns: 0, reserved: 0, spent: 0, markup: 0, credited: 0 }
-    }
-}
-
-fn anonymous() -> Principal {
-    Principal::anonymous()
-}
-
-fn account_key(ledger: &Principal, who: &Principal) -> String {
-    format!("gas:account:{}:{}", ledger.to_text(), who.to_text())
-}
 
 /// `who`'s balance on `ledger`; an empty one if they never held any.
 pub fn account_on(ledger: &Principal, who: &Principal) -> GasAccount {
-    let mut a: GasAccount = crate::kv::get_json(&account_key(ledger, who)).unwrap_or_default();
-    a.ledger = *ledger;
-    a
+    BOOK.account(ledger, who)
 }
 
 /// `who`'s balance on the ledger in force, or why there is none.
@@ -191,240 +132,77 @@ pub fn account(who: &Principal) -> Result<GasAccount, String> {
     Ok(account_on(&ledger()?, who))
 }
 
-fn save(ledger: &Principal, who: &Principal, a: &GasAccount) {
-    crate::kv::set_json(&account_key(ledger, who), a);
-}
-
 pub(crate) fn credit(ledger: &Principal, who: &Principal, amount: u128) -> GasAccount {
-    let mut a = account_on(ledger, who);
-    if a.created_ns == 0 {
-        a.created_ns = crate::clock::now_ns();
-    }
-    a.available = a.available.saturating_add(amount);
-    a.deposited = a.deposited.saturating_add(amount);
-    save(ledger, who, &a);
-    a
+    BOOK.credit(ledger, who, amount)
 }
 
 /// Does `who`'s balance on `ledger` cover `amount`? The refusal if not.
 pub fn covers(ledger: &Principal, who: &Principal, amount: u128) -> Result<(), String> {
-    let available = account_on(ledger, who).available;
-    if available < amount {
-        return Err(format!(
-            "the gas balance holds {}, less than the {} asked for",
-            amount_text(ledger, available),
-            amount_text(ledger, amount)
-        ));
-    }
-    Ok(())
+    BOOK.covers(ledger, who, amount)
 }
 
 /// Take `amount` out for a withdrawal, before anything is sent.
 fn debit_for_withdrawal(ledger: &Principal, who: &Principal, amount: u128) -> Result<(), String> {
-    covers(ledger, who, amount)?;
-    let mut a = account_on(ledger, who);
-    a.available -= amount;
-    a.withdrawn = a.withdrawn.saturating_add(amount);
-    save(ledger, who, &a);
-    Ok(())
+    BOOK.debit_for_withdrawal(ledger, who, amount)
 }
 
 /// Give back a withdrawal the ledger refused: nothing left.
 fn undo_withdrawal(ledger: &Principal, who: &Principal, amount: u128) {
-    let mut a = account_on(ledger, who);
-    a.available = a.available.saturating_add(amount);
-    a.withdrawn = a.withdrawn.saturating_sub(amount);
-    save(ledger, who, &a);
+    BOOK.undo_withdrawal(ledger, who, amount)
 }
 
 // --- reserving and settling transactions -----------------------------------------------
 
-const HOLDS_KEY: &str = "gas:holds";
-const LAST_HOLD_KEY: &str = "gas:last_hold";
-const TOTALS_PREFIX: &str = "gas:totals:";
-/// How many settled charges an account keeps, for the console.
-const CHARGES_KEEP: usize = 50;
-
-/// What a transaction holds of its payer's balance until it is settled.
-#[derive(CandidType, Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct GasHold {
-    pub id: u64,
-    pub who: Principal,
-    pub ledger: Principal,
-    /// `gas_limit * max_fee`, with the markup on it.
-    pub amount: u128,
-    /// The markup in force when it was reserved, which its settlement uses.
-    pub markup_bps: u32,
-    /// Set once the transaction is signed, before it is broadcast.
-    pub tx_hash: Option<String>,
-    pub at_ns: u64,
-    /// What it was signed as; set with `tx_hash`.
-    #[serde(default)]
-    pub signed: Option<SignedTx>,
-}
-
-/// What a hold's transaction was signed as. Whether it can still be mined
-/// is a question about this chain, this address and this nonce
-/// (evm.rs, `recheck_stale_holds`), which the nonce store cannot answer:
-/// it lags what was signed after `evm_reset_nonce`, or an upgrade that
-/// dropped a broadcast's reply.
-#[derive(CandidType, Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct SignedTx {
-    pub chain_id: u64,
-    pub from: String,
-    pub nonce: u64,
-}
-
-/// One settled transaction, as its payer's account keeps it.
-#[derive(CandidType, Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct GasCharge {
-    pub tx_hash: String,
-    pub gas_used: u128,
-    pub effective_gas_price: u128,
-    /// `gas_used * effective_gas_price`, and the markup on it: their sum is
-    /// what the balance paid.
-    pub cost: u128,
-    pub markup: u128,
-    pub at_ns: u64,
-}
-
-/// What every payer's settled transactions on one ledger came to: what
-/// the EOA spent for them, and what the markup collected toward refills.
-#[derive(CandidType, Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-pub struct GasTotals {
-    pub spent: u128,
-    pub markup: u128,
-    /// What refilling the EOA has cost: ledger fees, the minter's gas, and
-    /// any part of a failed refill not given back (refill.rs). The markup
-    /// is there to pay for it.
-    #[serde(default)]
-    pub refill_costs: u128,
-    /// What has been credited back to balances out of the markup's surplus.
-    #[serde(default)]
-    pub credited: u128,
-}
-
-impl GasTotals {
-    /// What the markup collected and neither refills cost nor was credited.
-    pub fn surplus(&self) -> u128 {
-        self.markup.saturating_sub(self.refill_costs).saturating_sub(self.credited)
-    }
-}
-
 pub(crate) fn save_totals(ledger: &Principal, t: &GasTotals) {
-    crate::kv::set_json(&format!("{TOTALS_PREFIX}{}", ledger.to_text()), t);
-}
-
-/// The markup on `cost` at `bps` basis points, rounded up: it errs high,
-/// as an overcharge is the cheap one to put right.
-pub fn markup_of(cost: u128, bps: u32) -> u128 {
-    let m = cost.saturating_mul(bps as u128);
-    m / 10_000 + u128::from(!m.is_multiple_of(10_000))
+    BOOK.save_totals(ledger, t)
 }
 
 pub fn holds() -> Vec<GasHold> {
-    crate::kv::get_json(HOLDS_KEY).unwrap_or_default()
-}
-
-fn save_holds(all: &[GasHold]) {
-    crate::kv::set_json(HOLDS_KEY, &all);
-}
-
-fn take_hold(pred: impl Fn(&GasHold) -> bool) -> Option<GasHold> {
-    let mut all = holds();
-    let i = all.iter().position(pred)?;
-    let h = all.remove(i);
-    save_holds(&all);
-    Some(h)
+    BOOK.holds()
 }
 
 /// Reserve what a transaction of `gas_limit` gas at `max_fee` wei a unit
-/// may cost `who` on `ledger`, with the markup on it. The ledger is the
-/// caller's, read with the chain config the transaction is signed with
-/// (`ledger_for_chain`), not the one in force now. Stored before it
+/// may cost `who` on `ledger`, with the markup in force on it. The ledger
+/// is the caller's, read with the chain config the transaction is signed
+/// with (`ledger_for_chain`), not the one in force now. Stored before it
 /// returns.
 pub fn reserve(who: &Principal, ledger: Principal, gas_limit: u64, max_fee: u128) -> Result<GasHold, String> {
-    let bps = crate::tenancy::gas_markup_bps();
-    let amount = hold_amount(gas_limit, max_fee);
-    let mut a = account_on(&ledger, who);
-    if a.available < amount {
-        return Err(format!(
-            "the gas balance holds {}, less than the {} this transaction may cost ({gas_limit} gas \
-             at {max_fee} wei, with a {bps} basis point markup); deposit with deposit_gas",
-            amount_text(&ledger, a.available),
-            amount_text(&ledger, amount)
-        ));
-    }
-    a.available -= amount;
-    a.reserved = a.reserved.saturating_add(amount);
-    save(&ledger, who, &a);
-    let id = crate::clock::now_ns().max(crate::kv::get_json::<u64>(LAST_HOLD_KEY).unwrap_or(0).saturating_add(1));
-    crate::kv::set_json(LAST_HOLD_KEY, &id);
-    let hold = GasHold { id, who: *who, ledger, amount, markup_bps: bps, tx_hash: None, at_ns: crate::clock::now_ns(), signed: None };
-    let mut all = holds();
-    all.push(hold.clone());
-    save_holds(&all);
-    Ok(hold)
+    BOOK.reserve(who, ledger, gas_limit, max_fee, crate::tenancy::gas_markup_bps())
+        .map_err(|e| format!("{e}; deposit with deposit_gas"))
 }
 
 /// What `reserve` holds for a transaction of `gas_limit` gas at `max_fee`
 /// wei a unit: the most it may cost, with the markup in force on it.
 pub fn hold_amount(gas_limit: u64, max_fee: u128) -> u128 {
-    let cost = (gas_limit as u128).saturating_mul(max_fee);
-    cost.saturating_add(markup_of(cost, crate::tenancy::gas_markup_bps()))
+    ic_custody::gas::hold_amount(gas_limit, max_fee, crate::tenancy::gas_markup_bps())
 }
 
 /// The holds on `ledger` whose transaction is signed and named, made
 /// before `before_ns`: past their receipt polls (evm.rs). `who`'s come
 /// first, then the oldest.
 pub fn stale_holds(ledger: &Principal, who: &Principal, before_ns: u64) -> Vec<GasHold> {
-    let mut out: Vec<GasHold> = holds()
-        .into_iter()
-        .filter(|h| h.ledger == *ledger && h.tx_hash.is_some() && h.signed.is_some() && h.at_ns < before_ns)
-        .collect();
-    out.sort_by_key(|h| (h.who != *who, h.at_ns));
-    out
+    BOOK.stale_holds(ledger, who, before_ns)
 }
 
 /// Name the signed transaction a hold is for, and what it was signed as,
 /// before it is broadcast, so its receipt can find the hold.
 pub fn attach(hold_id: u64, tx_hash: &str, signed: SignedTx) {
-    let mut all = holds();
-    if let Some(h) = all.iter_mut().find(|h| h.id == hold_id) {
-        h.tx_hash = Some(tx_hash.to_ascii_lowercase());
-        h.signed = Some(signed);
-        save_holds(&all);
-    }
-}
-
-fn give_back(h: &GasHold) {
-    let mut a = account_on(&h.ledger, &h.who);
-    a.reserved = a.reserved.saturating_sub(h.amount);
-    a.available = a.available.saturating_add(h.amount);
-    save(&h.ledger, &h.who, &a);
+    BOOK.attach(hold_id, tx_hash, signed)
 }
 
 /// A send no provider can hold: its hold goes back whole.
 pub fn release(hold_id: u64) {
-    if let Some(h) = take_hold(|h| h.id == hold_id) {
-        give_back(&h);
-    }
+    BOOK.release(hold_id);
 }
 
 /// The operators' release of a hold whose transaction never landed (it
 /// was dropped from every mempool), by the hold's id.
 pub fn release_hold(hold_id: u64) -> Result<GasHold, String> {
-    let h = take_hold(|h| h.id == hold_id).ok_or_else(|| format!("no gas hold {hold_id}"))?;
-    give_back(&h);
-    Ok(h)
+    BOOK.release(hold_id).ok_or_else(|| format!("no gas hold {hold_id}"))
 }
 
 pub fn totals(ledger: &Principal) -> GasTotals {
-    crate::kv::get_json(&format!("{TOTALS_PREFIX}{}", ledger.to_text())).unwrap_or_default()
-}
-
-fn charges_key(ledger: &Principal, who: &Principal) -> String {
-    format!("gas:charges:{}:{}", ledger.to_text(), who.to_text())
+    BOOK.totals(ledger)
 }
 
 /// `who`'s most recent settled charges on the ledger in force, newest last.
@@ -433,49 +211,67 @@ pub fn charges(who: &Principal) -> Result<Vec<GasCharge>, String> {
 }
 
 pub fn charges_on(ledger: &Principal, who: &Principal) -> Vec<GasCharge> {
-    crate::kv::get_json(&charges_key(ledger, who)).unwrap_or_default()
+    BOOK.charges(ledger, who)
 }
 
 /// Settle the transaction `tx_hash` on its receipt, if it holds any
 /// balance: charge what it cost and the markup, never more than its hold,
 /// and give the rest back. Once: a second receipt finds no hold.
 pub fn settle_tx(tx_hash: &str, gas_used: u128, effective_gas_price: u128) -> Option<GasCharge> {
-    let tx = tx_hash.to_ascii_lowercase();
-    let h = take_hold(|h| h.tx_hash.as_deref() == Some(tx.as_str()))?;
-    let cost = gas_used.saturating_mul(effective_gas_price).min(h.amount);
-    let markup = markup_of(cost, h.markup_bps).min(h.amount - cost);
-    let mut a = account_on(&h.ledger, &h.who);
-    a.reserved = a.reserved.saturating_sub(h.amount);
-    a.available = a.available.saturating_add(h.amount - cost - markup);
-    a.spent = a.spent.saturating_add(cost);
-    a.markup = a.markup.saturating_add(markup);
-    save(&h.ledger, &h.who, &a);
-    let mut t = totals(&h.ledger);
-    t.spent = t.spent.saturating_add(cost);
-    t.markup = t.markup.saturating_add(markup);
-    save_totals(&h.ledger, &t);
-    let charge = GasCharge { tx_hash: tx, gas_used, effective_gas_price, cost, markup, at_ns: crate::clock::now_ns() };
-    let key = charges_key(&h.ledger, &h.who);
-    let mut list: Vec<GasCharge> = crate::kv::get_json(&key).unwrap_or_default();
-    list.push(charge.clone());
-    if list.len() > CHARGES_KEEP {
-        let drop = list.len() - CHARGES_KEEP;
-        list.drain(0..drop);
+    BOOK.settle_tx(tx_hash, gas_used, effective_gas_price)
+}
+
+/// The gas balances, as the EVM signer charges them (evm.rs): the book,
+/// priced by the tenancy markup, on the ledger of the chain signed for.
+pub struct Payer;
+
+impl GasPayer for Payer {
+    fn ledger_for_chain(&self, chain_id: u64) -> Result<Principal, String> {
+        ledger_for_chain(chain_id)
     }
-    crate::kv::set_json(&key, &list);
-    Some(charge)
+
+    fn hold_amount(&self, gas_limit: u64, max_fee: u128) -> u128 {
+        hold_amount(gas_limit, max_fee)
+    }
+
+    fn available(&self, ledger: &Principal, who: &Principal) -> u128 {
+        account_on(ledger, who).available
+    }
+
+    fn held(&self, ledger: &Principal) -> u128 {
+        held_on(ledger)
+    }
+
+    fn reserve(&self, who: &Principal, ledger: Principal, gas_limit: u64, max_fee: u128) -> Result<GasHold, String> {
+        reserve(who, ledger, gas_limit, max_fee)
+    }
+
+    fn attach(&self, hold_id: u64, tx_hash: &str, signed: SignedTx) {
+        attach(hold_id, tx_hash, signed)
+    }
+
+    fn release(&self, hold_id: u64) {
+        release(hold_id)
+    }
+
+    fn holds(&self) -> Vec<GasHold> {
+        holds()
+    }
+
+    fn stale_holds(&self, ledger: &Principal, who: &Principal, before_ns: u64) -> Vec<GasHold> {
+        stale_holds(ledger, who, before_ns)
+    }
+
+    fn settle(&self, tx_hash: &str, gas_used: u128, effective_gas_price: u128) -> Option<GasCharge> {
+        settle_tx(tx_hash, gas_used, effective_gas_price)
+    }
 }
 
 // --- what ic-git owes, and the surplus ---------------------------------------------------
 
 /// Every balance held on `ledger`, by principal.
 pub fn accounts_on(ledger: &Principal) -> Vec<(Principal, GasAccount)> {
-    let prefix = format!("gas:account:{}:", ledger.to_text());
-    crate::kv::keys_with_prefix(&prefix)
-        .into_iter()
-        .filter_map(|k| Principal::from_text(&k[prefix.len()..]).ok())
-        .map(|who| (who, account_on(ledger, &who)))
-        .collect()
+    BOOK.accounts(ledger)
 }
 
 /// What of ic-git's balance on `ledger` is the tenants': every balance,
@@ -494,22 +290,6 @@ pub fn owed_on(ledger: &Principal) -> u128 {
     held.saturating_add(pending).saturating_add(failed)
 }
 
-/// `a * b / c`, exactly, rounded down; `c` is not 0.
-fn mul_div(a: u128, b: u128, c: u128) -> u128 {
-    let n = Nat::from(a) * Nat::from(b) / Nat::from(c);
-    u128::try_from(n.0).unwrap_or(u128::MAX)
-}
-
-/// Shares of `amount` in proportion to `weights`, rounded down, so they
-/// never sum to more than `amount`.
-fn pro_rata(amount: u128, weights: &[u128]) -> Vec<u128> {
-    let total = weights.iter().fold(0u128, |s, w| s.saturating_add(*w));
-    if total == 0 {
-        return vec![0; weights.len()];
-    }
-    weights.iter().map(|w| mul_div(amount, *w, total)).collect()
-}
-
 /// Credit the markup's surplus on the ledger in force back to the balances
 /// it came from, in proportion to the markup each has paid (section 4).
 /// An entry in this canister's books: no ledger transfer, no fee. Returns
@@ -521,27 +301,7 @@ pub fn credit_surplus() -> Result<u128, String> {
     if let Some(why) = crate::refill::busy(&ledger) {
         return Err(format!("{why}, so what refilling costs is not known yet; credit the surplus once it is"));
     }
-    let mut t = totals(&ledger);
-    let surplus = t.surplus();
-    let accounts = accounts_on(&ledger);
-    let shares = pro_rata(surplus, &accounts.iter().map(|(_, a)| a.markup).collect::<Vec<_>>());
-    let mut given = 0u128;
-    for ((who, _), share) in accounts.iter().zip(shares) {
-        if share > 0 {
-            credit_markup_back(&ledger, who, share);
-            given = given.saturating_add(share);
-        }
-    }
-    t.credited = t.credited.saturating_add(given);
-    save_totals(&ledger, &t);
-    Ok(given)
-}
-
-fn credit_markup_back(ledger: &Principal, who: &Principal, amount: u128) {
-    let mut a = account_on(ledger, who);
-    a.available = a.available.saturating_add(amount);
-    a.credited = a.credited.saturating_add(amount);
-    save(ledger, who, &a);
+    Ok(BOOK.credit_surplus(&ledger))
 }
 
 // --- the float ---------------------------------------------------------------------
@@ -606,7 +366,7 @@ pub fn unit_cost(chain_id: u64, max_fee: u128) -> u128 {
 
 /// What all open holds on `ledger` come to.
 pub fn held_on(ledger: &Principal) -> u128 {
-    holds().iter().filter(|h| h.ledger == *ledger).fold(0u128, |s, h| s.saturating_add(h.amount))
+    BOOK.held(ledger)
 }
 
 /// Section 5's invariant: after a tenant's send is reserved, the EOA still
@@ -1334,19 +1094,6 @@ mod tests {
         assert!(float_covers(u128::MAX, u128::MAX, 1).is_ok(), "saturates, never wraps");
     }
 
-    #[test]
-    fn a_surplus_is_shared_by_the_markup_paid_and_never_over() {
-        assert_eq!(pro_rata(100, &[1, 1, 2]), vec![25, 25, 50]);
-        assert_eq!(pro_rata(10, &[1, 1, 1]), vec![3, 3, 3], "rounded down, the rest kept");
-        assert_eq!(pro_rata(10, &[0, 0]), vec![0, 0]);
-        let big = u128::MAX / 2;
-        let s = pro_rata(big, &[big, big]);
-        assert_eq!(s, vec![big / 2, big / 2], "no overflow in the product");
-        let t = GasTotals { spent: 0, markup: 100, refill_costs: 30, credited: 20 };
-        assert_eq!(t.surplus(), 50);
-        assert_eq!(GasTotals { markup: 10, refill_costs: 30, ..t }.surplus(), 0, "a loss is no surplus");
-    }
-
     /// The tenants' share of ic-git's ledger balance: every balance, held
     /// or not, and every transfer that may yet be theirs.
     #[test]
@@ -1515,10 +1262,11 @@ mod tests {
         drop(claim(400).unwrap());
     }
 
+    /// Under the META key it has always had, as the JSON it always was.
     #[test]
     fn a_balance_round_trips_through_storage() {
         let a = GasAccount { ledger: ck(), available: u128::MAX, deposited: 1, withdrawn: 2, created_ns: 3, reserved: 4, spent: 5, markup: 6, credited: 7 };
-        save(&ck(), &p(16), &a);
+        crate::kv::set_json(&format!("gas:account:{CKSEPOLIAETH_LEDGER}:{}", p(16).to_text()), &a);
         assert_eq!(account_on(&ck(), &p(16)), a);
         let bytes = candid::encode_one(&a).unwrap();
         assert_eq!(candid::decode_one::<GasAccount>(&bytes).unwrap(), a);
