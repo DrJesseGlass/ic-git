@@ -694,6 +694,16 @@ expect "  ...and HEAD, which is the same answer" "$(curl -s -I -o /dev/null -w '
 expect "  ...its miss" "$(at_gateway /site/e2e-app/nope)" '^not found in site bundle +404$'
 expect "  ...a slash after a file is a miss" "$(at_gateway /site/e2e-app/b.txt/)" '^not found in site bundle +404$'
 expect "  ...a repo with no site" "$(at_gateway /site/nope/)" '^no site configured for repo +404$'
+# Every answer of the /site family at the canister's host is sandboxed:
+# the sites share the host's origin, and the sandbox gives each page one
+# of its own (crates/git/src/site.rs, SITE_SANDBOX). The verifying
+# gateway checks the header with the rest of the answer.
+csp_at() { curl -s -D - -o /dev/null "$1" | tr -d '\r' | sed -n 's/^[Cc]ontent-[Ss]ecurity-[Pp]olicy: //p'; }
+SANDBOX='^sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads$'
+expect "a site page at the canister host is sandboxed, through the verifying gateway" "$(csp_at "http://$NHOST/site/e2e-app/")" "$SANDBOX"
+expect "  ...its miss" "$(csp_at "http://$NHOST/site/e2e-app/nope")" "$SANDBOX"
+expect "  ...a repo with no site" "$(csp_at "http://$NHOST/site/nope/")" "$SANDBOX"
+expect "  ...and at the raw host" "$(csp_at "http://$HOST/site/e2e-app/")" "$SANDBOX"
 # Without the slash, a site's address is a redirect to its root, never the
 # root itself: that URL's directory is every site's (docs/TENANCY.md,
 # "Custom domains"). Certified as a redirect, so the query is dropped.
@@ -750,6 +760,7 @@ expect "  ...certified, at the verifying gateway" "$(at_gateway /.well-known/ic-
 # same paths, the index and its 404 beside them, through the gateway.
 # (candid prints the quotes inside the expression's text escaped)
 expect "the site at its domain, certified by its Host" "$(at_host app.example /)" 'certified_request_headers:\[\\"host\\"\].*"IC-Certificate"'
+refuse "  ...and not sandboxed: the domain's origin is the site's own" "$(at_host app.example /)" '"Content-Security-Policy"; "sandbox'
 expect "  ...a file of it, at its other domain" "$(at_host www.app.example /index.html)" 'certified_request_headers:\[\\"host\\"\].*"IC-Certificate"'
 expect "  ...and its miss, at the root wildcard" "$(at_host app.example /nope)" 'not found in site bundle.*expr_path=:2dn3gmlodHRwX2V4cHJjPCo\+:'
 # Under /site/ the canister host holds its sites: the domain's 404 is at

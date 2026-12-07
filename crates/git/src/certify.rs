@@ -13,7 +13,10 @@
 //! of the bundle under them, as site.rs `serve_url` answers them: the
 //! bare `/site/<repo>` with a redirect to the root, when there is one),
 //! the 404 for any other URL under a site, the 404 for a repo with no
-//! site, and `/.well-known/ic-domains`. At a site's own domains
+//! site, and `/.well-known/ic-domains`. Every answer of the `/site`
+//! family there carries the sandbox (site.rs `SITE_SANDBOX`), which is
+//! one of the certified headers: the sites share the host's origin, and
+//! the sandbox gives each page one of its own. At a site's own domains
 //! (docs/TENANCY.md, "Custom domains"): every URL of the site, `/` and
 //! `/<path>`, and its 404 for the rest, each certified with the request's
 //! Host and method (GET and HEAD), since the tree is one tree for every
@@ -141,7 +144,8 @@ pub const CROSS_CAP: usize = 4_000;
 
 /// The response headers the certificate covers: what a client reads. The
 /// body and the status are always covered.
-const CERTIFIED_HEADERS: [&str; 6] = ["Content-Type", "Cache-Control", "Location", "X-Ic-Git-Repo", "X-Ic-Git-Commit", "X-Ic-Git-Path"];
+const CERTIFIED_HEADERS: [&str; 7] =
+    ["Content-Type", "Cache-Control", "Location", "X-Ic-Git-Repo", "X-Ic-Git-Commit", "X-Ic-Git-Path", "Content-Security-Policy"];
 
 /// The methods a domain's entries are made for: the request's method is
 /// in its hash.
@@ -436,7 +440,7 @@ pub fn rebuild(limit: u64) {
     // The catch-all, spelled as the protocol spells it: the wildcard of
     // the empty path.
     insert(&HttpCertificationPath::wildcard(""), &HttpCertification::skip());
-    if let Some(c) = certify(&site::no_site(), None) {
+    if let Some(c) = certify(&site::sandboxed(site::no_site()), None) {
         insert(&HttpCertificationPath::wildcard("/site"), &c);
         STATE.with(|s| s.borrow_mut().no_site = Some(c));
     }
@@ -715,13 +719,15 @@ fn advance(s: &mut State, work: &mut Work, meter: &Meter) -> bool {
         let hash = blob.map(|oid| body_hash(s, &oid, &res.body));
         let moves = sub.is_empty() && blob.is_some();
         if moves {
-            if let Some(c) = certify(&site::to_root(repo), None) {
+            if let Some(c) = certify(&site::sandboxed(site::to_root(repo)), None) {
                 let url = format!("/site/{repo}");
                 insert(&HttpCertificationPath::exact(url.clone()), &c);
                 s.exact.insert(url, c);
             }
         }
-        if let Some(c) = certify(&res, hash) {
+        // The canister host's answer is sandboxed (site.rs `SITE_SANDBOX`);
+        // a domain's, at the site's own origin, is not.
+        if let Some(c) = certify(&site::sandboxed(res.clone()), hash) {
             for url in urls(repo, sub, moves) {
                 insert(&HttpCertificationPath::exact(url.clone()), &c);
                 s.exact.insert(url, c);
@@ -754,7 +760,7 @@ fn finish(s: &mut State, work: Work) {
     let repo = &work.repo;
     let wild = wildcard_path(&format!("/site/{repo}"));
     let mut miss = site::miss(repo);
-    if let Some(c) = certify(&miss, None) {
+    if let Some(c) = certify(&site::sandboxed(miss.clone()), None) {
         if let Some(old) = s.sites.insert(repo.to_string(), c) {
             delete(&wild, &old);
         }
@@ -1180,6 +1186,62 @@ mod tests {
         let hash = Some(Sha256::digest(&res.body).into());
         let (_, c, kind) = lookup(&path, Some(host), method);
         kind == Kind::Full && certify_full(method, &path, host, &res, hash) == Some(c)
+    }
+
+    /// Every site page on the canister's own host shares one origin with
+    /// every other site's and with the canister's own pages, so each
+    /// answer of the `/site` family carries the sandbox (site.rs
+    /// `SITE_SANDBOX`), which gives the page an origin of its own: no
+    /// tenant's script reaches another's page, storage or keys there. It
+    /// is certified with the rest: an answer the header was taken from
+    /// is not the one certified, so a gateway that checks refuses it. At
+    /// a site's own domain the origin is the site's, and nothing is
+    /// sandboxed. Until 2026-12 no answer carried it (audit 2026-12-05,
+    /// H3b).
+    #[test]
+    fn site_pages_at_the_canister_host_are_sandboxed_and_certified_so() {
+        let csp = |res: &HttpResponse| res.headers.iter().filter(|(k, _)| k == "Content-Security-Policy").map(|(_, v)| v.clone()).collect::<Vec<_>>();
+        store::create_repo("box").unwrap();
+        crate::mirror::ungated_for_tests("box");
+        site("box", b"<h1>box</h1>");
+        rebuild();
+        // Before a config: the no-site 404, and /site itself.
+        for url in ["/site/box/", "/site", "/site/"] {
+            let res = site::serve_url(url).unwrap();
+            assert_eq!(csp(&res), [site::SITE_SANDBOX], "{url}");
+            assert!(served_as_certified(url), "{url}");
+        }
+        site::set_config("box", String::new()).unwrap();
+        site::set_domains("box", vec!["box.example".into()]).unwrap();
+        // Pages, the bare redirect, and misses.
+        for url in ["/site/box", "/site/box/", "/site/box/index.html", "/site/box/app/main.js", "/site/box/docs/", "/site/box/docs/a.txt", "/site/box/nope", "/site/box/app/"] {
+            let res = site::serve_url(url).unwrap();
+            assert_eq!(csp(&res), [site::SITE_SANDBOX], "{url}");
+            assert!(served_as_certified(url), "{url}");
+            // The header is part of what is certified: without it, the
+            // answer is not the one the entry was made for.
+            let mut bare = res.clone();
+            bare.headers.retain(|(k, _)| k != "Content-Security-Policy");
+            let hash = Some(Sha256::digest(&bare.body).into());
+            let (_, c, kind) = lookup(url, None, "GET");
+            assert_eq!(kind, Kind::Response, "{url}");
+            assert_ne!(certify(&bare, hash), Some(c), "{url}");
+        }
+        // At the site's own domain: its origin, no sandbox, certified for
+        // the host as before.
+        for sub in ["", "index.html", "app/main.js", "docs/", "nope"] {
+            assert!(csp(&site::serve("box", sub)).is_empty(), "{sub:?}");
+            if sub != "nope" {
+                for method in METHODS {
+                    assert!(served_at_domain_as_certified("box", "box.example", method, sub), "{method} {sub:?}");
+                }
+            }
+        }
+        // The canister host's answer at a path the domain's site has (a
+        // shadow) is the sandboxed one too.
+        let shadow = canister_host_answer("/site/box/docs/a.txt").unwrap();
+        assert_eq!(csp(&shadow), [site::SITE_SANDBOX]);
+        site::set_domains("box", vec![]).unwrap();
     }
 
     #[test]

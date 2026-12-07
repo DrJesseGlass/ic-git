@@ -1001,12 +1001,28 @@ path, and nothing else of the canister (no git, no `/api/`, no other
 site) is reached there. The bytes, and the `X-Ic-Git-*` headers that bind
 them to their commit, are the same as at `/site/<repo>/`.
 
-On the canister's own host every site shares one origin with every other
-site there, the console included: a page of one can script a page of
-another that the browser has open, and read what it keeps in the browser.
-A site that must be kept apart from the rest is served at a domain of its
-own, as the console is (see "Console" below). The shared host keeps one
-thing apart: `/site/<repo>` without the
+On the canister's own host every site is at one origin, the host's, with
+every other site there and with the canister's own pages. So every answer
+of the `/site` family there carries a sandbox, certified with the rest of
+the answer (`crates/git/src/site.rs`, `SITE_SANDBOX`):
+
+    Content-Security-Policy: sandbox allow-scripts allow-forms allow-modals
+      allow-popups allow-popups-to-escape-sandbox allow-downloads
+
+Without `allow-same-origin`, each page there has an origin of its own
+that no other page shares: a page of one site cannot script a page of
+another, nor read what it keeps in the browser. Until 2026-12 it could
+(audit 2026-12-05, H3b). What a page gives up at the shared host:
+cookies, `localStorage`, `sessionStorage` and IndexedDB (each throws),
+service workers, a wallet or an Internet Identity login that asks for the
+page's origin, and `history.pushState` to another path. Scripts, forms,
+dialogs, downloads and popups run; a popup opens outside the sandbox, and
+a site page it opens is sandboxed by its own answer. A site that needs
+any of what it gives up has it at a domain of its own, whose origin is
+the site's and is not sandboxed, as the console is kept apart at one
+(see "Console" below). The extensions keep the sandbox in the policy
+they pin on a checked page (docs/EXTENSION.md). The shared host keeps one
+more thing apart: `/site/<repo>` without the
 trailing slash answers with a redirect to `/site/<repo>/` (308), never
 with the root itself. That URL's directory is `/site/`, every site's, so
 a script answered there could be registered as a service worker for all of
