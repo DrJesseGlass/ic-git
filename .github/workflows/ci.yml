@@ -1,5 +1,6 @@
 # Tests every pull request, Dependabot's included: the canister crates'
-# unit tests, the wasm build, and the dependency gate (deny.toml). The
+# unit tests, the wasm build, the dependency gate (deny.toml), and the
+# clients' copies and offline tests (the clients job below). The
 # reproducible build and its hash are reproducible-build.yml's job, at
 # release time; this only says the change compiles, passes, and brings in
 # nothing the gate refuses. The local end-to-end pass (tools/e2e-local.sh)
@@ -14,12 +15,17 @@ on:
 permissions:
   contents: read
 
+# Every action is pinned by commit, with the release it was in a comment:
+# a tag can be moved to other code, a commit cannot. Dependabot
+# (.github/dependabot.yml, github-actions) bumps the commit and the comment
+# together.
+
 jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # rust-toolchain.toml pins the channel and the wasm target; rustup on
       # the runner installs them on first use. --locked on both steps: the
       # committed Cargo.lock is what the release build checks (Dockerfile.build,
@@ -40,7 +46,40 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           arguments: --locked
+
+  # The verification clients: core/verifier.js and the BLS bundle are the
+  # one source the loader and both extensions carry copies of, and each
+  # extension's SHA256SUMS is what its published record names. A copy out
+  # of step, or a sum not rewritten, would ship code nobody reviewed under
+  # a name that says otherwise; these checks fail the pull request
+  # instead. Then the node tests that need no network but the npm registry
+  # (the BLS bundle is rebuilt from the pinned packages): the certified
+  # reader's mainnet vectors and tamper suite, the loader's block
+  # comparison, the extensions' rules, the console's routes and diffs, and
+  # tools/verify.mjs under a stand-in git.
+  clients:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Copies in step
+        run: |
+          node tools/sync-core.mjs --check
+          node tools/extension-sums.mjs --check extension extension-firefox
+          node tools/vendor-bls.mjs --check
+      - name: Offline tests
+        run: |
+          node tools/certified-test.mjs
+          node tools/loader-test.mjs --offline
+          node tools/extension-sums-test.mjs
+          node tools/extension-domains-test.mjs
+          node tools/console-routes-test.mjs
+          node tools/browser-diff-test.mjs
+          node tools/verify-test.mjs
