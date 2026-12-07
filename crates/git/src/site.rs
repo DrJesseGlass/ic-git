@@ -1633,12 +1633,39 @@ pub fn serve(repo: &str, path: &str) -> HttpResponse {
     served(repo, path).0
 }
 
+/// The Content-Security-Policy every answer of the canister host's
+/// `/site` family carries, certified with it (certify.rs). Every site
+/// there is at one origin, the canister's host, with every other site
+/// and with the canister's own pages; sandboxed, without
+/// `allow-same-origin`, each page has an origin of its own that no other
+/// page shares, so no tenant's script reaches another site's pages, its
+/// storage or the keys kept in it (audit 2026-12-05, H3b). What a page
+/// gives up there: cookies, local storage, IndexedDB and service
+/// workers, a wallet or Internet Identity that asks for the page's
+/// origin, and `history.pushState` to another path. A site that needs
+/// them has them at a domain of its own (docs/TENANCY.md, "Custom
+/// domains"), whose origin is the site's and is not sandboxed. Scripts,
+/// forms, dialogs, downloads and popups run; a popup is opened outside
+/// the sandbox, and a site page it opens carries its own. The
+/// extensions keep the same directive in the policies they pin
+/// (extension/background.js, extension-firefox/background.js).
+pub const SITE_SANDBOX: &str =
+    "sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads";
+
 /// The answer at a URL of the canister host's `/site` family: `serve`'s,
 /// except at `/site/<repo>` itself, the root with no trailing slash
 /// (`serve_bare`).
 pub fn serve_url(path: &str) -> Option<HttpResponse> {
     let (repo, sub) = site_path(path)?;
-    Some(if sub.is_empty() && !path.ends_with('/') { serve_bare(repo) } else { serve(repo, sub) })
+    Some(sandboxed(if sub.is_empty() && !path.ends_with('/') { serve_bare(repo) } else { serve(repo, sub) }))
+}
+
+/// `res` as the canister host's `/site` family answers it: with the
+/// sandbox (`SITE_SANDBOX`). The certifier makes its entries there from
+/// the same function (certify.rs).
+pub(crate) fn sandboxed(mut res: HttpResponse) -> HttpResponse {
+    res.headers.push(("Content-Security-Policy".to_string(), SITE_SANDBOX.to_string()));
+    res
 }
 
 /// GET /site/<repo>, no trailing slash: wherever the site's root answers

@@ -3,7 +3,9 @@
 Two browser extensions check every page they open on an ic-git canister's
 sites against the page's registry record, before anything on it runs, and
 stop the page if it is not the recorded one. They check the page where it
-is, on its own origin, so wallets and sign-in work as on the live site --
+is, so it runs as on the live site: at a site's own domain, its own
+origin, where wallets and sign-in work; on the shared host, sandboxed in
+an origin of its own, as the git canister serves it (below, "Both") --
 which the loader (docs/LOADER.md), running the page on the loader's
 origin, cannot offer. This is the F2 rung of VISION.md.
 
@@ -161,24 +163,34 @@ warns without blocking.
 
 Enforcement:
 
-- **Chrome:** a static rule in `rules.json` blocks every call a `/site/`
-  page makes to the IC's API (`icp-api.io`, `icp0.io`, `ic0.app` and
-  their subdomains; `/api/vN/canister/`, `/subnet/` and `/status`, not a
-  canister's own `/api/` routes on the gateway). Session allow rules, one
-  per allowed canister on `icp-api.io` only and scoped to the tab, are
-  installed before the tab is given the page -- on a first visit, before
-  it is told to reload under the pinned policy -- so no first-visit
-  reload is spent on them (decision 4 of docs/GOVERNANCE.md, settled:
-  derive the list, do not reload). Per tab, because the verdict is per
-  site and every site on a host shares its origin: a canister approved
-  for site A is not thereby open to site B. A call to a canister nobody
-  judged is blocked with no feedback but the badge text; "open anyway"
-  opens that tab's calls along with its scripts.
+- **Chrome:** session rules scoped to the tab, installed before the tab
+  is given a verified page -- on a first visit, before it is told to
+  reload under the pinned policy -- so no first-visit reload is spent on
+  them (decision 4 of docs/GOVERNANCE.md, settled: derive the list, do
+  not reload): one blocks every call the tab makes to the IC's API
+  (`icp-api.io`, `icp0.io`, `ic0.app` and their subdomains;
+  `/api/vN/canister/`, `/subnet/` and `/status`, not a canister's own
+  `/api/` routes on the gateway), and over it one allows each allowed
+  canister, on `icp-api.io` only. By the tab, not by who sent the call:
+  a site's page on a host is sandboxed, an origin of its own with no
+  domain, and a rule naming `initiatorDomains` does not match its
+  requests; the pinned policy lets it frame nothing, so what the tab sends
+  is the page's. They go when the tab shows anything else, leaves for
+  another origin, or closes. A static rule in `rules.json` blocks the
+  same calls from the hosts' other documents and the pinned domains, by
+  initiator. Per tab, because the verdict is per site: a canister
+  approved for site A is not thereby open to site B. A call to a canister
+  nobody judged is blocked with no feedback but the badge text; "open
+  anyway" opens that tab's calls along with its scripts.
 - **Firefox:** the request listener holds each call from a `/site/` page
   to an IC API host, finds the canister in the site's judged backends or
   judges it on the spot (a verdict from a certified read is kept with
   the site; an unreadable one is not, so a transient failure costs one
-  call), and releases or cancels it. A cancelled call turns the badge red
+  call), and releases or cancels it. A sandboxed page, as every site's
+  on a host is, sends its calls under no address of its own (Firefox
+  names its document by a null principal), so such a call is the page
+  its tab shows: the pinned policy lets the page frame nothing. A
+  cancelled call turns the badge red
   and says what was cancelled on hover. Only `icp-api.io` is released; a
   call through another IC host is cancelled unjudged -- which needs host
   permissions on `icp0.io` and `ic0.app` that MV3 Firefox grants on
@@ -244,7 +256,8 @@ the page the network delivered:
 
 1. A static rule (`extension/rules.json`) sets `script-src 'none'` and
    `frame-src 'none'` on every page under `/site/`. Once a site verifies, a higher-priority session rule
-   replaces it with the site's pinned policy. Unchecked or failed pages run
+   replaces it with the site's pinned policy, with the canister's sandbox
+   on the host and without it at a pinned domain ("Both"). Unchecked or failed pages run
    no script, and the static rule outlives a browser restart. The same rule
    sets every such page's type to `text/html; charset=utf-8`, whatever the
    response said (measurement 15).
@@ -336,6 +349,25 @@ decoded as other text.
   rewrite it under OK; the hosts serve no page that needs script outside
   `/site/`. Under `/site/` the pages are typed HTML as well; elsewhere
   their type is left alone (a blob read as `text/plain` stays text).
+- Every site page on a host runs in an origin of its own (H3b of the
+  review of 2026-12-05): the git canister sends each answer of its
+  `/site/` family with `Content-Security-Policy: sandbox allow-scripts
+  allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox
+  allow-downloads`, certified (crates/git/src/site.rs `SITE_SANDBOX`), and
+  never `allow-same-origin`. One site's script then cannot reach another
+  site's page in another tab, its storage, or the canister's own pages;
+  nor the page keep anything at the shared origin -- cookies, storage, a
+  service worker. Both
+  extensions replace a page's policy, so each puts the same directive
+  back on what it sets for a host's `/site/` page: the pinned policy,
+  "open anyway" (the sandbox alone, not the response's header, which a
+  raw host does not certify), and Firefox's no-script policy on a site's
+  page in a frame. Chrome's static no-script rules are left as they
+  were: a page under them runs nothing, and a second value for the same
+  header at the same priority would leave which applies to the order
+  Chrome happens to take them in. A pinned domain is an origin of its
+  own already and gets no sandbox. `SITE_SANDBOX` in each worker is held
+  to the canister's, word for word (`tools/extension-hosts-test.mjs`).
 - The badge is a verdict on the page at the address the tab shows. When
   that address changes without a new load -- the page's own
   `history.pushState`, which loads nothing -- the verdict stands only at
@@ -441,7 +473,15 @@ decoded as other text.
   API block over every request type (Chrome) and every kind of call held
   (Firefox); and each worker's own address-change handler, run over
   stubbed browser APIs: OK kept at the site's entrypoint, taken back
-  anywhere else, by a worker started again too.
+  anywhere else, by a worker started again too. And the sandbox: each
+  worker's `SITE_SANDBOX` is the git canister's; the policy pinned for a
+  host's page carries it and a domain's does not (Chrome's rules, Firefox's
+  rewritten headers, the policy Firefox keeps for the body's check left
+  as recorded); "open anyway" sets it alone; Chrome judges a tab's
+  calls with the initiator taken as opaque, as a sandboxed page's is: its
+  judged canisters allowed, every other blocked, nothing left once the
+  tab leaves for another origin; and Firefox takes a call from a
+  null-principal document for one from the page its tab shows.
 - `node tools/loader-test.mjs` covers the core, check E and `derivePolicy`
   on fixed pages (the canister's test cases, mirrored), that the two agree
   on every one, and that every copy of the core is in step with
@@ -676,13 +716,6 @@ accepts it ("The git canister's host, on an update").
 - A successor governor (a Handover vote, docs/GOVERNOR.md) needs a new
   pin in the core and a package release; until then the old pin judges
   ic-git "ungoverned", which is the safe direction.
-- One site's verified page against another's: every site on a host
-  shares its origin, so a verified page whose code reaches into another
-  tab of the host (`window.open`, its opener) can rewrite a checked page
-  under that page's OK. Closing it needs each site at an origin of its
-  own -- a pinned domain per site, or a sandboxed (opaque) origin on the
-  shared host, which a wallet cannot sign at -- a design decision still
-  open (review of 2026-12-05, H3, second half).
 - The K-of-N attestations (docs/ATTESTATION.md) behind the same stop page.
 - Safari (no `filterResponseData`; CSP injection unexamined), other
   hosting, and pages outside `/site/`.

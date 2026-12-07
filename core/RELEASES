@@ -1,0 +1,28 @@
+# The verification core as a package: core/verifier.js (Verifier.VERSION
+# names it) with core/bls12-381.js, the BLS verifier it needs. Other
+# projects carry a copy (ic-vote's tools/sync-ic-git-core.mjs vendors both
+# files) and pin a version listed here. One line per version, oldest first:
+#
+#   <version> <sha256 of core/verifier.js> <sha256 of core/bls12-381.js>
+#
+# each the hash of the file's text without its final newline -- what a
+# copy holds from the file's first marker line to its last, and what
+# ic-vote's header records -- then indented lines saying what changed.
+#
+# A listed version never changes: a change to either file is a new
+# version (raise VERSION in core/verifier.js, run
+# `node tools/sync-core.mjs --release`, write the notes), and CI's
+# `node tools/sync-core.mjs --check --base origin/main` fails otherwise.
+# The patch number for a change that reads every certificate and record
+# as before; the minor for one that refuses something it took (a security
+# fix usually is one) or adds a function; the major for a change to what
+# a function takes or returns.
+
+1.0.0 f7171997f6972b82ff123d9aa2bcc8de74106163dde598d7c8ab3f44f5ab8a93 8fb4c84407fd30642cead2738ea58c25c9fbfa016ab2aaa424461eda76357dac
+  The first version named; the core as of ic-git main 532cb1c. Before
+  it a copy was pinned by commit alone. A copy from before ic-git commit
+  874ac9c (#231) is not safe to carry: its certificate reader takes a
+  hash tree whose labels or leaves are not byte strings, which a lying
+  boundary node can use to pass one canister's certified state (module
+  hash, controllers) off as another's (audit 2026-12-05, H1). This
+  version refuses any tree not in the spec's shape.

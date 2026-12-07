@@ -38,7 +38,11 @@
   // Whether a service worker answered for this page and answers its
   // requests, as the page's world sees it: said to the content script by
   // cancelling its event.
+  // A sandboxed page (a site's on a host: an origin of its own, opaque)
+  // is never controlled, and reading navigator.serviceWorker there throws.
   document.addEventListener('ic-git-verifier:controlled', e => {
-    if (navigator.serviceWorker && navigator.serviceWorker.controller) e.preventDefault();
+    try {
+      if (navigator.serviceWorker && navigator.serviceWorker.controller) e.preventDefault();
+    } catch (_) { /* not controlled */ }
   });
 })();
