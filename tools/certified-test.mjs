@@ -65,7 +65,7 @@ function enc(v, tag = true) {
   const out = tag ? [0xd9, 0xd9, 0xf7] : [];
   const head = (mt, n) => { if (n < 24) out.push((mt << 5) | n); else if (n < 256) out.push((mt << 5) | 24, n); else if (n < 65536) out.push((mt << 5) | 25, n >> 8, n & 255); else out.push((mt << 5) | 26, n >>> 24, (n >> 16) & 255, (n >> 8) & 255, n & 255); };
   const item = v => {
-    if (typeof v === 'number') head(0, v);
+    if (typeof v === 'number') { if (v < 0) head(1, -1 - v); else head(0, v); }
     else if (typeof v === 'string') { const u = te.encode(v); head(3, u.length); out.push(...u); }
     else if (v instanceof Uint8Array) { head(2, v.length); out.push(...v); }
     else if (Array.isArray(v)) { head(4, v.length); for (const x of v) item(x); }
@@ -221,6 +221,78 @@ for (const id of [UMOBS, LEDGER]) {
   assert.match(failedAt(http, 'C1'), /HTTP 503/);
   assert.match(failedAt(await Verifier.readCanisterState('not-a-canister', {}), 'C1'), /bad canister id/);
   pass('a reply without a certificate, an HTTP error, and a bad id fail C1 before anything is believed');
+}
+
+// --- forged shapes. A hash tree's labels, leaves and pruned hashes are byte
+// strings, and so are the bounds of a delegation's canister ranges. The
+// reader once took other CBOR in their place: an array hashed as its
+// elements taken mod 256, so the signature still held, while the
+// comparisons read it otherwise -- a label given as an array of text
+// strings matched any canister id, and range bounds shifted by 256
+// covered every canister. Each shape is refused before the tree is read.
+{
+  const asText = b => Array.from(b, x => String(x));
+  const firstUnder = (t, path) => { const first = n => n[0] === 2 ? n : n[0] === 1 ? first(n[1]) ?? first(n[2]) : null; return first(nodeAt(t, path)[2]); };
+  const others = ['34koz-jyaaa-aaaab-ahejq-cai', UMOBS, 'egbya-oiaaa-aaaab-ahgaq-cai'];
+  const at = (id, bytes, time) => Verifier.readCanisterState(id, { ...reply(bytes), now: time + 1000 });
+
+  // The ledger's certificate (signed by the root key itself), its canister
+  // label as an array of text strings, offered for other canisters.
+  {
+    const { body, cert } = parts(LEDGER), time = vectors[LEDGER].time;
+    const c = structuredClone(cert);
+    const node = firstUnder(c.tree, ['canister']);
+    node[1] = asText(node[1]);
+    const forged = rebuild(body, c);
+    for (const id of others) assert.match(failedAt(await at(id, forged, time), 'C3'), /malformed hash tree/);
+    const be = await Verifier.checkBackends('x', { ...reply(forged), now: time + 1000, canisters: [others[0]] });
+    assert.equal(be.backends[0].kind, 'unreadable'); assert.ok(!be.ok); assert.ok(!be.allowed.includes(others[0]));
+    pass('a canister label given as an array of text strings is refused (C3), not read as another canister\'s state');
+  }
+
+  // umobs's certificate (delegated), offered for the ledger on another
+  // subnet: the label as above, and the range leaf as an array of integers
+  // whose first range starts 256 lower and ends 256 higher.
+  {
+    const { body, cert } = parts(UMOBS), time = vectors[UMOBS].time;
+    const c = structuredClone(cert);
+    const node = firstUnder(c.tree, ['canister']);
+    node[1] = asText(node[1]);
+    const dc = dec(c.delegation.certificate);
+    const leaf = nodeAt(dc.tree, ['subnet', c.delegation.subnet_id, 'canister_ranges'])[2];
+    const ranges = dec(leaf[1]), bytes = Array.from(leaf[1]);
+    const idx = (needle, from) => { for (let i = from; i + needle.length <= bytes.length; i++) if (needle.every((x, k) => bytes[i + k] === x)) return i; return -1; };
+    const lo = idx(Array.from(ranges[0][0]), 0), hi = idx(Array.from(ranges[0][1]), lo + ranges[0][0].length);
+    assert.ok(lo >= 0 && hi > lo, 'the first range is in the leaf');
+    bytes[lo] -= 256; bytes[hi] += 256;
+    leaf[1] = bytes;
+    c.delegation = { ...c.delegation, certificate: enc(dc) };
+    assert.match(failedAt(await at(LEDGER, rebuild(body, c), time), 'C2'), /malformed hash tree/);
+    pass('a delegation whose range leaf is an array of shifted integers is refused (C2), not taken to cover every canister');
+  }
+
+  // Every other shape that is not the spec's: a pruned hash that is not 32
+  // bytes, a leaf or label that is not a byte string even when its values
+  // are bytes, a node with an extra element, an unknown tag.
+  {
+    const { body, cert } = parts(LEDGER), time = vectors[LEDGER].time;
+    const cid = firstUnder(cert.tree, ['canister'])[1];
+    const shapes = {
+      'a pruned hash of 33 bytes': t => { const n = nodeAt(t, ['canister', cid, 'controllers']); n[2] = [4, Uint8Array.of(...treeHash(n[2]), 0)]; },
+      'a pruned hash of 31 bytes': t => { const n = nodeAt(t, ['canister', cid, 'controllers']); n[2] = [4, treeHash(n[2]).subarray(1)]; },
+      'a label as an array of byte values': t => { const n = nodeAt(t, ['time']); n[1] = Array.from(n[1]); },
+      'a label as a text string': t => { const n = nodeAt(t, ['time']); n[1] = 'time'; },
+      'a leaf as an array of byte values': t => { const n = nodeAt(t, ['time']); n[2][1] = Array.from(n[2][1]); },
+      'a labeled node with a fourth element': t => { nodeAt(t, ['time']).push(Uint8Array.of(0)); },
+      'a node with an unknown tag': t => { const n = nodeAt(t, ['time']); n[2] = [5, n[2][1]]; },
+      'a node that is not an array': t => { const n = nodeAt(t, ['time']); n[2] = { 0: 3, 1: n[2][1] }; },
+    };
+    for (const [what, edit] of Object.entries(shapes)) {
+      const c = structuredClone(cert); edit(c.tree);
+      assert.match(failedAt(await at(LEDGER, rebuild(body, c), time), 'C3'), /malformed hash tree/, what);
+    }
+    pass(`${Object.keys(shapes).length} more shapes outside the spec's hash tree are refused as malformed (C3)`);
+  }
 }
 
 // --- checkBackends: the judgment over the reads
