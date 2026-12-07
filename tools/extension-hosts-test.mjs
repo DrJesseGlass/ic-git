@@ -110,11 +110,21 @@ step('Chrome: calls to the IC\'s API from a page are blocked whatever kind of re
 });
 
 // A browser API that records every call and answers each with a promise,
-// enough for a worker's top level to run and its listeners to be called.
-function api(log) {
+// enough for a worker's top level to run and its listeners to be called;
+// storage.session is kept in `store`, which a worker started again (the
+// browser ends an idle one) shares with the one before it.
+function api(log, store) {
+  const session = {
+    'api.storage.session.get': k => {
+      const keys = k == null ? Object.keys(store) : typeof k === 'string' ? [k] : Array.isArray(k) ? k : Object.keys(k);
+      return Object.fromEntries(keys.filter(x => x in store).map(x => [x, structuredClone(store[x])]));
+    },
+    'api.storage.session.set': o => { Object.assign(store, structuredClone(o)); },
+    'api.storage.session.remove': k => { for (const x of [].concat(k)) delete store[x]; },
+  };
   const make = path => new Proxy(function () {}, {
     get: (_, k) => (k === 'then' ? undefined : make(path + '.' + String(k))),
-    apply: (_, __, args) => { log.push([path, args]); return Promise.resolve({}); },
+    apply: (_, __, args) => { log.push([path, args]); return Promise.resolve(session[path] ? session[path](...args) : {}); },
   });
   return make('api');
 }
@@ -123,12 +133,12 @@ const lastBadge = (log, tabId) => {
   const title = log.filter(([p, a]) => p === 'api.action.setTitle' && a[0].tabId === tabId).pop();
   return text ? { text: text[1][0].text, title: title[1][0].title } : null;
 };
-const load = (file, names) => {
+const load = (file, names, store = {}) => {
   const log = [];
   const src = read(file);
   const ret = '\nreturn { ' + names.map(n => n + ': typeof ' + n + ' === "undefined" ? undefined : ' + n).join(', ') + ' };';
-  const w = new Function('Verifier', 'chrome', 'browser', 'importScripts', src + ret)(Verifier, api(log), api(log), () => {});
-  return { w, log };
+  const w = new Function('Verifier', 'chrome', 'browser', 'importScripts', src + ret)(Verifier, api(log, store), api(log, store), () => {});
+  return { w, log, store };
 };
 const git = Verifier.DEFAULTS.git + '.raw.icp0.io';
 const A = 'https://' + git + '/site/a/', B = 'https://' + git + '/site/b/';
@@ -140,26 +150,26 @@ await stepAsync('Chrome: a page moving its own address keeps OK only at its entr
   const give = () => w.given.set(7, { key: w.keyOf(Verifier.DEFAULTS.git, 'a'), navStart: 1, written: true });
   // The same site's entrypoint, another query or fragment: still the page.
   give(); log.length = 0;
-  for (const url of [A + '?x=1', A + '#/r', A + 'index.html', 'https://u@' + git + '/site/a/']) w.moved(7, { url }, { url });
-  w.moved(7, { status: 'complete' }, { url: A });
+  for (const url of [A + '?x=1', A + '#/r', A + 'index.html', 'https://u@' + git + '/site/a/']) await w.moved(7, { url }, { url });
+  await w.moved(7, { status: 'complete' }, { url: A });
   assert.ok(w.given.has(7), 'a move within the entrypoint took the verdict back');
   assert.equal(lastBadge(log, 7), null, 'the badge changed');
   // Another site's address, or a page of the site no record covers.
   for (const url of [B, A + 'sub.html', 'https://' + git + '/', 'https://' + Verifier.DEFAULTS.canister + '.raw.icp0.io/site/a/']) {
     give(); log.length = 0;
-    w.moved(7, { url }, { url });
+    await w.moved(7, { url }, { url });
     assert.ok(!w.given.has(7), 'a move to ' + url + ' kept the verdict');
     const b = lastBadge(log, 7);
     assert.ok(b && b.text === '!' && /moved the tab/.test(b.title), 'a move to ' + url + ' left the badge ' + JSON.stringify(b));
   }
   // Leaving for an address of no origin of ours: Chrome shows no URL.
   give(); log.length = 0;
-  w.moved(7, { status: 'loading' }, {});
+  await w.moved(7, { status: 'loading' }, {});
   assert.ok(!w.given.has(7), 'a load elsewhere kept the verdict');
   assert.deepEqual(lastBadge(log, 7) && lastBadge(log, 7).text, '', 'a load elsewhere kept the badge');
   // A load at an origin of ours, of the same site: visit() answers it.
   give(); log.length = 0;
-  w.moved(7, { status: 'loading', url: A }, { url: A });
+  await w.moved(7, { status: 'loading', url: A }, { url: A });
   assert.ok(w.given.has(7)); assert.equal(lastBadge(log, 7), null);
 });
 
@@ -171,19 +181,81 @@ await stepAsync('Firefox: a page moving its own address keeps OK only at its ent
   assert.deepEqual(reg[1][1], { properties: ['url'] }, 'the handler hears more than address changes');
   const give = () => w.results.set(7, { url: A, status: 'verified', site: { repo: 'a' } });
   give(); log.length = 0;
-  for (const url of [A + '?x=1', A + '#/r', A + 'index.html']) w.moved(7, { url });
+  for (const url of [A + '?x=1', A + '#/r', A + 'index.html']) await w.moved(7, { url });
   assert.ok(w.results.has(7)); assert.equal(lastBadge(log, 7), null);
   for (const url of [B, A + 'sub.html', 'https://' + git + '/']) {
     give(); log.length = 0;
-    w.moved(7, { url });
+    await w.moved(7, { url });
     assert.ok(!w.results.has(7), 'a move to ' + url + ' kept the verdict');
     const b = lastBadge(log, 7);
     assert.ok(b && b.text === '!' && /moved the tab/.test(b.title), 'a move to ' + url + ' left the badge ' + JSON.stringify(b));
   }
   // A tab whose page did not verify has no OK to lose.
   w.results.set(7, { url: A, status: 'failed' }); log.length = 0;
-  w.moved(7, { url: B });
+  await w.moved(7, { url: B });
   assert.equal(lastBadge(log, 7), null);
+  // At another origin it was a load (a page cannot move itself there),
+  // whose badge Firefox has reset: the verdict goes, and no badge is set.
+  for (const url of ['https://example.com/', 'https://' + Verifier.DEFAULTS.canister + '.raw.icp0.io/site/a/']) {
+    give(); log.length = 0;
+    await w.moved(7, { url });
+    assert.ok(!w.results.has(7), 'a load of ' + url + ' kept the verdict');
+    assert.equal(lastBadge(log, 7), null, 'a load of ' + url + ' set a badge');
+  }
+});
+
+// The browser ends an idle worker (Chrome after 30 seconds; Firefox its
+// background page too) and keeps each tab's badge: one started again must
+// still know which site a tab's OK is about, or a page that then moves its
+// own address keeps an OK that is not about it.
+await stepAsync('Chrome: a worker started again still knows which site a tab\'s OK is about', async () => {
+  const store = {};
+  const first = load('extension/background.js', ['written', 'given', 'keyOf'], store);
+  const key = first.w.keyOf(Verifier.DEFAULTS.git, 'a');
+  store.sites = { [key]: { repo: 'a', status: 'verified', pinnedAt: 1 } };
+  first.w.given.set(7, { key, navStart: 5, written: false });
+  await first.w.written(7, Verifier.DEFAULTS.git, 'a', true, 5, undefined);
+  assert.equal(lastBadge(first.log, 7) && lastBadge(first.log, 7).text, 'OK', 'the page was not given OK');
+  assert.equal(store['shown:7'], key, 'which site the OK is about is not kept past the worker');
+  const again = load('extension/background.js', ['moved', 'given'], store);
+  assert.equal(again.w.given.size, 0);
+  await again.w.moved(7, { url: A + '#/r' }, { url: A + '#/r' });
+  assert.equal(lastBadge(again.log, 7), null, 'a move within the entrypoint changed the badge');
+  await again.w.moved(7, { url: B }, { url: B });
+  const b = lastBadge(again.log, 7);
+  assert.ok(b && b.text === '!' && /moved the tab/.test(b.title), 'after a restart, a move to another site left the badge ' + JSON.stringify(b));
+  assert.ok(!('shown:7' in store), 'the verdict taken back is still kept');
+  // A closed tab leaves nothing kept.
+  store['shown:8'] = key;
+  const closed = again.log.find(([p]) => p === 'api.tabs.onRemoved.addListener');
+  await closed[1][0](8);
+  assert.ok(!('shown:8' in store), 'a closed tab\'s verdict is still kept');
+});
+
+await stepAsync('Firefox: a background page started again still knows where a tab\'s OK was reached', async () => {
+  const store = {};
+  const first = load('extension-firefox/background.js', ['settle', 'latest'], store);
+  const ok = () => { first.w.latest.set(7, 'r1'); first.w.settle({ tabId: 7, requestId: 'r1', url: A }, 'verified', { repo: 'a' }); };
+  ok();
+  assert.equal(store['shown:7'], A, 'where the OK was reached is not kept past the background page');
+  let again = load('extension-firefox/background.js', ['moved', 'results'], store);
+  await again.w.moved(7, { url: A + '#/r' });
+  assert.equal(lastBadge(again.log, 7), null, 'a move within the entrypoint changed the badge');
+  await again.w.moved(7, { url: B });
+  const b = lastBadge(again.log, 7);
+  assert.ok(b && b.text === '!' && /moved the tab/.test(b.title), 'after a restart, a move to another site left the badge ' + JSON.stringify(b));
+  assert.ok(!('shown:7' in store));
+  // A load elsewhere: the verdict goes, the badge is Firefox's.
+  ok();
+  again = load('extension-firefox/background.js', ['moved'], store);
+  await again.w.moved(7, { url: 'https://example.com/' });
+  assert.equal(lastBadge(again.log, 7), null);
+  assert.ok(!('shown:7' in store));
+  // A page that did not verify keeps nothing.
+  ok();
+  first.w.latest.set(7, 'r2');
+  first.w.settle({ tabId: 7, requestId: 'r2', url: B }, 'failed', { repo: 'b' });
+  assert.ok(!('shown:7' in store), 'a failed page left the OK before it kept');
 });
 
 await stepAsync('Firefox: the hosts\' other documents get the no-script policy, and every kind of call is held', async () => {

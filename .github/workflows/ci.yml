@@ -59,8 +59,8 @@ jobs:
   # instead. Then the node tests that need no network but the npm registry
   # (the BLS bundle is rebuilt from the pinned packages): the certified
   # reader's mainnet vectors and tamper suite, the loader's block
-  # comparison, the extensions' rules, the console's routes and diffs, and
-  # tools/verify.mjs under a stand-in git.
+  # comparison, the extensions' rules and badge handlers, the console's
+  # routes and diffs, and tools/verify.mjs under a stand-in git.
   clients:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -80,6 +80,7 @@ jobs:
           node tools/loader-test.mjs --offline
           node tools/extension-sums-test.mjs
           node tools/extension-domains-test.mjs
+          node tools/extension-hosts-test.mjs
           node tools/console-routes-test.mjs
           node tools/browser-diff-test.mjs
           node tools/verify-test.mjs

@@ -320,9 +320,19 @@ const summary = (site, domain) => ({
   backends: site.backends || [], warning: site.warning || '',
   openAnyway: !domain && site.openAnyway !== false,
 });
+// Where a tab's OK was reached, while the badge says it: kept in
+// storage.session as well, because Firefox ends an idle background page
+// and keeps the tab's badge, and one started again has an empty `results`.
+// moved() reads it there when `results` has nothing for the tab.
+const shown = {
+  get: async tabId => { const k = 'shown:' + tabId; return (await browser.storage.session.get(k))[k]; },
+  set: (tabId, url) => browser.storage.session.set({ ['shown:' + tabId]: url }).catch(() => {}),
+  drop: tabId => browser.storage.session.remove('shown:' + tabId).catch(() => {}),
+};
 function settle(d, status, site) {
   if (latest.get(d.tabId) !== d.requestId) return;
   results.set(d.tabId, { url: d.url, status, site: site ? summary(site, Boolean(domainAt(d.url))) : undefined });
+  if (status === 'verified') shown.set(d.tabId, d.url); else shown.drop(d.tabId);
   badge(d.tabId, status, site);
 }
 
@@ -537,13 +547,23 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
 // the same site's entrypoint (another query or fragment) it stands; at any
 // other address -- another site's above all -- the page still running is
 // not the one checked for it. (A real navigation is held and settled
-// anew; Firefox resets the badge for it.)
-function moved(tabId, info) {
+// anew; Firefox resets the badge for it.) A background page started again
+// knows the tab's OK from `shown`; if a navigation has settled meanwhile,
+// its answer stands.
+async function moved(tabId, info) {
   const r = results.get(tabId);
-  if (!r || r.status !== 'verified') return;
-  const was = siteOf(r.url), now = siteOf(info.url);
+  const url = r ? (r.status === 'verified' ? r.url : null) : await shown.get(tabId);
+  if (!url || (!r && results.has(tabId))) return;
+  // At another origin it was a load, which a page cannot do by moving its
+  // own address: Firefox has reset the badge for it, and only the verdict
+  // goes.
+  let same = false;
+  try { same = new URL(info.url).origin === new URL(url).origin; } catch (_) {}
+  if (!same) { results.delete(tabId); shown.drop(tabId); return; }
+  const was = siteOf(url), now = siteOf(info.url);
   if (was && now && keyOf(was.host, was.repo) === keyOf(now.host, now.repo)) return;
   results.delete(tabId);
+  shown.drop(tabId);
   badge(tabId, 'moved', { repo: was ? was.repo : '' });
 }
 browser.tabs.onUpdated.addListener(moved, { properties: ['url'] });
@@ -551,6 +571,7 @@ browser.tabs.onUpdated.addListener(moved, { properties: ['url'] });
 browser.tabs.onRemoved.addListener(tabId => {
   latest.delete(tabId);
   results.delete(tabId);
+  shown.drop(tabId);
   return exclusive(async () => {
     const { allowed = {} } = await browser.storage.session.get('allowed');
     const gone = Object.keys(allowed).filter(k => k.startsWith(tabId + ':'));

@@ -343,7 +343,11 @@ decoded as other text.
   another site's address above all, the badge says the page moved and is
   not verified there. Chrome keeps a tab's badge until it is set again,
   so a tab that leaves for an address the extension does not cover has
-  it cleared; Firefox resets it on such a load itself.
+  it cleared; Firefox resets it on such a load itself. Which site a tab's
+  OK is about is kept in `storage.session` as well as in the worker: the
+  browser ends an idle worker (Chrome after 30 seconds, Firefox its
+  background page too) and keeps the badge, and a worker started again
+  still takes back an OK that is no longer about the address.
 - A page's calls to the IC's API are judged whatever kind of request
   carries them: fetch and XHR, `navigator.sendBeacon`, `<a ping>`, a
   form's navigation, a frame, a socket. Chrome's static block takes every
@@ -437,7 +441,7 @@ decoded as other text.
   API block over every request type (Chrome) and every kind of call held
   (Firefox); and each worker's own address-change handler, run over
   stubbed browser APIs: OK kept at the site's entrypoint, taken back
-  anywhere else.
+  anywhere else, by a worker started again too.
 - `node tools/loader-test.mjs` covers the core, check E and `derivePolicy`
   on fixed pages (the canister's test cases, mirrored), that the two agree
   on every one, and that every copy of the core is in step with
