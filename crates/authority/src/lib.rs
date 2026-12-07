@@ -43,9 +43,9 @@ use ic_git_common::httpjson::git_response;
 use ic_git_common::{clock, httpjson, kv, memory};
 use ic_git_compiler::{compile, lang};
 
-/// The META map and the clock, as ic_custody keeps a journal's state:
-/// under the journal's keys, as the JSON kv.rs writes, so a journal reads
-/// and writes exactly what the module that kept the list itself did.
+/// The META map and the clock, as ic_custody keeps a journal's state and
+/// the gas balances: under their keys, as the JSON kv.rs writes, so each
+/// reads and writes exactly what the module that kept it itself did.
 pub struct Meta;
 
 impl ic_custody::Host for Meta {
@@ -55,6 +55,10 @@ impl ic_custody::Host for Meta {
 
     fn set(&self, key: &str, bytes: Vec<u8>) {
         kv::set_bytes(key, bytes)
+    }
+
+    fn keys_with_prefix(&self, prefix: &str) -> Vec<String> {
+        kv::keys_with_prefix(prefix)
     }
 
     fn now_ns(&self) -> u64 {

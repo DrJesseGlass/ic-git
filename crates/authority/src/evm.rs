@@ -25,9 +25,16 @@ use crate::rpc_common::{
     all_but_one, HttpHeader, HttpOutcallError, JsonRpcError, RejectionCode, RpcConfig, SIGN_CYCLES,
 };
 use candid::{CandidType, Principal};
+use ic_custody::gas::{GasPayer, SignedTx};
 use ic_dev_kit_rs::intercanister;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
+
+/// Who pays a tenant's transaction its gas: the gas balances
+/// (`ic_custody::gas::GasPayer`). Every hold the signer takes, names,
+/// releases or settles goes through this seam; the float (the EOA's own
+/// balance, and what a transaction costs) is the signer's.
+const GAS: &dyn GasPayer = &crate::gas::Payer;
 
 // --- keccak / hex helpers ----------------------------------------------------
 
@@ -1107,7 +1114,7 @@ async fn send_tx(
     // move its charge to another chain's asset. No such asset is a refusal
     // before any outcall.
     let payer = match payer {
-        Some(who) => Some((who, crate::gas::ledger_for_chain(cfg.chain_id).map_err(SendError::before)?)),
+        Some(who) => Some((who, GAS.ledger_for_chain(cfg.chain_id).map_err(SendError::before)?)),
         None => None,
     };
     let meter = Meter::default();
@@ -1116,7 +1123,7 @@ async fn send_tx(
     // A definite failure: no provider holds the transaction.
     let fail = |message: String| {
         if let Some(id) = hold.take() {
-            crate::gas::release(id);
+            GAS.release(id);
         }
         SendError {
             message,
@@ -1277,7 +1284,7 @@ async fn recheck_stale_holds(
     meter: &Meter,
 ) {
     let before = crate::clock::now_ns().saturating_sub(STALE_HOLD_NS);
-    let stale: Vec<(String, u64, u64)> = crate::gas::stale_holds(ledger, who, before)
+    let stale: Vec<(String, u64, u64)> = GAS.stale_holds(ledger, who, before)
         .into_iter()
         .filter(|h| others || h.who == *who)
         .filter_map(|h| {
@@ -1297,7 +1304,7 @@ async fn recheck_stale_holds(
     let Ok(used) = used else { return };
     for ((_, nonce, id), found) in stale.into_iter().zip(receipts) {
         if matches!(found, Ok(None)) && used > nonce {
-            crate::gas::release(id);
+            GAS.release(id);
         }
     }
 }
@@ -1354,15 +1361,14 @@ async fn sign_tx(
         });
         let margin = crate::gas::unit_cost(cfg.chain_id, max_fee)
             .saturating_mul(crate::tenancy::pricing().float_margin_txs.unwrap_or(0) as u128);
-        let need = crate::gas::hold_amount(gas_limit, max_fee);
-        let payer_short = crate::gas::account_on(&ledger, &who).available < need;
-        let float_short =
-            crate::gas::float_covers(balance, crate::gas::held_on(&ledger).saturating_add(need), margin).is_err();
+        let need = GAS.hold_amount(gas_limit, max_fee);
+        let payer_short = GAS.available(&ledger, &who) < need;
+        let float_short = crate::gas::float_covers(balance, GAS.held(&ledger).saturating_add(need), margin).is_err();
         if payer_short || float_short {
             recheck_stale_holds(cfg, &from_hex, &who, &ledger, float_short, meter).await;
         }
-        hold.set(Some(crate::gas::reserve(&who, ledger, gas_limit, max_fee)?.id));
-        crate::gas::float_covers(balance, crate::gas::held_on(&ledger), margin)?;
+        hold.set(Some(GAS.reserve(&who, ledger, gas_limit, max_fee)?.id));
+        crate::gas::float_covers(balance, GAS.held(&ledger), margin)?;
     }
     let tx = Tx {
         chain_id: cfg.chain_id,
@@ -1380,9 +1386,14 @@ async fn sign_tx(
     let raw = tx.raw_signed(parity, &r, &s);
     let tx_hash = format!("0x{}", hex::encode(keccak256(&raw)));
     // Named before the broadcast, so a receipt finds the hold even if the
-    // reply to the broadcast is never handled.
+    // reply to the broadcast is never handled. One the float pays for
+    // itself is noted as such: only its receipt measures what a
+    // transaction costs.
     if let Some(id) = hold.get() {
-        crate::gas::attach(id, &tx_hash, crate::gas::SignedTx { chain_id: cfg.chain_id, from: from_hex.clone(), nonce });
+        GAS.attach(id, &tx_hash, SignedTx { chain_id: cfg.chain_id, from: from_hex.clone(), nonce });
+    }
+    if payer.is_none() {
+        crate::gas::note_own_send(cfg.chain_id, &tx_hash);
     }
     Ok((tx_hash, raw, nonce, from))
 }
@@ -1900,9 +1911,9 @@ pub async fn registry_publish_record(
 /// came back, so nothing was broadcast and it goes back whole; every other
 /// hold has its receipt polled for again.
 pub fn resume_gas_holds() {
-    for h in crate::gas::holds() {
+    for h in GAS.holds() {
         match h.tx_hash {
-            None => crate::gas::release(h.id),
+            None => GAS.release(h.id),
             Some(tx) => schedule_receipt_poll(tx, 0),
         }
     }
@@ -1966,10 +1977,10 @@ async fn receipt_with(cfg: &EvmConfig, tx_hash: String, meter: &Meter) -> Result
     // A found receipt settles what the transaction held of its payer's
     // gas balance, if it held any; once, as the hold is taken.
     if let Some(r) = &receipt {
-        crate::gas::settle_tx(&tx_hash, r.gas_used, r.effective_gas_price);
-        // Only ic-git's own transactions measure the cost per transaction:
-        // evm_receipt takes any hash, and one foreign transaction's cost
-        // would move the float's sizes.
+        GAS.settle(&tx_hash, r.gas_used, r.effective_gas_price);
+        // Only the EOA's transactions the float paid for itself measure the
+        // cost per transaction (gas::observe_cost): evm_receipt takes any
+        // hash, and a tenant chooses what its own cost.
         if cached_eoa(cfg).is_some_and(|eoa| r.from.eq_ignore_ascii_case(&eoa)) {
             let mined_at = (r.block_number, r.transaction_index);
             crate::gas::observe_cost(cfg.chain_id, &tx_hash, mined_at, r.gas_used.saturating_mul(r.effective_gas_price));

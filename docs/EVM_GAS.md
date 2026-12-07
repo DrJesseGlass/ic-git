@@ -85,7 +85,13 @@ signature and the outcalls. `evm_gas` is retired.
 2. **Settle on the receipt.** The receipt poll that already runs
    (`schedule_receipt_poll`) debits `gas_used * effective_gas_price` and
    releases the rest of the reservation. A reverted transaction still
-   used gas and is charged for it.
+   used gas and is charged for it. A receipt no read brings back (its
+   logs are more than a provider's reply may hold, which a deploy can
+   arrange) leaves the hold open past every poll; the operators settle
+   it by the hold's id at what the chain shows the transaction cost
+   (`gas_settle_hold(id, gas_used, effective_gas_price)`), charged as
+   the receipt would have charged it. Releasing it whole would leave
+   the float paying for a transaction the tenant chose.
 3. **A send that may be out stays reserved.** If a broadcast's outcome
    is unknown (`maybe_sent`), the reservation is held until a receipt
    settles it, or an operator resolves it as dropped and it is released.
@@ -135,10 +141,14 @@ later satoshis); there is no floating point anywhere in it.
   ckBTC in satoshis later, with only the refill call differing.
 - **The cost per transaction** is the mean of what the chain's recent
   transactions cost (`gas_used * effective_gas_price`, the last 50
-  receipts of the EOA's own transactions, ic-git's records and tenants'
-  sends alike). Each counts once: a receipt counts only if it was mined
-  after the newest one counted, so reading an old one again changes
-  nothing. Until there are any, it is 100k gas at the current fee cap.
+  receipts of the transactions the float pays for itself: ic-git's own
+  records and the exempt repos' sends). A tenant's do not count: a tenant
+  chooses what its transactions cost (a deploy of INVALID burns its whole
+  gas limit), and a run of them would raise the margin until every
+  tenant's send is refused. Each such transaction is noted when it is
+  signed, and its receipt counts once: only if it was mined after the
+  newest one counted, so reading an old one again changes nothing. Until
+  there are any, it is 100k gas at the current fee cap.
 - **The invariant:** after a tenant's send is reserved, the EOA still
   holds at least the sum of all open holds plus `float_margin_txs`
   transactions (10). A send that would break it is refused, as for a

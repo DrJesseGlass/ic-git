@@ -217,6 +217,7 @@ type GasFloat = record {
   held : nat;
 };
 type ResultGasFloat = variant { Ok : GasFloat; Err : text };
+type ResultGasCharge = variant { Ok : GasCharge; Err : text };
 type ResultGasCharges = variant { Ok : vec GasCharge; Err : text };
 type ResultGasTotals = variant { Ok : GasTotals; Err : text };
 type ResultGasHold = variant { Ok : GasHold; Err : text };
@@ -532,6 +533,7 @@ service : {
   gas_credit_surplus : () -> (ResultNat);
   gas_float_refresh : () -> (ResultGasFloat);
   gas_release_hold : (nat64) -> (ResultGasHold);
+  gas_settle_hold : (nat64, nat, nat) -> (ResultGasCharge);
   gas_resolve_failed : (nat64, bool) -> (ResultGasAccount);
   pending_gas_transfers : () -> (vec PendingGasTransfer) query;
   failed_gas_transfers : () -> (vec FailedGasTransfer) query;
