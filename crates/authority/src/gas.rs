@@ -15,7 +15,10 @@
 //! - **The markup** in force when a transaction is reserved is the
 //!   tenancy pricing's (`gas_markup_bps`), and its settlement uses it.
 //! - **A hold whose transaction never landed** (dropped from every
-//!   mempool) is the operators' to release (`release_hold`).
+//!   mempool) is the operators' to release (`release_hold`); one whose
+//!   transaction landed but whose receipt cannot be read (its logs are
+//!   more than a provider's reply may hold) is theirs to settle at what
+//!   the chain shows it cost (`settle_hold`).
 //! - **A deposit** is the tenant's `icrc2_approve` of this canister for the
 //!   amount plus one ledger fee, then `deposit_gas(amount)`, which pulls the
 //!   amount with `icrc2_transfer_from` into this canister's own account and
@@ -201,6 +204,16 @@ pub fn release_hold(hold_id: u64) -> Result<GasHold, String> {
     BOOK.release(hold_id).ok_or_else(|| format!("no gas hold {hold_id}"))
 }
 
+/// The operators' settlement of a hold whose transaction landed but whose
+/// receipt no read brings back (its logs are more than a provider's reply
+/// may hold), by the hold's id, at `gas_used` and `effective_gas_price` as
+/// the chain shows them. Charged as its receipt would have charged it,
+/// with the markup it was reserved at: releasing it whole would leave
+/// the EOA's float paying for a transaction its tenant chose.
+pub fn settle_hold(hold_id: u64, gas_used: u128, effective_gas_price: u128) -> Result<GasCharge, String> {
+    BOOK.settle_hold(hold_id, gas_used, effective_gas_price)
+}
+
 pub fn totals(ledger: &Principal) -> GasTotals {
     BOOK.totals(ledger)
 }
@@ -316,6 +329,37 @@ fn costs_key(chain_id: u64) -> String {
     format!("gas:costs:{chain_id}")
 }
 
+fn own_key(chain_id: u64) -> String {
+    format!("gas:own_txs:{chain_id}")
+}
+
+/// Note a transaction the float pays for itself (no payer: ic-git's own
+/// records, the exempt repos' sends), once it is signed and before it is
+/// broadcast: only such a receipt measures what a transaction costs. The
+/// newest `COSTS_KEEP` not yet read are kept.
+pub fn note_own_send(chain_id: u64, tx_hash: &str) {
+    let key = own_key(chain_id);
+    let mut list: Vec<String> = crate::kv::get_json(&key).unwrap_or_default();
+    list.push(tx_hash.to_ascii_lowercase());
+    if list.len() > COSTS_KEEP {
+        let drop = list.len() - COSTS_KEEP;
+        list.drain(0..drop);
+    }
+    crate::kv::set_json(&key, &list);
+}
+
+/// Take `tx` off the float's own sends on `chain_id`: was it one?
+fn take_own_send(chain_id: u64, tx: &str) -> bool {
+    let key = own_key(chain_id);
+    let mut list: Vec<String> = crate::kv::get_json(&key).unwrap_or_default();
+    let Some(i) = list.iter().position(|t| t == tx) else {
+        return false;
+    };
+    list.remove(i);
+    crate::kv::set_json(&key, &list);
+    true
+}
+
 /// One receipt the cost per transaction is the mean of.
 #[derive(Serialize, Deserialize)]
 struct CostSample {
@@ -326,14 +370,20 @@ struct CostSample {
 }
 
 /// Note what one of the EOA's transactions on `chain_id` cost, from its
-/// receipt, ic-git's own sends and tenants' alike, once per transaction.
-/// The EOA's transactions are mined in nonce order, so a receipt counts
+/// receipt, once per transaction, if the float paid for it itself
+/// (`note_own_send`). A tenant's does not count: a tenant chooses what its
+/// transactions cost (a deploy of INVALID burns its whole gas limit), and
+/// a run of them would raise the margin until every tenant's send is
+/// refused. The EOA's transactions are mined in nonce order, so a receipt counts
 /// only if it was mined after the newest one counted: one read again after
 /// it has left the window cannot come back into it, and one read out of
 /// order is passed over, which only loses a sample. The hash is checked as
 /// well, for a reorg that mines a counted transaction again later.
 pub fn observe_cost(chain_id: u64, tx_hash: &str, mined_at: (u128, u128), cost: u128) {
     let tx = tx_hash.to_ascii_lowercase();
+    if !take_own_send(chain_id, &tx) {
+        return;
+    }
     let key = costs_key(chain_id);
     let mut list: Vec<CostSample> = crate::kv::get_json(&key).unwrap_or_default();
     if list.last().is_some_and(|s| s.mined_at >= mined_at) || list.iter().any(|s| s.tx == tx) {
@@ -1067,23 +1117,55 @@ mod tests {
         let chain = 990_001;
         assert_eq!(measured_cost(chain), None);
         assert_eq!(unit_cost(chain, 7), FALLBACK_TX_GAS * 7, "before any receipt");
-        observe_cost(chain, "0xA", (10, 0), 100);
-        observe_cost(chain, "0xa", (10, 0), 999_999);
+        // Each one the float's own, signed again for the cases that read
+        // one twice, so it is the window that passes those over.
+        let seen = |tx: &str, mined_at: (u128, u128), cost: u128| {
+            note_own_send(chain, tx);
+            observe_cost(chain, tx, mined_at, cost);
+        };
+        seen("0xA", (10, 0), 100);
+        seen("0xa", (10, 0), 999_999);
         assert_eq!(measured_cost(chain), Some(100), "a receipt read twice counts once");
-        observe_cost(chain, "0xb", (10, 3), 300);
+        seen("0xb", (10, 3), 300);
         assert_eq!(unit_cost(chain, 7), 200);
-        observe_cost(chain, "0xc", (10, 1), 5_000);
+        seen("0xc", (10, 1), 5_000);
         assert_eq!(measured_cost(chain), Some(200), "one read out of order is passed over");
-        observe_cost(chain, "0xb", (12, 0), 300);
+        seen("0xb", (12, 0), 300);
         assert_eq!(measured_cost(chain), Some(200), "nor does a reorg count one twice");
         for i in 0..COSTS_KEEP {
-            observe_cost(chain, &format!("0x{i:x}f"), (20 + i as u128, 0), 1_000);
+            seen(&format!("0x{i:x}f"), (20 + i as u128, 0), 1_000);
         }
         assert_eq!(measured_cost(chain), Some(1_000), "only the last {COSTS_KEEP}");
-        observe_cost(chain, "0xA", (10, 0), 100);
+        seen("0xA", (10, 0), 100);
         assert_eq!(measured_cost(chain), Some(1_000), "nor one read again after it left the window");
         assert_eq!(mean(std::iter::empty()), None);
         assert_eq!(mean([u128::MAX, u128::MAX].into_iter()), Some(u128::MAX / 2), "saturates, never wraps");
+    }
+
+    /// What one transaction costs is measured on the transactions the
+    /// float pays for itself. A tenant chooses what its own cost: a deploy
+    /// of INVALID burns its whole gas limit, and a run of them would raise
+    /// the margin until every tenant's send is refused.
+    #[test]
+    fn a_receipt_the_float_did_not_pay_for_does_not_move_the_cost() {
+        let chain = 990_002;
+        observe_cost(chain, "0xd1", (10, 0), 10_000_000 * 50);
+        assert_eq!(measured_cost(chain), None, "a tenant's deploy that burned its whole gas limit");
+        note_own_send(chain, "0xD2");
+        note_own_send(990_003, "0xd3");
+        observe_cost(chain, "0xd3", (11, 0), 7);
+        assert_eq!(measured_cost(chain), None, "one signed for another chain");
+        observe_cost(chain, "0xd2", (12, 0), 100_000 * 50);
+        assert_eq!(measured_cost(chain), Some(100_000 * 50), "one the float paid for itself");
+        observe_cost(chain, "0xd1", (13, 0), 10_000_000 * 50);
+        assert_eq!(measured_cost(chain), Some(100_000 * 50), "the tenant's, read again later");
+        for i in 0..=COSTS_KEEP {
+            note_own_send(chain, &format!("0x{i:x}e"));
+        }
+        observe_cost(chain, "0x0e", (14, 0), 1);
+        assert_eq!(measured_cost(chain), Some(100_000 * 50), "only the newest {COSTS_KEEP} unread are kept");
+        observe_cost(chain, "0x32e", (15, 0), 100_000 * 50);
+        assert_eq!(measured_cost(chain), Some(100_000 * 50));
     }
 
     #[test]
@@ -1251,6 +1333,37 @@ mod tests {
         assert_eq!(c.cost + c.markup, h.amount);
         let a = account_on(&l, &who);
         assert_eq!((a.available, a.reserved), (1_000_000 - h.amount, 0));
+    }
+
+    /// A transaction that landed but whose receipt cannot be read (its logs
+    /// are more than a provider's reply may hold) keeps its hold past every
+    /// poll. The operators settle it at what the chain shows it cost:
+    /// charged as its receipt would have charged it, never more than the
+    /// hold, the rest given back, and once.
+    #[test]
+    fn the_operators_settle_a_hold_whose_receipt_cannot_be_read() {
+        let l = p(133);
+        let who = p(33);
+        credit(&l, &who, 10_000_000);
+        let h = reserve(&who, l, 100_000, 50).unwrap();
+        let bps = h.markup_bps;
+        let e = settle_hold(h.id, 60_000, 40).unwrap_err();
+        assert!(e.contains("names no transaction"), "nothing was sent: {e}");
+        attach(h.id, "0xBEEF", signed_as(5));
+        let c = settle_hold(h.id, 60_000, 40).unwrap();
+        assert_eq!((c.tx_hash.as_str(), c.cost, c.markup), ("0xbeef", 2_400_000, markup_of(2_400_000, bps)));
+        let a = account_on(&l, &who);
+        assert_eq!((a.available, a.reserved), (10_000_000 - c.cost - c.markup, 0));
+        assert_eq!((a.spent, a.markup), (c.cost, c.markup));
+        assert!(settle_hold(h.id, 60_000, 40).unwrap_err().contains(&format!("no gas hold {}", h.id)), "once");
+        assert!(settle_tx("0xbeef", 60_000, 40).is_none(), "a receipt read later finds nothing to settle");
+        assert_eq!(charges_on(&l, &who), vec![c.clone()]);
+        assert_eq!(totals(&l).spent, c.cost);
+        // Never more than the hold, as for a receipt.
+        let h = reserve(&who, l, 21_000, 10).unwrap();
+        attach(h.id, "0xBEF0", signed_as(6));
+        let c = settle_hold(h.id, 21_000, u128::MAX).unwrap();
+        assert_eq!(c.cost + c.markup, h.amount);
     }
 
     #[test]

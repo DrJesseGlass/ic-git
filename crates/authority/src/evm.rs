@@ -1386,9 +1386,14 @@ async fn sign_tx(
     let raw = tx.raw_signed(parity, &r, &s);
     let tx_hash = format!("0x{}", hex::encode(keccak256(&raw)));
     // Named before the broadcast, so a receipt finds the hold even if the
-    // reply to the broadcast is never handled.
+    // reply to the broadcast is never handled. One the float pays for
+    // itself is noted as such: only its receipt measures what a
+    // transaction costs.
     if let Some(id) = hold.get() {
         GAS.attach(id, &tx_hash, SignedTx { chain_id: cfg.chain_id, from: from_hex.clone(), nonce });
+    }
+    if payer.is_none() {
+        crate::gas::note_own_send(cfg.chain_id, &tx_hash);
     }
     Ok((tx_hash, raw, nonce, from))
 }
@@ -1973,9 +1978,9 @@ async fn receipt_with(cfg: &EvmConfig, tx_hash: String, meter: &Meter) -> Result
     // gas balance, if it held any; once, as the hold is taken.
     if let Some(r) = &receipt {
         GAS.settle(&tx_hash, r.gas_used, r.effective_gas_price);
-        // Only ic-git's own transactions measure the cost per transaction:
-        // evm_receipt takes any hash, and one foreign transaction's cost
-        // would move the float's sizes.
+        // Only the EOA's transactions the float paid for itself measure the
+        // cost per transaction (gas::observe_cost): evm_receipt takes any
+        // hash, and a tenant chooses what its own cost.
         if cached_eoa(cfg).is_some_and(|eoa| r.from.eq_ignore_ascii_case(&eoa)) {
             let mined_at = (r.block_number, r.transaction_index);
             crate::gas::observe_cost(cfg.chain_id, &tx_hash, mined_at, r.gas_used.saturating_mul(r.effective_gas_price));

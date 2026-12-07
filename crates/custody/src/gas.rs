@@ -14,6 +14,10 @@
 //!   transaction used gas and is charged for it.
 //! - **Release what never went out** ([`Book::release`]): a hold whose
 //!   transaction no provider can hold goes back whole.
+//! - **Settle what landed unread** ([`Book::settle_hold`]): a transaction
+//!   mined with a receipt no read can bring back (its logs are more than
+//!   a reply may hold) is settled by the hold's id at what the chain shows
+//!   it cost, as its receipt would have settled it.
 //! - **Per ledger.** A balance is kept per ledger, so a change of the ledger
 //!   gas is held on leaves what was held on the old one where it is, and
 //!   never relabels it.
@@ -400,6 +404,28 @@ impl Book {
     pub fn settle_tx(&self, tx_hash: &str, gas_used: u128, effective_gas_price: u128) -> Option<GasCharge> {
         let tx = tx_hash.to_ascii_lowercase();
         let h = self.take_hold(|h| h.tx_hash.as_deref() == Some(tx.as_str()))?;
+        Some(self.charge(h, tx, gas_used, effective_gas_price))
+    }
+
+    /// Settle hold `hold_id` at what its transaction cost on the chain,
+    /// `gas_used` at `effective_gas_price`, for one whose receipt cannot be
+    /// read: charged as [`Book::settle_tx`] charges a receipt, never more
+    /// than the hold, the rest given back. Once, and only for a hold whose
+    /// transaction was signed: one that names none was never broadcast.
+    pub fn settle_hold(&self, hold_id: u64, gas_used: u128, effective_gas_price: u128) -> Result<GasCharge, String> {
+        let unsigned = |h: &GasHold| h.id == hold_id && h.tx_hash.is_none();
+        if self.holds().iter().any(unsigned) {
+            return Err(format!(
+                "gas hold {hold_id} names no transaction: nothing was signed for it, so nothing landed to settle; release it instead"
+            ));
+        }
+        let h = self.take_hold(|h| h.id == hold_id).ok_or_else(|| format!("no gas hold {hold_id}"))?;
+        let tx = h.tx_hash.clone().unwrap_or_default();
+        Ok(self.charge(h, tx, gas_used, effective_gas_price))
+    }
+
+    /// Charge hold `h`, already taken, for its transaction `tx`.
+    fn charge(&self, h: GasHold, tx: String, gas_used: u128, effective_gas_price: u128) -> GasCharge {
         let cost = gas_used.saturating_mul(effective_gas_price).min(h.amount);
         let markup = markup_of(cost, h.markup_bps).min(h.amount - cost);
         let mut a = self.account(&h.ledger, &h.who);
@@ -421,7 +447,7 @@ impl Book {
             list.drain(0..drop);
         }
         set_json(self.host, &key, &list);
-        Some(charge)
+        charge
     }
 
     /// What every payer's settled transactions on `ledger` came to.
@@ -559,6 +585,20 @@ mod tests {
         assert_eq!((a.available, a.reserved, a.spent, a.markup), (1_000_000 - 5_050 - 1, 1, 5_000, 50));
         assert_eq!(BOOK.totals(&l), GasTotals { spent: 5_000, markup: 50, refill_costs: 0, credited: 0 });
         assert_eq!(BOOK.charges(&l, &who), vec![c]);
+    }
+
+    #[test]
+    fn a_hold_whose_receipt_cannot_be_read_is_settled_by_its_id() {
+        let (l, who) = (p(11), p(12));
+        BOOK.credit(&l, &who, 1_000_000);
+        let h = BOOK.reserve(&who, l, 1_000, 10, 0).unwrap();
+        assert!(BOOK.settle_hold(h.id, 1, 1).unwrap_err().contains("names no transaction"));
+        assert_eq!(BOOK.held(&l), 10_000, "a refusal leaves the hold");
+        BOOK.attach(h.id, "0xCD", signed_as(1));
+        let c = BOOK.settle_hold(h.id, 400, 10).unwrap();
+        assert_eq!((c.tx_hash.as_str(), c.cost, c.markup), ("0xcd", 4_000, 0));
+        assert_eq!(BOOK.account(&l, &who).available, 996_000);
+        assert_eq!(BOOK.settle_hold(h.id, 400, 10).unwrap_err(), format!("no gas hold {}", h.id));
     }
 
     #[test]
