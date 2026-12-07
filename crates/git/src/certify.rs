@@ -765,8 +765,8 @@ fn clear(s: &mut State, repo: &str) -> bool {
 /// its bundle, whose pages `advance` certifies and `finish` closes.
 /// Until then the site has no entry at the canister host, not even its
 /// 404 at its wildcard, which would be no answer for a page not yet
-/// reached: the verifying gateway refuses such a page, and answers the
-/// raw host's. Whether it is a site, whose answers may be the shadows'
+/// reached: the verifying gateway refuses such a page, which the raw
+/// host serves. Whether it is a site, whose answers may be the shadows'
 /// too (`between`); no work for a repo with no site (the `/site`
 /// wildcard answers for it) and for a site past the cap, which has no
 /// entry at the canister host. At its domains, a site of more pages than
@@ -944,8 +944,8 @@ fn between(s: &mut State) {
 }
 
 /// Recompute the shadows: the canister host's answers at every path a
-/// domain's site has and no exact entry covers, but where the answer is
-/// the routers' (`canister_host_answer`), which has none. Only the
+/// domain's site has and no exact entry covers, but at the routers' own
+/// paths (`canister_host_answer`), whose answers have none. Only the
 /// ones that changed are touched in the tree: there is one for every
 /// path of every domain's site, and a change of one site is not a change
 /// of the others'.
