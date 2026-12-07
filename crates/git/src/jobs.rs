@@ -6,10 +6,11 @@
 //! here while it does.
 
 use crate::gitproof;
-use crate::store::{self, Oid};
+use crate::store::{self, Oid, StoredObject};
 use ic_git_types::deploy::{DeployConfig, EvmDeployConfig, Job};
 use ic_git_types::git_side::{DeployConfigs, Release, Retry};
 use ic_git_types::proof::{plain, Artifact};
+use ic_git_types::wire::MAX_JOB_BYTES;
 
 /// The repo's wasm deploy config, from the mirror of the authority's
 /// (phase 3, step 6: the authority owns the configs).
@@ -28,22 +29,74 @@ pub fn resolve(repo: &str, commit: &Oid) -> Job {
     resolve_with(&crate::mirror::deploy_configs(repo), commit)
 }
 
+/// What a job for `commit` under `configs` carries, before anything is
+/// proved: each configured leg's artifact measured (`gitproof::measure`),
+/// with objects read through `get`, or why the leg carries none; and the
+/// most bytes the job comes to, legs and all. A leg whose artifact would
+/// take the job past what crosses to the authority (`wire::MAX_JOB_BYTES`,
+/// the most the governor takes for a module) carries none: it is not
+/// read, proved or carried, and says so. Until 2026-12 it was proved and
+/// encoded whole, kept in the outbox, and refused by the authority at its
+/// first piece.
+struct Plan {
+    wasm: Option<Result<u64, String>>,
+    evm: Option<Result<u64, String>>,
+    bytes: u64,
+}
+
+fn plan(configs: &DeployConfigs, commit: &Oid, get: impl Fn(&Oid) -> Option<StoredObject>) -> Plan {
+    // The job with no artifacts: its configs, and candid's framing.
+    let hollow = Job {
+        wasm: configs.wasm.clone().map(|c| (c, Err(String::new()))),
+        evm: configs.evm.clone().map(|c| (c, Err(String::new()))),
+    };
+    let mut bytes = candid::encode_one(&hollow).map_or(0, |b| b.len() as u64);
+    let mut leg = |path: &str| {
+        let artifact = gitproof::measure(&get, commit, &plain(path)).map_err(|e| format!("resolve {path}: {e}"))?;
+        if bytes.saturating_add(artifact) > MAX_JOB_BYTES as u64 {
+            return Err(format!(
+                "resolve {path}: the artifact and its proof come to {artifact} bytes; a job carries at most {MAX_JOB_BYTES} to the authority"
+            ));
+        }
+        bytes += artifact;
+        Ok(artifact)
+    };
+    let wasm = configs.wasm.as_ref().map(|c| leg(&c.source_path));
+    let evm = configs.evm.as_ref().map(|c| leg(&c.source_path));
+    Plan { wasm, evm, bytes }
+}
+
+/// The most bytes the job for `commit` comes to under the repo's configs
+/// as mirrored, with objects read through `get`: what a push that moves
+/// the deploy branch to `commit` is charged for carrying
+/// (`Cover::charge_job`). None for a repo with nothing configured.
+pub fn carried_bytes(repo: &str, commit: &Oid, get: impl Fn(&Oid) -> Option<StoredObject>) -> u64 {
+    let configs = crate::mirror::deploy_configs(repo);
+    if configs.wasm.is_none() && configs.evm.is_none() {
+        return 0;
+    }
+    plan(&configs, commit, get).bytes
+}
+
 /// A job for `commit` under `configs`: for `resolve`, and for the
 /// authority's post_upgrade, which rebuilds a legacy job from its own
-/// configs before the mirror is filled.
+/// configs before the mirror is filled. Each leg's artifact is proved if
+/// the plan carries it (`plan`).
 pub fn resolve_with(configs: &DeployConfigs, commit: &Oid) -> Job {
-    let artifact = |path: &str| {
+    let plan = plan(configs, commit, store::get_object_stored);
+    let artifact = |path: &str, planned: Option<Result<u64, String>>| {
+        planned.unwrap_or_else(|| Err(format!("resolve {path}: not planned")))?;
         gitproof::prove(commit, &plain(path))
             .map(|(blob, proof)| Artifact { blob, proof })
             .map_err(|e| format!("resolve {path}: {e}"))
     };
     Job {
         wasm: configs.wasm.clone().map(|c| {
-            let a = artifact(&c.source_path);
+            let a = artifact(&c.source_path, plan.wasm);
             (c, a)
         }),
         evm: configs.evm.clone().map(|c| {
-            let a = artifact(&c.source_path);
+            let a = artifact(&c.source_path, plan.evm);
             (c, a)
         }),
     }
@@ -176,6 +229,45 @@ mod tests {
     /// branch tip.
     fn push(repo: &str, wasm: &[u8], parent: Option<Oid>) -> Oid {
         store::commit_file_for_tests(repo, "app.wasm", wasm, parent)
+    }
+
+    /// A job carries no artifact that, with its proof, would come to more
+    /// than crosses to the authority (`wire::MAX_JOB_BYTES`): the leg says
+    /// so instead, and the artifact is not read, proved or carried. Until
+    /// 2026-12 it was proved and encoded whole, kept in the outbox, and
+    /// refused by the authority at its first piece. One that fits is
+    /// carried as before.
+    #[test]
+    fn a_job_carries_no_artifact_past_what_crosses() {
+        use ic_git_types::wire::MAX_JOB_BYTES;
+        let repo = "too-big";
+        store::create_repo(repo).unwrap();
+        let wasm = DeployConfig { target: "aaaaa-aa".into(), source_path: "app.wasm".into(), mode: Default::default() };
+        let configs = DeployConfigs { wasm: Some(wasm), evm: None };
+        let small = push(repo, b"\0asm\x01\0\0\0", None);
+        assert!(resolve_with(&configs, &small).wasm.unwrap().1.is_ok());
+        let big = push(repo, &vec![0u8; MAX_JOB_BYTES], Some(small));
+        let e = resolve_with(&configs, &big).wasm.unwrap().1.err().unwrap_or_default();
+        assert!(e.contains("app.wasm") && e.contains(&MAX_JOB_BYTES.to_string()), "{e}");
+    }
+
+    /// A push that moves the deploy branch is charged for carrying its
+    /// tip's job (`carried_bytes`): at least what the job encodes to, and
+    /// not much more. A leg past what crosses carries its reason, and is
+    /// charged as that; a repo with nothing configured, nothing.
+    #[test]
+    fn a_push_is_charged_what_its_job_carries() {
+        let repo = "carried";
+        store::create_repo(repo).unwrap();
+        let wasm = DeployConfig { target: "aaaaa-aa".into(), source_path: "app.wasm".into(), mode: Default::default() };
+        assert!(mirror::set_deploy_configs(repo, 1, DeployConfigs { wasm: Some(wasm), evm: None }));
+        let c = push(repo, &vec![7u8; 100_000], None);
+        let carried = carried_bytes(repo, &c, store::get_object_stored);
+        let encoded = candid::encode_one(resolve(repo, &c)).unwrap().len() as u64;
+        assert!(carried >= encoded && carried < encoded + 100, "{carried} for {encoded}");
+        let big = push(repo, &vec![0u8; ic_git_types::wire::MAX_JOB_BYTES], Some(c));
+        assert!(carried_bytes(repo, &big, store::get_object_stored) < 1_000);
+        assert_eq!(carried_bytes("follow-none", &c, store::get_object_stored), 0);
     }
 
     /// A write of the approved set the git side takes is followed: the

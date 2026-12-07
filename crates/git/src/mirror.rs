@@ -262,12 +262,14 @@ struct Holding {
     left: u64,
 }
 
-/// What a push was charged: for `bytes`, and a read of `read` cycles
-/// (`Cover::charge`).
+/// What a push was charged: for `bytes`, a read of `read` cycles, and a
+/// deploy job of `job` bytes handed to the authority
+/// (`Cover::charge_job`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Charged {
     pub bytes: u64,
     pub read: u64,
+    pub job: u64,
 }
 
 /// Hold the fee of a push of `bytes` to the repo against what its payer's
@@ -350,6 +352,23 @@ impl Hold {
         Ok(())
     }
 
+    /// Does what the cover had left pay for `charged`, a push that hands
+    /// the authority a deploy job as well (`Charged::job`)? Asked once the
+    /// push is read, before it is charged, since only then is the job
+    /// known: `check` held the read to the cover without it.
+    /// A push with no job is held to the cover by `check` alone.
+    pub fn covers(&self, charged: Charged) -> Result<(), String> {
+        let Some(h) = self.0.as_ref().filter(|_| charged.job > 0) else { return Ok(()) };
+        let cost = h.cover.charge_job(charged.bytes, charged.read, charged.job);
+        if cost > h.left {
+            return Err(format!(
+                "insufficient balance for push: it moves the deploy branch, and with the {} bytes its deploy job carries to the authority it costs {cost} cycles, more than the {} the balance of {} covers as the git canister last heard (rounded down); deposit cycles to push",
+                charged.job, h.left, h.owner
+            ));
+        }
+        Ok(())
+    }
+
     /// The push's charge got no answer: it may have been made. Its fee
     /// stays held until the hold lapses (HOLD_NS), so a payer cannot have
     /// more pushes read meanwhile than its cover pays for (the authority
@@ -362,7 +381,7 @@ impl Hold {
     pub fn raise(&self, charged: Charged) {
         let Some(h) = &self.0 else { return };
         let Some(mut held) = held(&h.owner) else { return };
-        let fee = h.cover.charge(charged.bytes, charged.read);
+        let fee = h.cover.charge_job(charged.bytes, charged.read, charged.job);
         if let Some(p) = held.holds.iter_mut().find(|p| p.id == h.id) {
             p.fee = p.fee.max(fee);
         }
@@ -376,7 +395,7 @@ impl Hold {
         let Some(mut held) = held(&h.owner) else { return };
         held.holds.retain(|p| p.id != h.id);
         if let Some(c) = charged {
-            held.seen = held.seen.saturating_add(held.cover.charge(c.bytes, c.read));
+            held.seen = held.seen.saturating_add(held.cover.charge_job(c.bytes, c.read, c.job));
         }
         crate::kv::set_json(&cover_key(&h.owner), &held);
     }
@@ -523,7 +542,7 @@ mod tests {
         assert!(set_cover(&owner, 2, cover(1_000, 0)));
         assert!(payable("paid", 201).is_err(), "still held");
         // Charged for more than it held (its pack stored more): counted.
-        first.settle(Some(Charged { bytes: 650, read: 0 }));
+        first.settle(Some(Charged { bytes: 650, read: 0, job: 0 }));
         assert!(payable("paid", 151).is_err(), "750 seen, 250 left");
         assert_eq!(payable("paid", 150), Ok(()));
         // Charged for nothing: free again.
@@ -546,7 +565,7 @@ mod tests {
         crate::clock::set_test_now(t0 + HOLD_NS);
         assert_eq!(payable("paid", 4_900), Ok(()));
         // New prices: counted from the authority's again.
-        hold("paid", 0).unwrap().settle(Some(Charged { bytes: 0, read: 0 }));
+        hold("paid", 0).unwrap().settle(Some(Charged { bytes: 0, read: 0, job: 0 }));
         assert!(set_cover(&owner, 5, Cover { push_base: 200, ..cover(1_000, 900) }));
         assert_eq!(payable("paid", 800), Ok(()));
         // A read goes on while what the push would then be charged stays
@@ -557,11 +576,26 @@ mod tests {
         assert_eq!(reading.check(100, 700, 0), Ok(()), "stores 700: 900");
         let e = reading.check(100, 0, 801).unwrap_err();
         assert!(e.contains("insufficient balance for push") && e.contains("its read has cost 801"), "{e}");
-        reading.raise(Charged { bytes: 100, read: 600 });
+        reading.raise(Charged { bytes: 100, read: 600, job: 0 });
         assert!(payable("paid", 1).is_err(), "800 held, 200 left");
         assert_eq!(payable("paid", 0), Ok(()));
-        reading.settle(Some(Charged { bytes: 100, read: 600 }));
+        reading.settle(Some(Charged { bytes: 100, read: 600, job: 0 }));
         assert!(payable("paid", 1).is_err(), "800 seen, 200 left");
+        assert_eq!(payable("paid", 0), Ok(()));
+        // A push that hands over a deploy job pays for its bytes too, at
+        // the per-byte price: taken only if the cover pays for them, then
+        // held and counted with them.
+        assert!(set_cover(&owner, 6, Cover { push_base: 200, ..cover(1_000, 1_700) }));
+        let deploying = hold("paid", 100).unwrap();
+        let e = deploying.covers(Charged { bytes: 100, read: 0, job: 701 }).unwrap_err();
+        assert!(e.contains("701 bytes its deploy job carries") && e.contains("costs 1001 cycles"), "{e}");
+        let charged = Charged { bytes: 100, read: 0, job: 700 };
+        assert_eq!(deploying.covers(charged), Ok(()));
+        deploying.raise(charged);
+        assert!(payable("paid", 0).is_err(), "1000 held");
+        deploying.settle(Some(charged));
+        assert!(payable("paid", 0).is_err(), "1000 seen");
+        assert!(set_cover(&owner, 7, Cover { push_base: 200, ..cover(200, 2_700) }));
         assert_eq!(payable("paid", 0), Ok(()));
         // A push the filter took in on a cover others spent since is held
         // all the same, to be charged as refused; a lost answer keeps its

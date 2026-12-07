@@ -257,7 +257,8 @@ fn check_one(walk: &mut Walk, cmd: &Command, work: &mut store::Work) -> Result<R
 
 /// Result of a receive-pack request: the report-status body to return, plus
 /// the commit to deploy if the push moved the repo's deploy branch (its HEAD
-/// symref target) and a deploy config exists. The caller runs the deploy.
+/// symref target), a deploy config exists and no votes are required. The
+/// caller runs the deploy.
 pub struct Outcome {
     pub report: Vec<u8>,
     pub deploy_commit: Option<Oid>,
@@ -349,6 +350,30 @@ impl Checked {
     pub fn instructions(&self) -> u64 {
         self.instructions
     }
+
+    /// The objects the push brings, then the store's.
+    pub fn objects(&self) -> pack::Objects<'_> {
+        pack::Objects(self.pack.as_ref())
+    }
+}
+
+/// The commit a push moves the deploy branch to, if the repo has a deploy
+/// config and the command passed its checks: the tip whose deploy job the
+/// push pays to carry (`Cover::charge_job`), built when `handle` hands it
+/// back, or with votes required once it is approved. A command `handle`
+/// then finds out of date (`still_applies`) moves nothing, and is charged
+/// all the same, as the rest of a push is.
+pub fn deploy_tip(repo: &str, request: &Request, checked: &Checked) -> Option<Oid> {
+    if !jobs::any_config(repo) {
+        return None;
+    }
+    let branch = jobs::deploy_branch(repo)?;
+    request
+        .commands
+        .iter()
+        .zip(&checked.verdicts)
+        .find(|(cmd, verdict)| cmd.refname == branch && verdict.is_ok())
+        .and_then(|(cmd, _)| cmd.new)
 }
 
 /// The bytes a push is charged for and its repo's rent counts: what its
@@ -379,6 +404,12 @@ pub fn handle(repo: &str, request: Request, checked: Checked) -> Outcome {
     // Hoisted out of the command loop: both are loop-invariant stable reads.
     let deploy_branch = jobs::deploy_branch(repo);
     let deploy_configured = jobs::any_config(repo);
+    // With votes required the tip deploys once it is approved, when this
+    // side follows the approval (jobs::follow_approvals); the authority
+    // says it waits (it hears of the push). Until 2026-12 the tip's job
+    // was built here and carried across only to be refused as awaiting
+    // votes, on every push (an audit high).
+    let gated = crate::site::gated(repo);
 
     report.extend_from_slice(&pkt_line(b"unpack ok\n"));
     for (cmd, verdict) in commands.iter().zip(verdicts) {
@@ -399,9 +430,10 @@ pub fn handle(repo: &str, request: Request, checked: Checked) -> Outcome {
             Ok(set) => {
                 // If this push moved the deploy branch and a deploy is
                 // configured, hand the tip back for the caller to build
-                // and install (first slice of m4).
+                // and install (first slice of m4), unless votes are
+                // required.
                 let on_deploy = deploy_branch.as_deref() == Some(cmd.refname.as_str());
-                if set.is_some() && deploy_configured && on_deploy {
+                if set.is_some() && deploy_configured && on_deploy && !gated {
                     deploy_commit = set;
                 }
                 // A fast-forward of the deploy branch, which check_command
@@ -540,6 +572,35 @@ mod tests {
         assert_eq!(store::get_ref("ref-outside", "refs/tags/v1"), Some(tip));
         assert_eq!(store::get_ref("ref-outside", &branch), Some(tip), "the branch is where it was");
         assert_eq!(store::get_ref("ref-outside", "HEAD"), None);
+    }
+
+    /// A push to the deploy branch of a repo that requires votes hands
+    /// back no job: its tip deploys once it is approved, when the git side
+    /// follows the approval (jobs::follow_approvals), and until 2026-12
+    /// the tip's job was built and carried to the authority on every push
+    /// only to be refused there as awaiting votes (an audit high). A repo
+    /// that requires none hands its tip back as before.
+    #[test]
+    fn a_push_to_a_gated_deploy_branch_hands_back_no_job() {
+        use ic_git_types::deploy::DeployConfig;
+        use ic_git_types::git_side::DeployConfigs;
+        let repo = "gated-push";
+        store::create_repo(repo).unwrap();
+        let wasm = DeployConfig { target: "aaaaa-aa".into(), source_path: "app.wasm".into(), mode: Default::default() };
+        assert!(crate::mirror::set_deploy_configs(repo, 1, DeployConfigs { wasm: Some(wasm), evm: None }));
+        let branch = store::head_target(repo).unwrap();
+        let c1 = store::commit_file_for_tests(repo, "app.wasm", b"1", None);
+        let c2 = store::commit_file_for_tests(repo, "app.wasm", b"2", Some(c1));
+        let c3 = store::commit_file_for_tests(repo, "app.wasm", b"3", Some(c2));
+        store::set_ref(repo, &branch, c1).unwrap();
+        let push = |old: Oid, new: Oid| {
+            let commands = vec![Command { old: Some(old), new: Some(new), refname: branch.clone() }];
+            apply(repo, Request { commands, cert: None, pack_start: 0 }, &[]).deploy_commit
+        };
+        assert_eq!(push(c1, c2), Some(c2), "no votes required: the tip deploys");
+        assert!(crate::mirror::set_approved(repo, 1, Some(Vec::new())));
+        assert_eq!(push(c2, c3), None, "votes required: nothing until it is approved");
+        assert_eq!(store::get_ref(repo, &branch), Some(c3));
     }
 
     /// The deploy branch moves forward only, by any push: a delete of it
