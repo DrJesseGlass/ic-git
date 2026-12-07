@@ -102,6 +102,36 @@ watch (`tools/check-module-hash.sh`) asks each governor's `info` query,
 and fails, naming the deposit, when a governor is frozen, and it holds
 each governor's `cycle_balance` to the same floor as the canisters.
 
+Six hours is too slow for a drain. A governor still takes its reads
+(`info`, `proposals`, `log`, `cycle_balance`) as updates from anyone,
+and pays some six million cycles for each; a few hundred thousand of
+them empty 1.4 T, about an hour's sending from one client. A governor
+that refuses them is new code, so it needs a successor and a handover
+(the 2026-12-05 review). Until then the hourly cycles watch
+(`tools/check-cycles.mjs`, `.github/workflows/cycles-watch.yml`) reads
+both governors and both canisters, keeps what it read in the Actions
+cache, and fails on:
+
+- a balance under the floor;
+- a fall faster than 30 G an hour for a governor, or 100 G for a
+  canister (an upgrade costs a canister some tens of G at once);
+- a balance that reaches the floor within three days at the rate it
+  fell over the last day;
+- a canister frozen or uninstalled.
+
+It runs apart from the six-hourly watch, which stays red while an
+upgrade waits for its record and would hide a cycles failure.
+
+A drained governor is frozen, not gone. Anyone holding cycles on the
+cycles ledger can wake it (`dfx cycles top-up --network ic <governor>
+<cycles>`), and its freezing reserve holds it for 30 days of idle cost
+at the default threshold. Topping a governor up past what it uses buys
+no time against a drain, which empties any balance within the hour; it
+only raises what a drain burns. What it uses is about 12 G a proposal
+and a little over 1 G a day idle, so the 1.4 T each held in
+December 2026 lasts years of ordinary use. The cycles to keep at hand
+are the operator's, on the cycles ledger, ready to deposit.
+
 ## Following it
 
 The governor has no controllers, so it can never learn to serve a feed.

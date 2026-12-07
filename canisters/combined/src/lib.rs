@@ -1115,6 +1115,16 @@ fn gas_release_hold(id: u64) -> Result<gas::GasHold, String> {
     gas::release_hold(id)
 }
 
+/// Settle hold `id` at what its transaction cost on the chain, for one
+/// that landed but whose receipt cannot be read (its logs are more than a
+/// provider's reply may hold): `gas_used` and `effective_gas_price` as the
+/// chain shows them. Charged as its receipt would have charged it, never
+/// more than the hold, and the rest given back. Operators only.
+#[ic_cdk::update(guard = "is_admin")]
+fn gas_settle_hold(id: u64, gas_used: u128, effective_gas_price: u128) -> Result<gas::GasCharge, String> {
+    gas::settle_hold(id, gas_used, effective_gas_price)
+}
+
 /// Settle failed gas transfer `id` (see failed_gas_transfers) once its
 /// ledger shows whether it happened, by the transfer whose
 /// `created_at_time` is `id`: a deposit that did is credited, a withdrawal
