@@ -1129,7 +1129,7 @@ mod tests {
         let commit = store::put_object(ObjectType::Commit, format!("tree {}\n\nweb\n", store::oid_hex(&tree)).as_bytes());
         store::set_ref("web", &store::head_target("web").unwrap(), commit).unwrap();
         site::set_config("web", String::new()).unwrap();
-        site::set_domains("web", vec!["held.example".into()], vec![]).unwrap();
+        site::set_domains("web", vec!["held.example".into()], vec!["held.example".into()]).unwrap();
         let get = |host: Option<&str>, url: &str| {
             let headers = host.map(|h| vec![("host".to_string(), h.to_string())]).unwrap_or_default();
             let res = super::routed(&HttpRequest { method: "GET".into(), url: url.into(), headers, body: vec![] });

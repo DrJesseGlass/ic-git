@@ -92,9 +92,12 @@ pub use ic_git_types::domains::check as check_domain;
 /// refused, the whole list with it, as every held name was until 2026-12,
 /// when a move was two changes (the holder's giving the domain up, and
 /// the other's naming it) and the domain was served nothing between them.
-/// A name is proven only as it is added: one the site held when the
-/// authority read its list, and that another site took before the list
-/// landed, is refused here rather than taken back unproven. A list takes
+/// Every name the site does not hold as the list lands must be among
+/// `proven`, whether another site holds it or none does. The authority
+/// proves only what a list adds to what it read: a name the site held
+/// then, and that another site took with its proof before the list landed
+/// (and may have given up since), is refused here rather than taken back
+/// unproven. A list takes
 /// from one other site at a time: what the message spends on the
 /// holder's entries is then at most one site's (`DOMAIN_ENTRY_CAP`).
 ///
@@ -153,6 +156,12 @@ pub fn set_domains(repo: &str, domains: Vec<String>, proven: Vec<String>) -> Res
             other.domains.retain(|d| !lost.contains(d));
             taken = Some((holder, other, lost));
         }
+    }
+    if let Some(d) = names.iter().find(|d| !cfg.domains.contains(d) && !proven.contains(d)) {
+        return Err(format!(
+            "{d:?} is not this site's: it is named with its proof, a TXT record at {} that reads {repo:?}",
+            ic_git_types::domains::proof_name(d)
+        ));
     }
     cfg.domains = names;
     if let Some((holder, other, _)) = &taken {
@@ -1944,7 +1953,7 @@ mod tests {
         set_config("dom-b", "www".into()).unwrap();
         // Named as looked up: case and a trailing dot fall away, a repeat
         // is one domain.
-        set_domains("dom-a", vec!["App.Example.".into(), " app.example".into(), "www.app.example".into()], vec![]).unwrap();
+        set_domains("dom-a", vec!["App.Example.".into(), " app.example".into(), "www.app.example".into()], vec!["App.Example.".into(), " app.example".into(), "www.app.example".into()]).unwrap();
         assert_eq!(get_config("dom-a").unwrap().domains, ["app.example", "www.app.example"]);
         // The root can change without touching the domains.
         set_config("dom-a", "site".into()).unwrap();
@@ -1955,8 +1964,8 @@ mod tests {
         let held = set_domains("dom-b", vec!["app.example".into()], vec![]).unwrap_err();
         assert!(held.contains("held by dom-a"), "{held}");
         assert!(get_config("dom-b").unwrap().domains.is_empty(), "nothing of a refused list is kept");
-        set_domains("dom-a", vec!["www.app.example".into()], vec![]).unwrap();
-        set_domains("dom-b", vec!["app.example".into()], vec![]).unwrap();
+        set_domains("dom-a", vec!["www.app.example".into()], vec!["www.app.example".into()]).unwrap();
+        set_domains("dom-b", vec!["app.example".into()], vec!["app.example".into()]).unwrap();
         assert_eq!(repo_for_domain("app.example").as_deref(), Some("dom-b"));
         assert_eq!(repo_for_domain("www.app.example").as_deref(), Some("dom-a"));
         assert_eq!(repo_for_domain("other.example"), None);
@@ -2015,7 +2024,7 @@ mod tests {
         let repeats = vec!["app.example".to_string(); MAX_DOMAINS + 1];
         assert!(set_domains("dom-b", repeats, vec![]).unwrap_err().contains("at most"));
         let full: Vec<String> = (0..MAX_DOMAINS).map(|i| format!("d{i}.example")).collect();
-        set_domains("dom-b", full.clone(), vec![]).unwrap();
+        set_domains("dom-b", full.clone(), full.clone()).unwrap();
         assert_eq!(get_config("dom-b").unwrap().domains, full);
         // A held domain anywhere in the list refuses the whole of it.
         let held = set_domains("dom-a", vec!["new.example".into(), "d3.example".into()], vec![]).unwrap_err();
@@ -2024,7 +2033,7 @@ mod tests {
         // The list the site has, named again, is taken and changes nothing.
         set_domains("dom-b", full.iter().map(|d| d.to_uppercase() + ".").collect(), vec![]).unwrap();
         assert_eq!(get_config("dom-b").unwrap().domains, full);
-        set_domains("dom-b", vec!["app.example".into()], vec![]).unwrap();
+        set_domains("dom-b", vec!["app.example".into()], vec!["app.example".into()]).unwrap();
 
         // A request's Host: the domain with its port, case and trailing dot
         // gone; a gateway host, the local one, an IP are nobody's.
@@ -2083,8 +2092,8 @@ mod tests {
         set_config("mv-b", String::new()).unwrap();
         set_config("mv-c", String::new()).unwrap();
         let names = |l: &[&str]| l.iter().map(|d| d.to_string()).collect::<Vec<_>>();
-        set_domains("mv-a", names(&["app.example", "www.app.example"]), vec![]).unwrap();
-        set_domains("mv-c", names(&["c.example"]), vec![]).unwrap();
+        set_domains("mv-a", names(&["app.example", "www.app.example"]), names(&["app.example", "www.app.example"])).unwrap();
+        set_domains("mv-c", names(&["c.example"]), names(&["c.example"])).unwrap();
 
         // Without its proof a held name is refused, and the list with it.
         let e = set_domains("mv-b", names(&["b.example", "app.example"]), names(&["b.example"])).unwrap_err();
@@ -2121,6 +2130,40 @@ mod tests {
         let many: Vec<String> = (0..=MAX_DOMAINS).map(|i| format!("d{i}.example")).collect();
         assert!(set_domains("mv-c", vec![], many).unwrap_err().contains("at most"));
         assert_eq!(get_config("mv-c").unwrap().domains, ["c.example"]);
+    }
+
+    /// A name the site does not hold as its list lands is taken only with
+    /// this call's proof, held by another site or by none. The authority
+    /// proves what a list adds to what it read; a name the site held then,
+    /// taken by another site with its proof and given up there before the
+    /// list landed, would otherwise come back to the site unproven.
+    #[test]
+    fn a_name_the_site_does_not_hold_is_taken_only_with_its_proof() {
+        for repo in ["np-a", "np-b"] {
+            store::create_repo(repo).unwrap();
+            set_config(repo, String::new()).unwrap();
+        }
+        let names = |l: &[&str]| l.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+        // A new name, no site's, without its proof.
+        let e = set_domains("np-a", names(&["d.example"]), vec![]).unwrap_err();
+        assert!(e.contains("\"d.example\"") && e.contains("_ic-git.d.example"), "{e}");
+        assert!(get_config("np-a").unwrap().domains.is_empty());
+        set_domains("np-a", names(&["d.example"]), names(&["d.example"])).unwrap();
+        // np-a's call reads that it holds d.example and proves e.example;
+        // meanwhile np-b takes d.example with its proof and gives it up.
+        set_domains("np-b", names(&["d.example"]), names(&["d.example"])).unwrap();
+        set_domains("np-b", vec![], vec![]).unwrap();
+        assert_eq!(repo_for_domain("d.example"), None);
+        // np-a's list lands: d.example is no longer its own to name unproven.
+        let e = set_domains("np-a", names(&["d.example", "e.example"]), names(&["e.example"])).unwrap_err();
+        assert!(e.contains("\"d.example\""), "{e}");
+        assert!(get_config("np-a").unwrap().domains.is_empty(), "nothing of a refused list is kept");
+        assert_eq!(repo_for_domain("e.example"), None);
+        // With its proof it is the site's again; a name it still holds
+        // needs none.
+        set_domains("np-a", names(&["d.example", "e.example"]), names(&["d.example", "e.example"])).unwrap();
+        set_domains("np-a", names(&["e.example", "d.example"]), vec![]).unwrap();
+        assert_eq!(get_config("np-a").unwrap().domains, ["e.example", "d.example"]);
     }
 
     /// What the authority's votes do to a repo, as the git side sees it:

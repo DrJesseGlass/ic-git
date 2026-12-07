@@ -1063,25 +1063,27 @@ still.
 A domain moves from one site to another in one call. Its owner makes the
 TXT record at `_ic-git.<domain>` read the new repo's name (and drops the
 one that reads the old repo's), and the new repo's owner names the
-domain in its list: the authority proves it as it proves any name a
-list adds, and sends the git side the names it proved with the list.
-A name another site holds moves when it is among them, and the holder
-loses that name and nothing else: its other domains, its root and its
-pages stay as they are (git site.rs `set_domains`). In the same message
-the git canister certifies the holder's entries at the domain away and
-the new site's in (certify.rs `domains_taken`), so the domain is served
-as the one site or the other, certified as that site, and never as
-neither. A site too large for one message's certification goes on in
-the steps after it (certify.rs, `IN_UPDATE`), as when a domain is named
-anew. The git side refuses a held name the call did not prove, the list
-with it: a name the site held when the authority read its list is not
-looked up again, so if another site takes it before the list lands,
-the list fails rather than taking it back unproven. One call takes from
-one other site at a time, so the holder's entries it removes are at
-most one site's (`DOMAIN_ENTRY_CAP`) and fit the message beside the new
-site's. Until 2026-12 a move was two calls, the holder's giving the
-domain up and the new site's naming it, and the domain answered the
-404 below between them.
+domain in its list: the authority proves it as it proves any name a list
+adds, and sends the git side the names it proved with the list. A name
+another site holds moves when it is among them, and the holder loses
+that name and nothing else: its other domains, its root and its pages
+stay as they are (git site.rs `set_domains`). In the same message the
+git canister certifies the holder's entries at the domain away and the
+new site's in (certify.rs `domains_taken`), so the domain is served as
+the one site or the other, certified as that site, and never as neither.
+A site too large for one message's certification goes on in the steps
+after it (certify.rs, `IN_UPDATE`), as when a domain is named anew. The
+git side refuses a list that names a domain the site does not hold when
+the list lands and the call did not prove, whether another site holds it
+or none does: a name the site held when the authority read its list is
+not looked up again, so if another site takes it before the list lands
+(and even if that site gives it up again), the list fails rather than
+taking it back unproven. One call takes from one other site at a time,
+so the holder's entries it removes are at most one site's
+(`DOMAIN_ENTRY_CAP`) and fit the message beside the new site's. Until
+2026-12 a move was two calls, the holder's giving the domain up and the
+new site's naming it, and the domain answered the 404 below between
+them.
 
 A domain no site holds is served nothing. At a Host that could be a
 domain and that no site here holds -- one a site gave up, which the

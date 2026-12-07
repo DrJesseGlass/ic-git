@@ -105,10 +105,11 @@ messages! {
     SetApproved = "set_approved" -> () { repo: String, seq: u64, approved: Option<Vec<String>>, retry: Option<Retry> }
     /// `GitSide::set_site`.
     SetSite = "set_site" -> Result<(), String> { repo: String, root: String }
-    /// `GitSide::set_site_domains`. `proven` came in 2026-12: an
-    /// authority from before it sends none, and a git side from before it
-    /// ignores it; either way a domain another site holds is refused, as
-    /// it was before.
+    /// `GitSide::set_site_domains`. `proven` came in 2026-12. A git side
+    /// from before it ignores it and refuses a domain another site holds,
+    /// as before. One from after it reads an authority's message from
+    /// before as no name proven, and refuses every name a list adds: the
+    /// authority is upgraded first.
     SetSiteDomains = "set_site_domains" -> Result<(), String> { repo: String, domains: Vec<String>, proven: Option<Vec<String>> }
     /// `GitSide::check_new_repo`.
     CheckNewRepo = "check_new_repo" -> Result<String, String> { name: String }

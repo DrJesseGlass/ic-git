@@ -1356,8 +1356,8 @@ mod tests {
         rebuild();
         // Before any domain: the index at / is declared, like the rest.
         assert_eq!(kind_at("/", None, "GET"), Kind::Skip);
-        site::set_domains("web", vec!["app.example".into(), "www.app.example".into()], vec![]).unwrap();
-        site::set_domains("other", vec!["other.example".into()], vec![]).unwrap();
+        site::set_domains("web", vec!["app.example".into(), "www.app.example".into()], vec!["app.example".into(), "www.app.example".into()]).unwrap();
+        site::set_domains("other", vec!["other.example".into()], vec!["other.example".into()]).unwrap();
         // Each URL of each site, for each of its hosts and both methods,
         // as the gateway would recompute it from the forwarded request.
         for (repo, host) in [("web", "app.example"), ("web", "www.app.example"), ("other", "other.example")] {
@@ -1496,7 +1496,7 @@ mod tests {
             site::set_config(repo, String::new()).unwrap();
         }
         rebuild();
-        site::set_domains("web", vec!["app.example".into()], vec![]).unwrap();
+        site::set_domains("web", vec!["app.example".into()], vec!["app.example".into()]).unwrap();
         let host = Some("app.example");
         // The rule itself: the root wildcard's 404 is the most specific
         // entry at a path nobody has, and is not under /site, whatever
@@ -1614,8 +1614,8 @@ mod tests {
         let only = store::put_object(ObjectType::Blob, b"only");
         commit("other", &tree(&[("100644", "index.html", &index), ("100644", "only.txt", &only)]));
         rebuild();
-        site::set_domains("web", vec!["app.example".into()], vec![]).unwrap();
-        site::set_domains("other", vec!["other.example".into()], vec![]).unwrap();
+        site::set_domains("web", vec!["app.example".into()], vec!["app.example".into()]).unwrap();
+        site::set_domains("other", vec!["other.example".into()], vec!["other.example".into()]).unwrap();
         let (app, other) = (Some("app.example"), Some("other.example"));
         let counts = || STATE.with(|s| (s.borrow().cross_wild.len(), s.borrow().cross.len()));
         let at = |cap: usize| {
@@ -1685,7 +1685,7 @@ mod tests {
             site(repo, format!("<h1>{repo}</h1>").as_bytes());
             site::set_config(repo, String::new()).unwrap();
         }
-        site::set_domains("b", vec!["b.example".into()], vec![]).unwrap();
+        site::set_domains("b", vec!["b.example".into()], vec!["b.example".into()]).unwrap();
         rebuild();
         let whole = held();
 
@@ -1754,8 +1754,8 @@ mod tests {
         let page = |b: &[u8]| store::put_object(ObjectType::Blob, b);
         commit("b", &tree(&[("100644", "index.html", &page(b"b"))]));
         commit("c", &tree(&[("100644", "index.html", &page(b"c")), ("100644", "own.txt", &page(b"own"))]));
-        site::set_domains("b", vec!["b.example".into()], vec![]).unwrap();
-        site::set_domains("c", vec!["c.example".into()], vec![]).unwrap();
+        site::set_domains("b", vec!["b.example".into()], vec!["b.example".into()]).unwrap();
+        site::set_domains("c", vec!["c.example".into()], vec!["c.example".into()]).unwrap();
         // b is two pages: the root and index.html.
         pages_a_step(2);
         super::rebuild(IN_UPDATE);
@@ -1794,7 +1794,7 @@ mod tests {
         let b = tree(&[("100644", "index.html", &other)]);
         let site_dir = tree(&[("40000", "b", &b)]);
         commit("a", &tree(&[("100644", "index.html", &other), ("40000", "site", &site_dir)]));
-        site::set_domains("a", vec!["a.example".into()], vec![]).unwrap();
+        site::set_domains("a", vec!["a.example".into()], vec!["a.example".into()]).unwrap();
         rebuild();
         let whole = held();
         // a is five pages: the root, index.html, site/b, site/b/ and
@@ -1848,8 +1848,8 @@ mod tests {
             site::set_config(repo, String::new()).unwrap();
         }
         let names = |l: &[&str]| l.iter().map(|d| d.to_string()).collect::<Vec<_>>();
-        site::set_domains("a", names(&["app.example", "www.app.example"]), vec![]).unwrap();
-        site::set_domains("c", names(&["c.example"]), vec![]).unwrap();
+        site::set_domains("a", names(&["app.example", "www.app.example"]), names(&["app.example", "www.app.example"])).unwrap();
+        site::set_domains("c", names(&["c.example"]), names(&["c.example"])).unwrap();
         rebuild();
         // Everything but b's entries and a's at app.example.
         let kept = || {
@@ -1928,7 +1928,7 @@ mod tests {
         crate::mirror::ungated_for_tests("big");
         site("big", b"<h1>big</h1>");
         site::set_config("big", String::new()).unwrap();
-        site::set_domains("big", vec!["big.example".into()], vec![]).unwrap();
+        site::set_domains("big", vec!["big.example".into()], vec!["big.example".into()]).unwrap();
         rebuild();
         site("big", b"<h1>big, again</h1>");
         pages_a_change(3);
@@ -2021,7 +2021,7 @@ mod tests {
             site::set_config(repo, String::new()).unwrap();
         }
         rebuild();
-        site::set_domains("web", vec!["app.example".into()], vec![]).unwrap();
+        site::set_domains("web", vec!["app.example".into()], vec!["app.example".into()]).unwrap();
         let shadows = || STATE.with(|s| s.borrow().shadow.clone());
         let (before, root_before) = (shadows(), root());
         assert!(before.contains_key("/docs/a.txt") && before.contains_key("/"));
@@ -2058,7 +2058,7 @@ mod tests {
         commit("web", &root_tree);
         site::set_config("web", String::new()).unwrap();
         rebuild();
-        site::set_domains("web", vec!["app.example".into()], vec![]).unwrap();
+        site::set_domains("web", vec!["app.example".into()], vec!["app.example".into()]).unwrap();
         for (path, sub) in [("/api/repos", "api/repos"), ("/feed", "feed"), ("/web.git/info/refs", "web.git/info/refs")] {
             // The domain's page is an exact leaf at the path.
             assert!(served_at_domain_as_certified("web", "app.example", "GET", sub), "{path}");

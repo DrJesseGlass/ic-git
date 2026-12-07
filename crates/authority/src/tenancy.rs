@@ -2389,7 +2389,8 @@ thread_local! {
     /// site's call may still take one of its names in between, with that
     /// name's proof: the git side then refuses the list, since the name
     /// is not among those this call proved, rather than give it back
-    /// unproven. Heap: an upgrade ends every call.
+    /// unproven, whether that site still holds it or has given it up
+    /// since. Heap: an upgrade ends every call.
     static DOMAINS_BUSY: std::cell::RefCell<std::collections::BTreeSet<String>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
 }
 
