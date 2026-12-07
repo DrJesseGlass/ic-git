@@ -237,8 +237,9 @@ Who can tamper with what a cloner receives?
   downgrade for git traffic; it's an honest label on an existing trust
   relationship. (Verified locally: dfx's gateway returns 503 for a
   response that neither carries a certificate nor declares that it has
-  none. The git routes declare it, crates/git/src/certify.rs, so the
-  non-raw host serves git traffic too; the sites it serves certified.)
+  none. The git routes have neither, crates/git/src/certify.rs: a
+  declaration holds at every Host, a site's own domains included, so the
+  non-raw host refuses git traffic, and serves the sites certified.)
 - **What a malicious gateway can actually do:** it cannot fabricate objects
   matching a commit hash the client already trusts (that's a SHA-1 preimage),
   but it *can* serve stale refs, hide branches, or advertise a fabricated

@@ -464,7 +464,9 @@ const Diff = (() => {
 //   the console ask a wallet to sign, and not in a frame.
 // Reads go by the page's base URL, which is its address except when the
 // loader runs it (loader/index.html): then the base names the canister it
-// was read from, and the address is the loader's.
+// was read from, and the address is the loader's. They go to the
+// canisters' raw hosts, wherever the page is: the API is certified
+// nowhere (crates/git/src/certify.rs), and a verifying host refuses it.
 // The git canister holds the objects, the refs, the sites and the push
 // tokens; the authority, ic-git, holds everything else -- accounts,
 // members, ballots, deploy configs, the registry writes -- and is what a
@@ -494,9 +496,11 @@ const Routes = (() => {
   const atHome = loc => loc.protocol + '//' + loc.host === HOME;
   // The git canister serving the page.
   const hostOf = loc => atHome(loc) ? GIT : label(loc);
-  // A canister's origin. From a canister's host the rest of the host
-  // carries over, so a replica's port does too; from home, mainnet's.
-  const originOf = (loc, id) => atHome(loc) ? 'https://' + id + '.raw.icp0.io' : loc.protocol + '//' + loc.host.replace(/^[^.]+/, id);
+  // A canister's origin for the API: its raw host. On a replica's host
+  // (<id>.localhost, <id>.raw.localhost) the replica's, its port too;
+  // anywhere else, home included, mainnet's.
+  const onReplica = loc => loc.hostname === 'localhost' || loc.hostname.endsWith('.localhost');
+  const originOf = (loc, id) => onReplica(loc) ? loc.protocol + '//' + id + '.raw.localhost' + loc.host.slice(loc.hostname.length) : 'https://' + id + '.raw.icp0.io';
   // Whether a wallet may be asked to sign at this address: only at home,
   // where no other site's bytes are served.
   const signs = loc => atHome(loc);
@@ -542,9 +546,9 @@ const Routes = (() => {
   const H = (repo, kind, rev, path) => '#/' + enc(repo) + (kind ? '/' + kind + '/' + R(rev) : '') + (path ? '/' + enc(path) : '');
   const when = t => t ? new Date(t * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC' : '';
 
-  // The git canister's origin, by the page's base URL (Routes): this
-  // page's on the canister's host, its raw host from home, whose /api is
-  // not the site's, and the one the loader read it from when it runs it.
+  // The git canister's origin, by the page's base URL (Routes): the raw
+  // host of the canister that serves the page, or of the one the loader
+  // read it from when it runs it; from home, the pinned one's.
   const HERE = new URL(document.baseURI);
   const GIT = Routes.originOf(HERE, Routes.hostOf(HERE));
   // Its headers reach the page only from its own origin: cross-origin the

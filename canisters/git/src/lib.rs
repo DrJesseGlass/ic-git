@@ -130,8 +130,8 @@ fn cycle_balance() -> u64 {
 /// How many sites the rebuild of the certification tree has yet to reach
 /// (certify.rs): after an upgrade it goes on in messages of its own when
 /// the sites are more than the upgrade's message holds, and a site it
-/// has not reached is served declared uncertified. 0 when every site is
-/// certified.
+/// has not reached has no entries: the verifying gateway refuses its
+/// pages, which the raw host serves. 0 when every site is certified.
 #[ic_cdk::query]
 fn sites_to_certify() -> u64 {
     certify::sites_to_certify()
@@ -401,9 +401,11 @@ fn unauthorized() -> HttpResponse {
 #[ic_cdk::query]
 fn http_request(req: HttpRequest) -> HttpResponse {
     let mut res = routed(&req);
-    // With the certificate the gateway verifies it by (certify.rs), or
-    // the declaration that there is none: by the path, and at a site's
-    // own domain by the Host and the method too.
+    // With the certificate the gateway verifies it by (certify.rs): by
+    // the path, and at a site's own domain by the Host and the method
+    // too. Nothing is declared uncertified: an answer with no entry of
+    // its own (the API, the git protocol) fails the verifying gateway's
+    // check, and is read at the raw host.
     certify::attach(&req.url, http::get_header(&req.headers, "host"), &req.method, &mut res);
     res
 }
@@ -438,7 +440,7 @@ fn routed(req: &HttpRequest) -> HttpResponse {
             ..
         } => http::upgrade_response(),
         Route::Rpc { repo, .. } => upload_pack(&repo, &req.body),
-        Route::Site { repo, path } => site::serve(&repo, &path),
+        Route::Site { repo, path } => site::serve_at_domain(&repo, &path),
         Route::SiteUrl { path } => site::serve_url(&path).unwrap_or_else(site::not_found),
         Route::Domains => site::domains_response(),
         Route::Api { url } => api_route(&url),
