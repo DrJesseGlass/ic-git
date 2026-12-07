@@ -100,6 +100,20 @@ impl Cover {
     pub fn charge(&self, bytes: u64, read: u64) -> u64 {
         self.push_base.saturating_add(self.push_per_byte.saturating_mul(bytes).max(read))
     }
+
+    /// What a push is charged that also hands the authority a deploy job
+    /// of `job` bytes (2026-12): `charge`, and the job's bytes at the
+    /// per-byte price, since this side reads, proves and sends every one
+    /// of them. A push that moves the deploy branch of a repo with a
+    /// deploy config pays for its tip's job, built then, or with votes
+    /// required once the tip is approved. Until 2026-12 the job was built
+    /// and carried uncharged, so a commit of a few bytes over a large
+    /// artifact cost the git canister tens of billions of cycles for a
+    /// base fee (an audit high). The job is not stored, so it is no
+    /// rent's.
+    pub fn charge_job(&self, bytes: u64, read: u64, job: u64) -> u64 {
+        self.charge(bytes, read).saturating_add(self.push_per_byte.saturating_mul(job))
+    }
 }
 
 /// What a canister pays for an instruction of an update, in cycles, on a

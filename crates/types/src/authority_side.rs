@@ -43,17 +43,23 @@ pub struct PushCharge {
     /// charged what its payer's balance holds, up to its fee, rather than
     /// refused for want of it. This canister paid to take it in and read it.
     pub refused: bool,
+    /// The bytes of the deploy job the push hands the authority, which it
+    /// is charged for too (`Cover::charge_job`, 2026-12): none for a push
+    /// that does not move a configured repo's deploy branch.
+    pub job: u64,
 }
 
 impl PushCharge {
     /// As a `ChargePush` carries it: one from a git side before 2026-11
-    /// read nothing, names nobody, and is never a refusal.
+    /// read nothing, names nobody, and is never a refusal; one from before
+    /// 2026-12 carries no job.
     pub fn from_wire(m: &crate::wire::ChargePush) -> PushCharge {
         PushCharge {
             bytes: m.bytes,
             read: m.read.unwrap_or(0),
             payer: m.payer,
             refused: m.refused.unwrap_or(false),
+            job: m.job.unwrap_or(0),
         }
     }
 }

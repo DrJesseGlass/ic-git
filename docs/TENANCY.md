@@ -129,14 +129,14 @@ margin:
 | Charge | Default | When |
 |---|---|---|
 | create_repo | 1B cycles | on creation; also what "positive balance" means |
-| push | 100M + 5K per byte the push stores, or its read's and checks' cost if more (below) | after the pack is read and the push checked, and before it is stored (refused as `[remote rejected]`, with the reason); a push the owner's balance does not cover is not taken in at all (below) |
+| push | 100M + 5K per byte the push stores, or its read's and checks' cost if more, + 5K per byte of the deploy job it hands over (below) | after the pack is read and the push checked, and before it is stored (refused as `[remote rejected]`, with the reason); a push the owner's balance does not cover is not taken in at all (below) |
 | site domains | 100M (the push base), and the DNS lookups | each `set_site_domains` by the owner that the git side takes; refunded when it refuses. The lookups of the domains a list adds (two a domain, about 92M cycles each on a 13-node subnet) are paid whatever they find |
 | storage rent | 5K per byte-year of what the repo's pushes stored | hourly timer, pro rata |
 | EVM action | 50B | each deploy or registry publish (a t-ECDSA signature plus RPC outcalls) |
 | gas markup | 1% (100 bps) | on what each EVM transaction's gas cost, from the gas balance rather than cycles (below); at most 100%; optional in `set_pricing`, null keeps the default |
-| IC deploy | 5B | each install from the deploy queue |
+| IC deploy | 5B | each install from the deploy queue; the queue takes 24 jobs a day for a repo from its pushes and approvals (below) |
 | git canister floor | 1T | not a charge: under it, the rent timer tops the git canister up (below); optional in `set_pricing`, null keeps the default |
-| push fees an hour | 2T | not a charge: the most push fees one owner is charged in an hour (below); at least the most one push can be charged, 1.38T at the default prices; optional in `set_pricing`, null keeps the default |
+| push fees an hour | 2T | not a charge: the most push fees one owner is charged in an hour (below); at least the most one push can be charged, 1.55T at the default prices; optional in `set_pricing`, null keeps the default |
 
 The table also holds the float's sizes, which are not charges either:
 `float_target_txs` (1000), `float_floor_txs` (500) and
@@ -144,6 +144,34 @@ The table also holds the float's sizes, which are not charges either:
 in transactions at the measured cost of one (docs/EVM_GAS.md, section
 5). Each is optional in `set_pricing`, null keeping the default; a floor
 over the target, or a target of 0, is refused.
+
+A push that moves the deploy branch of a repo with a deploy config is
+charged as well for the deploy job of its tip, at the price of a byte
+the push stores, since the git canister reads, proves and sends every
+byte of it to the authority: the artifact each configured leg deploys
+and the commit and trees that prove it (they count toward no rent; the
+job is not stored). With votes required the job is built once the tip
+is approved, and paid for by the push all the same; a tip nobody
+approves is not built, and its deploy status says it waits. A cover
+that does not pay for the job refuses the push, with the reason, and it
+is charged as an unreadable pack is. An artifact that, with its proof,
+would take the job past 32 MiB (what the governor takes for a module)
+is not read, proved or sent: its leg carries the reason, and the deploy
+fails with it. A leg's reason crosses with the job, and counts toward
+the 32 MiB as an artifact would. The job is measured as part of the
+push's read: the commit and the trees on each leg's path are inflated
+under the read's meter, held to its instruction limit and to the
+balance, and charged with it. Until 2026-12 the job was built and sent
+uncharged, on every push to the deploy branch, a votes-gated repo's
+unapproved tips included, so a commit of a few bytes over a large
+artifact cost the git canister tens of billions of cycles for a base
+fee; and one over 32 MiB was built and kept whole before the authority
+refused it (an audit high). The authority queues at most 24 jobs a day
+for a repo (`SUBMITTED_JOBS_PER_DAY`, a UTC day): each is a deploy
+charged to its owner, and nothing else bounds what a git canister that
+submitted jobs for commits nobody pushed could charge for a repo that
+requires no votes. One past it is refused, its status says why, and
+`deploy_now` still deploys.
 
 A push is charged for the bytes it stores, and never less than the bytes
 of the request. The pack is read first: every object is inflated and

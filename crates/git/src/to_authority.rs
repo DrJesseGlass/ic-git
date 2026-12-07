@@ -62,6 +62,7 @@ pub async fn charge_push(repo: &str, charged: crate::mirror::Charged, refused: b
         read: charged.read,
         payer,
         refused,
+        job: charged.job,
     };
     via!(charge_push(repo, charge))
 }

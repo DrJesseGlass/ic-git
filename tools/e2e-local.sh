@@ -1084,9 +1084,15 @@ expect "a ballot on another repo's commit is refused" "$(ic "$TEN" cast_ballot "
 { printf '\x00\x61\x73\x6d\x01\x00\x00\x00\x00\x84\x9f\x49\x03pad'; head -c 1200000 /dev/zero; } >"$W/app.wasm"
 git -C "$W" add -A
 git -C "$W" commit -qm app-v4
+BAL=$(ten_balance)
 signed "$URL" >/dev/null || true
 A4=$(git -C "$W" rev-parse HEAD)
 expect "a module past the message limit: pushed, held" "$(ic "$TEN" get_deploy_status '("e2e-app")')" 'awaiting voter approval'
+# The push pays to carry its tip's deploy job, built once the tip is
+# approved: 5K cycles a byte of the module and its proof, 6B for its
+# 1.2 MB, though it stores a few kilobytes (until 2026-12 it paid for
+# those alone, about 0.1B).
+expect "  ...and paid for carrying its job, the module's 1.2 MB" "$(PAID=$((BAL - $(ten_balance))); [ "$PAID" -gt 6000000000 ] && [ "$PAID" -lt 7000000000 ] && echo "paid $PAID")" '^paid '
 ic "$TEN" cast_ballot "(\"e2e-app\", \"$A4\", variant { Approve }, null)" >/dev/null
 ic "$V1" cast_ballot "(\"e2e-app\", \"$A4\", variant { Approve }, null)" >/dev/null
 # The job crosses in chunks and the drain runs on a timer, so the status

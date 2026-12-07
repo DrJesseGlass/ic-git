@@ -14,44 +14,113 @@
 //!   (`ic_git_types::proof`) with the format, a pure function of its
 //!   arguments. The tests below hold the two to each other.
 
-use crate::store::{self, ObjectType, Oid};
+use crate::store::{self, ObjectType, Oid, StoredObject};
 use ic_git_types::oid::commit20;
 use ic_git_types::proof::{check, components, lookup, tree_of};
+
+/// Why `walk` stopped short of the blob.
+enum Stop {
+    /// Its work was refused (`work`), or an object did not inflate: what
+    /// asked for the walk stops with it.
+    Work(String),
+    /// The path names no file at the commit.
+    Path(String),
+}
+
+impl From<String> for Stop {
+    fn from(e: String) -> Stop {
+        Stop::Path(e)
+    }
+}
+
+impl From<&str> for Stop {
+    fn from(e: &str) -> Stop {
+        Stop::Path(e.into())
+    }
+}
+
+impl From<Stop> for String {
+    fn from(stop: Stop) -> String {
+        match stop {
+            Stop::Work(e) | Stop::Path(e) => e,
+        }
+    }
+}
+
+/// The walk `prove` and `measure` share, reading objects through `get`:
+/// the commit's raw object and each tree on the path, each in git's
+/// canonical form (`"<type> <len>\0" + body`), and the blob at the end of
+/// it, not yet inflated. Each object's stored value and what is inflated
+/// of it are `work`, as in pack::reachable_in.
+fn walk(get: impl Fn(&Oid) -> Option<StoredObject>, commit: &Oid, path: &str, work: &mut store::Work) -> Result<(Vec<Vec<u8>>, StoredObject), Stop> {
+    let components = components(path)?;
+    let mut proof = Vec::with_capacity(components.len() + 1);
+    let stored = read(&get, commit, work)?.ok_or("commit object missing")?;
+    if stored.object_type != ObjectType::Commit {
+        return Err("not a commit".into());
+    }
+    let body = stored.content_metered(work).map_err(Stop::Work)?;
+    let mut next = tree_of(&body)?;
+    proof.push(canonical(ObjectType::Commit, &body));
+    for (i, name) in components.iter().enumerate() {
+        let stored = read(&get, &Oid::try_from(next.as_slice()).unwrap(), work)?.ok_or("tree object missing")?;
+        if stored.object_type != ObjectType::Tree {
+            return Err(Stop::Path(match i {
+                0 => "the commit's tree is not a tree object".to_string(),
+                _ => format!("'{}' is not a directory", components[..i].join("/")),
+            }));
+        }
+        let body = stored.content_metered(work).map_err(Stop::Work)?;
+        let entry = lookup(&body, name)?;
+        proof.push(canonical(ObjectType::Tree, &body));
+        next = entry.oid;
+    }
+    let blob = read(&get, &Oid::try_from(next.as_slice()).unwrap(), work)?.ok_or("blob object missing")?;
+    if blob.object_type != ObjectType::Blob {
+        return Err(format!("'{path}' is not a file").into());
+    }
+    Ok((proof, blob))
+}
+
+/// `oid`'s object through `get`, its stored value counted as `work`.
+fn read(get: &impl Fn(&Oid) -> Option<StoredObject>, oid: &Oid, work: &mut store::Work) -> Result<Option<StoredObject>, Stop> {
+    let Some(stored) = get(oid) else {
+        return Ok(None);
+    };
+    work(stored.zlib().len()).map_err(Stop::Work)?;
+    Ok(Some(stored))
+}
 
 /// The proof for `path` in `commit`, and the blob it proves: the commit's
 /// raw object, then each tree on the path, each in git's canonical form
 /// (`"<type> <len>\0" + body`). The git side of the boundary.
 pub fn prove(commit: &Oid, path: &str) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
-    let components = components(path)?;
-    let mut proof = Vec::with_capacity(components.len() + 1);
-    let (ty, body) = store::get_object_parsed(commit).ok_or("commit object missing")?;
-    if ty != ObjectType::Commit {
-        return Err("not a commit".into());
-    }
-    let mut next = tree_of(&body)?;
-    proof.push(canonical(ObjectType::Commit, &body));
-    for (i, name) in components.iter().enumerate() {
-        let (ty, body) = store::get_object_parsed(&Oid::try_from(next.as_slice()).unwrap())
-            .ok_or("tree object missing")?;
-        if ty != ObjectType::Tree {
-            return Err(match i {
-                0 => "the commit's tree is not a tree object".to_string(),
-                _ => format!("'{}' is not a directory", components[..i].join("/")),
-            });
-        }
-        let entry = lookup(&body, name)?;
-        proof.push(canonical(ObjectType::Tree, &body));
-        next = entry.oid;
-    }
-    let (ty, blob) = store::get_object_parsed(&Oid::try_from(next.as_slice()).unwrap())
-        .ok_or("blob object missing")?;
-    if ty != ObjectType::Blob {
-        return Err(format!("'{path}' is not a file"));
-    }
+    let (proof, blob) = walk(store::get_object_stored, commit, path, &mut |_| Ok(()))?;
+    let blob = blob.content();
     // The prover holds itself to the checker's rules, so a proof that would
     // be refused is never sent.
     check(&commit20(commit)?, path, &blob, &proof)?;
     Ok((blob, proof))
+}
+
+/// The most bytes `prove`'s blob and proof for `path` in `commit` come to
+/// as a job carries them (each a candid blob behind its length, the proof
+/// a vector of them), with objects read through `get`: a push's, before
+/// they are stored (`pack::Objects`), or the store's. The blob is not
+/// inflated: its length is what it was stored with. The commit and the
+/// trees are, and each object read and inflated is `work`. `Err` when
+/// `work` stops the walk (or an object does not inflate); `Ok(Err)` where
+/// `prove` errs, but for what only its check finds.
+pub fn measure(get: impl Fn(&Oid) -> Option<StoredObject>, commit: &Oid, path: &str, work: &mut store::Work) -> Result<Result<u64, String>, String> {
+    // A length in candid is a LEB128 of at most 10 bytes.
+    const LEN: u64 = 10;
+    let (proof, blob) = match walk(get, commit, path, work) {
+        Ok(walked) => walked,
+        Err(Stop::Work(e)) => return Err(e),
+        Err(Stop::Path(e)) => return Ok(Err(e)),
+    };
+    let objects = proof.iter().fold(0u64, |a, o| a.saturating_add(o.len() as u64 + LEN));
+    Ok(Ok(u64::from(blob.size).saturating_add(objects).saturating_add(2 * LEN)))
 }
 
 fn canonical(ty: ObjectType, body: &[u8]) -> Vec<u8> {

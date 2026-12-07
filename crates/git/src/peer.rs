@@ -42,7 +42,7 @@ pub static AUTHORITY_CANISTER: Authority<Canister> = Authority {
 
 impl<T: Transport> AuthoritySide for Authority<T> {
     fn charge_push<'a>(&'a self, repo: &'a str, c: PushCharge) -> Fut<'a, Reply<Result<(), String>>> {
-        let m = wire::ChargePush { repo: repo.into(), bytes: c.bytes, read: Some(c.read), payer: c.payer, refused: Some(c.refused) };
+        let m = wire::ChargePush { repo: repo.into(), bytes: c.bytes, read: Some(c.read), payer: c.payer, refused: Some(c.refused), job: Some(c.job) };
         Box::pin(send(&self.transport, m))
     }
 

@@ -228,8 +228,12 @@ impl AuthoritySide for Authority {
         ready(Ok(Ok(())))
     }
 
+    /// A push to a vote-gated repo's deploy branch is held: its status
+    /// says so (deploy::held), as the git side builds no job for it.
     fn notify<'a>(&'a self, seq: u64, event: Event) -> Fut<'a, Reply<()>> {
         if take(seq) {
+            let Event::Pushed { repo, tip, .. } = &event;
+            crate::deploy::held(repo, tip);
             crate::feed::notify(event);
         }
         ready(Ok(()))

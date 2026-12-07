@@ -132,8 +132,9 @@ messages! {
 messages! {
     /// `AuthoritySide::charge_push`. `read`, `payer` and `refused` came in
     /// 2026-11: a git side from before them sends none, and an authority
-    /// from before them ignores all three.
-    ChargePush = "charge_push" -> Result<(), String> { repo: String, bytes: u64, read: Option<u64>, payer: Option<candid::Principal>, refused: Option<bool> }
+    /// from before them ignores all three. `job` (2026-12) likewise: the
+    /// bytes of the deploy job the push hands over, charged with it.
+    ChargePush = "charge_push" -> Result<(), String> { repo: String, bytes: u64, read: Option<u64>, payer: Option<candid::Principal>, refused: Option<bool>, job: Option<u64> }
     /// Chunk `index` (from 0) of the job outbox item `seq` submits for
     /// `commit` of `repo`, ahead of the `submit_job` that names it; `total`
     /// is the whole body's length. Staging the same chunk again is fine,

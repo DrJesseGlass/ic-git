@@ -23,6 +23,7 @@ use crate::mirrors::Mirror;
 use ic_git_types::authority_side::PushCharge;
 use ic_git_types::git_side::{Cover, Standing, MAX_CHARGED_BYTES, MAX_CHARGED_READ};
 use ic_git_types::oid::{parse_oid, Oid};
+use ic_git_types::wire::MAX_JOB_BYTES;
 use std::collections::BTreeMap;
 use candid::{CandidType, Principal};
 use ic_dev_kit_rs::auth;
@@ -101,15 +102,16 @@ pub const DEFAULT_FLOAT_FLOOR_TXS: u32 = 500;
 pub const DEFAULT_FLOAT_MARGIN_TXS: u32 = 10;
 
 /// 2T cycles an hour, about 2 XDR: the most one push can be charged at
-/// the default prices (`max_push_fee`, 1.38T) and room for many ordinary
+/// the default prices (`max_push_fee`, 1.55T) and room for many ordinary
 /// ones (a push of 2 MB is charged 10B).
 pub const DEFAULT_PUSH_FEES_PER_HOUR: u64 = 2_000_000_000_000;
 
 /// The most one push can be charged at these prices: for the most bytes
 /// or the longest read a push can come to (`git_side::MAX_CHARGED_BYTES`,
-/// `git_side::MAX_CHARGED_READ`).
+/// `git_side::MAX_CHARGED_READ`), and the largest deploy job
+/// (`wire::MAX_JOB_BYTES`).
 pub fn max_push_fee(p: &Pricing) -> u64 {
-    Cover::of(0, 0, p.push_base, p.push_per_byte).charge(MAX_CHARGED_BYTES, MAX_CHARGED_READ)
+    Cover::of(0, 0, p.push_base, p.push_per_byte).charge_job(MAX_CHARGED_BYTES, MAX_CHARGED_READ, MAX_JOB_BYTES as u64)
 }
 
 /// The hourly allowance of push fees in force: the table's, and never
@@ -2182,15 +2184,17 @@ pub fn charge_push(repo: &str, bytes: usize) -> Result<(), String> {
 /// what is left of it is refused, and a refused push pays no more of it
 /// than is left.
 pub fn charge(repo: &str, c: PushCharge) -> Result<(), String> {
-    if c.bytes > MAX_CHARGED_BYTES || c.read > MAX_CHARGED_READ {
+    if c.bytes > MAX_CHARGED_BYTES || c.read > MAX_CHARGED_READ || c.job > MAX_JOB_BYTES as u64 {
         return Err(format!(
-            "a charge for {} bytes and a read of {} cycles is more than any push comes to ({MAX_CHARGED_BYTES} bytes, {MAX_CHARGED_READ} cycles)",
-            c.bytes, c.read
+            "a charge for {} bytes, a read of {} cycles and a job of {} bytes is more than any push comes to ({MAX_CHARGED_BYTES} bytes, {MAX_CHARGED_READ} cycles, a job of {MAX_JOB_BYTES})",
+            c.bytes, c.read, c.job
         ));
     }
     let mut m = existing(repo)?;
     let p = pricing();
-    let fee = Cover::of(0, 0, p.push_base, p.push_per_byte).charge(c.bytes, c.read);
+    // The job's bytes are charged and not stored: only `bytes` counts
+    // toward the repo's rent below.
+    let fee = Cover::of(0, 0, p.push_base, p.push_per_byte).charge_job(c.bytes, c.read, c.job);
     if exempt(&m) {
         // No fee, but an owned repo still counts its bytes: if the owner
         // stops being an operator, rent covers what was pushed meanwhile.
@@ -3263,6 +3267,27 @@ mod tests {
     /// cover the git side holds is no more than the allowance, and is
     /// written again whenever the allowance holds a charge back, and at
     /// the hourly tick until it is whole.
+    /// A push that hands the authority a deploy job is charged for the
+    /// job's bytes too, at the per-byte price (Cover::charge_job), and
+    /// they count toward no rent, since the job is not stored; the git
+    /// side's cover counts the same fee.
+    #[test]
+    fn a_push_pays_for_the_job_it_hands_over() {
+        let owner = p(38);
+        credit(&owner, 100_000_000_000_000);
+        create_repo("t-job", &owner, false).unwrap();
+        let pr = pricing();
+        let (before, counted) = (balance(&owner), cover_of(&owner).charged);
+        let c = PushCharge { bytes: 1_000, job: 2_000_000, payer: Some(owner), ..PushCharge::default() };
+        charge("t-job", c).unwrap();
+        let fee = pr.push_base + pr.push_per_byte * 2_001_000;
+        assert_eq!(balance(&owner), before - fee);
+        assert_eq!(meta("t-job").unwrap().storage_bytes, 1_000, "the job is no rent's");
+        assert_eq!(cover_of(&owner).charged, counted + fee);
+        let git_side = Cover::of(0, 0, pr.push_base, pr.push_per_byte).charge_job(c.bytes, c.read, c.job);
+        assert_eq!(git_side, fee);
+    }
+
     #[test]
     fn push_charges_are_bounded_and_so_is_their_rate() {
         use crate::mirrors;
@@ -3277,9 +3302,12 @@ mod tests {
         create_repo("t-other", &other, false).unwrap();
         let before = balance(&owner);
         let at = |bytes, read| PushCharge { bytes, read, ..PushCharge::default() };
+        // The largest push: the most bytes, and the largest deploy job.
+        let largest = PushCharge { job: MAX_JOB_BYTES as u64, ..at(MAX_CHARGED_BYTES, 0) };
         for c in [
             at(MAX_CHARGED_BYTES + 1, 0),
             at(0, MAX_CHARGED_READ + 1),
+            PushCharge { job: MAX_JOB_BYTES as u64 + 1, ..at(0, 0) },
             PushCharge { refused: true, ..at(MAX_CHARGED_BYTES + 1, 0) },
         ] {
             let e = charge("t-drain", c).unwrap_err();
@@ -3298,12 +3326,12 @@ mod tests {
         // is more, so the cover is the allowance.
         assert_eq!(cover_of(&owner).cycles, Cover::rounded(hourly));
         run(mirrors::flush_all());
-        charge("t-drain", at(MAX_CHARGED_BYTES, 0)).unwrap();
+        charge("t-drain", largest).unwrap();
         assert_eq!(balance(&owner), before - most);
         assert!(!marked(&owner), "a charge the allowance pays: the git side counts it as this side does");
         assert_eq!(cover_of(&owner).cycles, Cover::rounded(hourly - most));
-        let e = charge("t-drain", at(MAX_CHARGED_BYTES, 0)).unwrap_err();
-        assert!(e.contains("fits again within 42 minutes"), "{e}");
+        let e = charge("t-drain", largest).unwrap_err();
+        assert!(e.contains("fits again within 47 minutes"), "{e}");
         assert_eq!(balance(&owner), before - most);
         assert!(marked(&owner), "a cover the allowance does not pay for: written again");
         run(mirrors::flush_all());
@@ -3314,12 +3342,12 @@ mod tests {
         assert_eq!(cover_of(&owner).cycles, 0);
         assert!(charge("t-drain", at(0, 0)).is_err(), "not even the base fee");
         // Another owner's allowance is theirs.
-        charge("t-other", at(MAX_CHARGED_BYTES, 0)).unwrap();
+        charge("t-other", largest).unwrap();
 
         // It comes back evenly: half an hour on, half of it.
         set_test_now(start + HOUR_NS / 2);
         assert_eq!(push_allowance(&owner, hourly, now_ns()), hourly / 2);
-        assert!(charge("t-drain", at(MAX_CHARGED_BYTES, 0)).is_err());
+        assert!(charge("t-drain", largest).is_err());
         charge("t-drain", at(1_000, 0)).unwrap();
         // An hour after an owner's last charge it is whole. The hourly
         // tick writes the cover of each owner whose allowance was spent,
@@ -3332,7 +3360,7 @@ mod tests {
         assert!(marked(&owner) && marked(&other));
         assert_eq!(crate::kv::keys_with_prefix(ALLOWANCE), vec![allowance_key(&other)]);
         assert_eq!(cover_of(&owner).cycles, Cover::rounded(hourly));
-        charge("t-drain", at(MAX_CHARGED_BYTES, 0)).unwrap();
+        charge("t-drain", largest).unwrap();
 
         // A table whose allowance is under the largest push is refused,
         // and so is one whose prices make the largest push more than the
@@ -4859,7 +4887,7 @@ mod tests {
         credit(&alice, 10_000_000_000);
         create_repo("t-refill", &alice, false).unwrap();
         assert!(mirrors::covers_pending().is_empty());
-        let named = PushCharge { bytes: 10, read: 0, payer: Some(alice), refused: false };
+        let named = PushCharge { bytes: 10, read: 0, payer: Some(alice), refused: false, job: 0 };
         charge("t-refill", named).unwrap();
         assert!(mirrors::covers_pending().is_empty(), "a charge of a little moves no cover");
         // A deposit of what the push spent leaves the rounded balance where
@@ -4915,7 +4943,7 @@ mod tests {
         debit(&alice, 1_000, "a little").unwrap();
         assert!(mirrors::covers_pending().is_empty());
         let (before, balance0) = (cover_of(&alice), balance(&alice));
-        let named = |bytes: u64, read: u64| PushCharge { bytes, read, payer: Some(alice), refused: false };
+        let named = |bytes: u64, read: u64| PushCharge { bytes, read, payer: Some(alice), refused: false, job: 0 };
         charge("t-cover", named(10, 0)).unwrap();
         assert!(mirrors::covers_pending().is_empty());
         let fee = pr.push_base + 10 * pr.push_per_byte;

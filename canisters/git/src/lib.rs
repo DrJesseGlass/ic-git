@@ -536,7 +536,7 @@ async fn http_request_update(req: HttpRequest) -> HttpResponse {
                 Ok(hold) => hold,
                 Err(e) => {
                     if taken_in {
-                        charge_request(&repo, Charged { bytes: body_len, read: 0 }, mirror::hold_refused(&repo, body_len)).await;
+                        charge_request(&repo, Charged { bytes: body_len, read: 0, job: 0 }, mirror::hold_refused(&repo, body_len)).await;
                     }
                     return git_response(200, RESULT, receive::refuse(&request, &e));
                 }
@@ -554,7 +554,7 @@ async fn http_request_update(req: HttpRequest) -> HttpResponse {
             // burst of pushes, revoke the token, and repeat with another.
             let Some(grant) = push_authorized(&repo, &req.headers) else {
                 match taken_in {
-                    true => charge_request(&repo, Charged { bytes: body_len, read: 0 }, hold).await,
+                    true => charge_request(&repo, Charged { bytes: body_len, read: 0, job: 0 }, hold).await,
                     false => hold.settle(None),
                 }
                 return unauthorized();
@@ -565,7 +565,7 @@ async fn http_request_update(req: HttpRequest) -> HttpResponse {
             let parsed = match &request {
                 Ok(r) => r,
                 Err(e) => {
-                    charge_request(&repo, Charged { bytes: body_len, read: 0 }, hold).await;
+                    charge_request(&repo, Charged { bytes: body_len, read: 0, job: 0 }, hold).await;
                     return git_response(200, RESULT, receive::refuse(&request, e));
                 }
             };
@@ -575,7 +575,7 @@ async fn http_request_update(req: HttpRequest) -> HttpResponse {
             let now_s = crate::clock::now_ns() / 1_000_000_000;
             let required = mirror::requires_signed_push(&repo);
             if let Err(e) = signed_push::check(&repo, grant.key.as_deref(), parsed.cert.as_ref(), required, now_s) {
-                charge_request(&repo, Charged { bytes: body_len, read: 0 }, hold).await;
+                charge_request(&repo, Charged { bytes: body_len, read: 0, job: 0 }, hold).await;
                 return git_response(200, RESULT, receive::refuse(&request, &e));
             }
             // The pack is read, and each command checked against it and the
@@ -595,15 +595,28 @@ async fn http_request_update(req: HttpRequest) -> HttpResponse {
                 Ok(p) => p,
                 Err((report, instructions)) => {
                     let read = receive::read_cycles(instructions);
-                    charge_request(&repo, Charged { bytes: body_len, read }, hold).await;
+                    charge_request(&repo, Charged { bytes: body_len, read, job: 0 }, hold).await;
                     return git_response(200, RESULT, report);
                 }
             };
             let read = receive::read_cycles(checked.instructions());
+            // A push that moves the deploy branch of a repo with a deploy
+            // config pays to carry its tip's deploy job to the authority
+            // (Cover::charge_job): built from what the push brings, now,
+            // or with votes required once the tip is approved, and read,
+            // proved and sent from here. Until 2026-12 nobody paid for
+            // that (an audit high). The job was measured in the read, and
+            // its measurement is in `read`. A cover that does not pay for
+            // it refuses the push, charged as an unreadable pack is.
             let charged = Charged {
                 bytes: receive::billed_bytes(&req.body, &checked),
                 read,
+                job: checked.job(),
             };
+            if let Err(e) = hold.covers(charged) {
+                charge_request(&repo, Charged { bytes: body_len, read, job: 0 }, hold).await;
+                return git_response(200, RESULT, receive::refuse(&request, &e));
+            }
             // Held at what it is to be charged while the authority is asked.
             hold.raise(charged);
             // Tenancy: the owner pays for the push before anything is
@@ -619,7 +632,7 @@ async fn http_request_update(req: HttpRequest) -> HttpResponse {
                     // rent): the pack was read all the same, and is
                     // charged as an unreadable pack is, for its request's
                     // bytes and its read, up to what the balance holds.
-                    charge_request(&repo, Charged { bytes: body_len, read }, hold).await;
+                    charge_request(&repo, Charged { bytes: body_len, read, job: 0 }, hold).await;
                     return git_response(200, RESULT, receive::refuse(&request, &e));
                 }
                 Err(f) => {

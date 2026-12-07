@@ -213,13 +213,19 @@ pub fn queue_len() -> usize {
 /// a job whenever what a repo serves moves, and again on a ballot while
 /// the app is not in step (phase 3, step 9), so a failed deploy of the
 /// approved commit is retried without this side asking the git side
-/// anything. Returns whether the job was queued.
+/// anything. A repo takes `SUBMITTED_JOBS_PER_DAY` of them a day; one
+/// past that is refused, and its status says why. Returns whether the job
+/// was queued.
 pub fn accept(repo: &str, commit: Oid, job: Job) -> bool {
     let hex = oid_hex(&commit);
     let cfg = crate::configs::get(repo);
     let mut jobs = queue_load();
     let in_flight = in_queue(&jobs, repo, &hex) || deploying(repo, &hex);
     if in_flight || is_live(repo, &hex, cfg.wasm.as_ref().map(|c| c.target.as_str()), cfg.evm.is_some()) {
+        return false;
+    }
+    if let Err(why) = count_submitted(repo) {
+        refuse_submitted(repo, &hex, &why);
         return false;
     }
     job_save(repo, &commit, &job);
@@ -230,6 +236,68 @@ pub fn accept(repo: &str, commit: Oid, job: Job) -> bool {
     queue_save(&jobs);
     arm_timer();
     true
+}
+
+/// The most jobs the git side's submissions queue for one repo in a day
+/// (a day of the IC's clock, from midnight UTC). Each is a deploy charged
+/// to the repo's owner, and this side cannot tell a job for a commit the
+/// owner's writers pushed from one a git canister made up: for a repo
+/// that requires no votes, nothing but this bounds what a git canister
+/// that did so could charge them (audit 2026-12-05, a medium, which held
+/// no bound until 2026-12). A deploy the owner asks for (`deploy_now`)
+/// is not one of them.
+pub const SUBMITTED_JOBS_PER_DAY: u32 = 24;
+
+const SUBMITTED_PREFIX: &str = "deploy:submitted:";
+const DAY_NS: u64 = 86_400_000_000_000;
+
+/// Count a job submitted for `repo` against the day's, or say why it is
+/// one too many.
+fn count_submitted(repo: &str) -> Result<(), String> {
+    let key = format!("{SUBMITTED_PREFIX}{repo}");
+    let day = crate::clock::now_ns() / DAY_NS;
+    let taken = match crate::kv::get_json::<(u64, u32)>(&key) {
+        Some((d, n)) if d == day => n,
+        _ => 0,
+    };
+    if taken >= SUBMITTED_JOBS_PER_DAY {
+        return Err(format!(
+            "repo {repo} has had {taken} deploy jobs queued from its pushes and approvals today (UTC), the most a day takes; deploy_now deploys its release commit"
+        ));
+    }
+    crate::kv::set_json(&key, &(day, taken + 1));
+    Ok(())
+}
+
+/// What a commit that waits for its voters' approval says as its deploy
+/// status.
+const AWAITING: &str = "awaiting voter approval; see get_votes";
+
+/// A push moved a vote-gated repo's deploy branch to `tip_hex`, a commit
+/// its voters have not approved (the git side tells of it, `notify`):
+/// the status says it waits. The git side builds no job for such a tip
+/// (2026-12); until then its job was built, carried across and refused
+/// here as awaiting votes, which is how the status said so. Nothing for
+/// a repo with nothing to deploy, a tip already approved (its job
+/// follows), or while a deploy runs, whose status is its own.
+pub fn held(repo: &str, tip_hex: &str) {
+    let cfg = crate::configs::get(repo);
+    if (cfg.wasm.is_none() && cfg.evm.is_none()) || crate::tenancy::approved(repo, tip_hex) {
+        return;
+    }
+    if get_status(repo).is_some_and(|s| s.message == DEPLOYING) {
+        return;
+    }
+    put_status(
+        repo,
+        &DeployStatus {
+            commit: tip_hex.to_string(),
+            ok: false,
+            message: AWAITING.into(),
+            wasm_len: 0,
+            wasm_sha256: String::new(),
+        },
+    );
 }
 
 /// A job the git side submitted that this side will never run -- too
@@ -772,7 +840,7 @@ async fn run(repo: &str, commit_oid: Oid, job: Job, force: bool) -> DeployStatus
     // commit deploys, and the owner pays for each action up front. Both are
     // recorded as the outcome rather than trapped on; the job is consumed.
     if !crate::tenancy::approved(repo, &st.commit) {
-        st.message = "awaiting voter approval; see get_votes".into();
+        st.message = AWAITING.into();
         put_status(repo, &st);
         return st;
     }
@@ -1166,6 +1234,62 @@ mod tests {
             block_on(crate::tenancy::vote(repo, &owner, &oid_hex(&c), true)).unwrap();
         }
         (owner, old, new)
+    }
+
+    /// The git side's submissions queue so many jobs a day for a repo, and
+    /// no more (audit 2026-12-05): each is a deploy charged to the repo's
+    /// owner, and a git canister that submitted jobs for commits nobody
+    /// pushed could otherwise run its owner's balance down. One past it
+    /// is refused, its status says why, and the next day takes more;
+    /// another repo is not held to this one's count.
+    #[test]
+    fn a_repo_takes_so_many_submitted_jobs_a_day() {
+        let day = 86_400_000_000_000u64;
+        crate::clock::set_test_now(20_000 * day + 5);
+        let repo = "capped";
+        crate::tenancy::test_repo(repo);
+        crate::tenancy::test_repo("uncapped");
+        set_config(repo, "aaaaa-aa".into(), "app.wasm".into()).unwrap();
+        set_config("uncapped", "aaaaa-aa".into(), "app.wasm".into()).unwrap();
+        let job = || Job { wasm: None, evm: None };
+        let commit = |i: u32| parse_oid(&format!("{i:040x}")).unwrap();
+        for i in 0..SUBMITTED_JOBS_PER_DAY {
+            assert!(accept(repo, commit(i), job()), "job {i}");
+        }
+        // One already queued is dropped, and not counted.
+        assert!(!accept(repo, commit(0), job()));
+        let over = SUBMITTED_JOBS_PER_DAY;
+        assert!(!accept(repo, commit(over), job()), "one past the day's");
+        let st = get_status(repo).unwrap();
+        assert_eq!(st.commit, oid_hex(&commit(over)));
+        assert!(!st.ok && st.message.contains("a day"), "{}", st.message);
+        assert!(accept("uncapped", commit(over), job()), "another repo");
+        crate::clock::set_test_now(20_001 * day);
+        assert!(accept(repo, commit(over), job()), "the next day");
+    }
+
+    /// A push to a vote-gated repo's deploy branch is held, and its status
+    /// says so: the git side builds no job for a tip nobody approved, and
+    /// tells of the push, so the status is written from that (until
+    /// 2026-12 it came from refusing the job the git side built and
+    /// carried across for nothing).
+    #[test]
+    fn a_push_to_a_gated_repo_is_held_in_its_status() {
+        use futures::executor::block_on;
+        use ic_git_types::authority_side::{AuthoritySide, Event};
+        let (_, _, new) = gated_with_two_approvals("held-push", 71);
+        let tip = store::commit_file_for_tests("held-push", "app.wasm", b"\0asm\x01\0\0\0\0\0", Some(new));
+        let pushed = Event::Pushed {
+            repo: "held-push".into(),
+            branch: "refs/heads/main".into(),
+            tip_before: Some(oid_hex(&new)),
+            tip: oid_hex(&tip),
+        };
+        block_on(crate::for_git::Authority.notify(1_000, pushed)).unwrap();
+        let st = get_status("held-push").unwrap();
+        assert_eq!((st.commit.as_str(), st.ok), (oid_hex(&tip).as_str(), false));
+        assert!(st.message.contains("awaiting voter approval"), "{}", st.message);
+        ic_git_git::to_authority::set_test_side(None);
     }
 
     /// The queue holds a vote-gated repo to the order of its approvals
