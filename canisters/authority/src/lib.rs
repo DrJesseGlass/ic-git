@@ -617,7 +617,9 @@ async fn remove_member(repo: String, principal: candid::Principal) -> Result<Vec
 /// themself takes it at once.
 #[ic_cdk::update]
 async fn transfer_repo(repo: String, new_owner: candid::Principal) -> Result<(), String> {
-    tenancy::transfer_repo(&repo, &caller(), operator(), new_owner).await
+    tenancy::transfer_repo(&repo, &caller(), operator(), new_owner).await?;
+    // Taken at once (a caller naming themself): the app canister follows.
+    apps::settle_app_controllers(&repo).await
 }
 
 /// Take a repo offered to the caller.
@@ -625,8 +627,10 @@ async fn transfer_repo(repo: String, new_owner: candid::Principal) -> Result<(),
 async fn accept_transfer(repo: String) -> Result<(), String> {
     // The owner is an approver, so a new owner changes whose ballots count.
     // The previous owner's push tokens go with the repo, unless they can
-    // still write as an operator (mirror::set_push_policy).
-    tenancy::accept_transfer(&repo, &caller()).await
+    // still write as an operator (mirror::set_push_policy). The app
+    // canister's controllers follow: the new owner's, not the old one's.
+    tenancy::accept_transfer(&repo, &caller()).await?;
+    apps::settle_app_controllers(&repo).await
 }
 
 /// Withdraw a repo's offer: the one it was made to, or its owner.

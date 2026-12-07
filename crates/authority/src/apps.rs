@@ -50,6 +50,36 @@ struct UpdateSettingsArgs {
     sender_canister_version: Option<u64>,
 }
 
+thread_local! {
+    /// The repos whose app canister a call is creating or changing the
+    /// controllers of. Heap: an upgrade ends every call.
+    static APP_BUSY: std::cell::RefCell<std::collections::BTreeSet<String>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// A repo's turn to create its app canister or change its controllers,
+/// given back when dropped. Until 2026-12 two creations could be in flight
+/// at once, both past the check that the repo had none: each paid for a
+/// canister, and the later to land replaced the earlier on the repo -- one
+/// the repo may have been governed with meanwhile, so it ended governed
+/// with a canister its owner still controlled.
+struct AppTurn(String);
+
+impl AppTurn {
+    fn take(repo: &str) -> Result<Self, String> {
+        if APP_BUSY.with(|b| b.borrow_mut().insert(repo.to_string())) {
+            Ok(AppTurn(repo.to_string()))
+        } else {
+            Err(format!("another call is creating {repo}'s app canister or changing its controllers; try again once it ends"))
+        }
+    }
+}
+
+impl Drop for AppTurn {
+    fn drop(&mut self) {
+        APP_BUSY.with(|b| b.borrow_mut().remove(&self.0));
+    }
+}
+
 /// Create the repo's app canister with `cycles` from the owner's balance.
 /// Controllers: the owner and this canister.
 pub async fn create_app_canister(
@@ -65,6 +95,7 @@ pub async fn create_app_canister(
     if cycles < MIN_CREATE_CYCLES {
         return Err(format!("attach at least {MIN_CREATE_CYCLES} cycles"));
     }
+    let _turn = AppTurn::take(repo)?;
     let owner = m.owner.unwrap_or(*who);
     let payer = pay(repo, &owner, cycles, "create app canister")?;
     let me = ic_cdk::api::canister_self();
@@ -82,7 +113,20 @@ pub async fn create_app_canister(
     .await;
     match reply {
         Ok(r) => {
-            tenancy::set_app_canister(repo, r.canister_id)?;
+            // Another creation may have recorded one while this awaited:
+            // this one is not the repo's then, and stays as made.
+            tenancy::set_app_canister(repo, r.canister_id).map_err(|e| {
+                format!(
+                    "{e}. The canister this call created, {}, is not the repo's: its controllers are \
+                     {owner} and this canister, and it holds the cycles it was made with",
+                    r.canister_id
+                )
+            })?;
+            // The repo may have changed owner while this awaited: the
+            // controllers follow it, as on any change of owner.
+            tenancy::app_made_for(repo, owner);
+            drop(_turn);
+            settle_app_controllers(repo).await?;
             Ok(r.canister_id)
         }
         Err(e) => {
@@ -129,6 +173,7 @@ pub async fn top_up_app_canister(
 /// app canister. Free: the one management call costs this canister nothing
 /// worth metering, and the step should not fail for want of a balance.
 pub async fn govern_app_canister(repo: &str, who: &Principal) -> Result<Principal, String> {
+    let _turn = AppTurn::take(repo)?;
     // The flag goes on before the await, so the policy is locked while the
     // controller call is in flight: nothing can move the repo out from
     // under the lock (required votes to 0, a transfer, a second govern)
@@ -155,6 +200,44 @@ pub async fn govern_app_canister(repo: &str, who: &Principal) -> Result<Principa
     Ok(target)
 }
 
+/// The repo changed owner (`tenancy::accept_transfer`, an operator taking
+/// it over): its app canister's controllers follow, to the new owner and
+/// this canister, so the previous owner keeps no hand in the backend the
+/// repo deploys and the new owner has one. Owed until the management
+/// canister has taken it; the new owner's `accept_transfer` asks again.
+/// Nothing for a repo without an app canister, or a governed one, whose
+/// canister's only controller is this one. Until 2026-12 the previous
+/// owner stayed a controller of it.
+pub async fn settle_app_controllers(repo: &str) -> Result<(), String> {
+    let Some((app, owner)) = tenancy::app_handover_owed(repo) else {
+        return Ok(());
+    };
+    let _turn = AppTurn::take(repo)?;
+    let me = ic_cdk::api::canister_self();
+    let done: Result<(), String> = intercanister::call(
+        Principal::management_canister(),
+        "update_settings",
+        (UpdateSettingsArgs {
+            canister_id: app,
+            settings: CanisterSettings {
+                controllers: Some(vec![owner, me]),
+            },
+            sender_canister_version: None,
+        },),
+    )
+    .await;
+    match done {
+        Ok(()) => {
+            tenancy::app_handover_done(repo, app, owner);
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "{repo} is {owner}'s, but its app canister {app} still has its previous controllers \
+             (update_settings: {e}); {owner} calls accept_transfer again to finish"
+        )),
+    }
+}
+
 /// Debit the owner unless the repo is exempt (operator repos spend this
 /// canister's own cycles, by the operator's choice). Returns who to refund.
 fn pay(repo: &str, owner: &Principal, cycles: u64, what: &str) -> Result<Option<Principal>, String> {
@@ -163,4 +246,19 @@ fn pay(repo: &str, owner: &Principal, cycles: u64, what: &str) -> Result<Option<
     }
     tenancy::debit(owner, cycles, what)?;
     Ok(Some(*owner))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_call_at_a_time_creates_or_hands_over_a_repos_app_canister() {
+        let first = AppTurn::take("t-app-turn").unwrap();
+        let e = AppTurn::take("t-app-turn").err().unwrap();
+        assert!(e.contains("another call"), "{e}");
+        assert!(AppTurn::take("t-app-turn-other").is_ok(), "another repo's is its own");
+        drop(first);
+        assert!(AppTurn::take("t-app-turn").is_ok());
+    }
 }

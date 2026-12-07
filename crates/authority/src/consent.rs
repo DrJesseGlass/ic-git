@@ -138,14 +138,16 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
         "transfer_repo" => args::<(String, Principal)>(arg, m).map(|(repo, who)| {
             format!(
                 "Offer \"{repo}\" to {who}. If they accept, they own it and pay for it, and you \
-                 lose every right you have over it. Nothing changes until they do."
+                 lose every right you have over it, control of its app canister included. Nothing \
+                 changes until they do."
             )
         }),
         "accept_transfer" => args::<(String,)>(arg, m).map(|(repo,)| {
             format!(
                 "Become the owner of \"{repo}\": its rent and its pushes and deploys are paid from \
                  your ic-git balance, and the gas of its EVM transactions from your gas balance, \
-                 and its members keep their roles. Its deploy may install into canisters you \
+                 and its members keep their roles. You take the previous owner's place as a \
+                 controller of its app canister. Its deploy may install into canisters you \
                  control."
             )
         }),
@@ -369,8 +371,8 @@ mod tests {
             ("set_require_signed_push", encode_args(("ic-vote", false)).unwrap(), &["Stop requiring"]),
             ("add_member", encode_args(("ic-vote", p, "voter")).unwrap(), &["Add 3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe to", "voter", "approve, reject or object"]),
             ("remove_member", encode_args(("ic-vote", p)).unwrap(), &["Remove 3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe from", "every role"]),
-            ("transfer_repo", encode_args(("ic-vote", p)).unwrap(), &["Offer \"ic-vote\" to 3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe.", "Nothing changes until"]),
-            ("accept_transfer", encode_args(("ic-vote",)).unwrap(), &["Become the owner", "your ic-git balance", "your gas balance", "canisters you control"]),
+            ("transfer_repo", encode_args(("ic-vote", p)).unwrap(), &["Offer \"ic-vote\" to 3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe.", "control of its app canister", "Nothing changes until"]),
+            ("accept_transfer", encode_args(("ic-vote",)).unwrap(), &["Become the owner", "your ic-git balance", "your gas balance", "canisters you control", "controller of its app canister"]),
             ("cancel_transfer", encode_args(("ic-vote",)).unwrap(), &["Withdraw the offer"]),
             ("set_required_votes", encode_args(("ic-vote", 2u32)).unwrap(), &["Require 2 approvals"]),
             ("set_required_votes", encode_args(("ic-vote", 0u32)).unwrap(), &["without any approvals"]),

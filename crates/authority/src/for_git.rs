@@ -6,9 +6,11 @@
 //! lost, so every reply is `Ok`.
 //!
 //! The outbox items (`submit_job`, `notify`) carry the git side's sequence
-//! number and arrive in order, so one high-water mark says which have been
-//! taken: one that arrives again, after a lost answer, is answered and not
-//! acted on. The mark is the sending git side's own (`inbox_key`).
+//! number. The outbox sends one item at a time and the next only once that
+//! one is answered, so an item that arrives again, after a lost answer, is
+//! the last one taken: that one is answered and not acted on, and its
+//! number is the mark. The mark is the sending git side's own
+//! (`inbox_key`).
 //!
 //! Over messages (phase 3, step 12b) a job arrives in chunks: `stage_job`
 //! keeps each until the `submit_job` that names them (`submit_staged`),
@@ -85,13 +87,22 @@ thread_local! {
     static STAGING: RefCell<Option<Staging>> = const { RefCell::new(None) };
 }
 
-/// Was outbox item `seq` taken?
+/// Was outbox item `seq` the last one taken? The only item the git side
+/// sends again is the one whose answer it did not get, and it sends
+/// nothing after it until it has: so that one is the last taken. The mark
+/// was the highest number seen, and every item at or below it read as
+/// taken; until 2026-12 one item numbered u64::MAX -- a git canister not
+/// running what it should can send one -- made every later item read as
+/// taken, answered and dropped, deploy jobs with them, until this canister
+/// was upgraded (audit 2026-12-05, a medium). An item numbered below the
+/// mark is taken as new: the git side sends none, but one that numbered
+/// its outbox anew would, as the git canister did after the cut.
 pub fn taken(seq: u64) -> bool {
     let last: u64 = crate::kv::get_json(&inbox_key()).unwrap_or(0);
-    seq <= last
+    seq == last
 }
 
-/// Take outbox item `seq`, unless it was taken before.
+/// Take outbox item `seq`, unless it was the last one taken.
 fn take(seq: u64) -> bool {
     if taken(seq) {
         return false;
@@ -242,8 +253,39 @@ mod tests {
         assert!(take(1));
         assert!(!take(1), "again, after a lost answer");
         assert!(take(2));
-        assert!(!take(1));
+        assert!(!take(2));
         assert!(take(5), "a gap: the outbox dropped an item that no longer decoded");
+        assert!(!take(5));
+    }
+
+    /// An item numbered past every one the git side will send -- u64::MAX,
+    /// from a git canister that is not what it should be -- makes no later
+    /// item read as taken: a mark kept as the highest number seen did, and
+    /// every item after it was answered and dropped, deploy jobs with them,
+    /// until this canister was upgraded. Refused for good or taken, it is
+    /// the last item taken and nothing more.
+    #[test]
+    fn one_item_numbered_past_every_other_wedges_nothing() {
+        let commit = "0000000000000000000000000000000000000003";
+        let refused = stage_job(u64::MAX, "wedge", commit, MAX_JOB_BYTES as u64 + 1, 0, vec![0u8; 4]).unwrap_err();
+        assert!(refused.contains("at most"), "{refused}");
+        assert!(taken(u64::MAX), "answered again, not acted on again");
+        assert!(!taken(1), "the git side's next item is not taken");
+        assert!(take(1));
+        assert!(!take(1), "again, after a lost answer");
+        let pushed = Event::Pushed {
+            repo: "wedge".into(),
+            branch: "refs/heads/main".into(),
+            tip_before: None,
+            tip: "0".repeat(40),
+        };
+        assert!(futures::executor::block_on(Authority.notify(u64::MAX, pushed)).is_ok());
+        assert!(take(2), "nor a notification so numbered");
+        let job = candid::encode_one(Job { wasm: None, evm: None }).unwrap();
+        assert_eq!(submit_staged(u64::MAX, "wedge", commit, 0, job.clone()), Ok(()));
+        assert!(!taken(3));
+        assert_eq!(submit_staged(3, "wedge", commit, 0, job), Ok(()));
+        assert!(taken(3));
     }
 
     /// The git canister the cut named numbers its outbox from 1, under a
@@ -252,7 +294,7 @@ mod tests {
     #[test]
     fn the_git_canister_has_a_mark_of_its_own() {
         assert!(take(40), "the one-canister build's in-process git side");
-        assert!(taken(1) && taken(40));
+        assert!(taken(40));
         crate::peer::GIT.set(Principal::from_slice(&[9; 10]));
         assert!(!taken(1), "the git canister's first item");
         let pushed = Event::Pushed {

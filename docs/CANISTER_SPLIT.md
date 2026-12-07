@@ -228,7 +228,10 @@ Failure modes the queue handles (phase 3 step 8: the git side's outbox):
 - authority unreachable or stopped -- the git canister keeps the job in
   its outbox and retries it;
 - the call succeeds but the response is lost -- the item is sent again
-  with the same sequence number, which the authority takes once; it
+  with the same sequence number, which the authority takes once (it is
+  the last item taken: the outbox sends the next only once this one is
+  answered, and until 2026-12 the authority kept the highest number
+  seen, which one item numbered u64::MAX wedged); it
   dedupes jobs by (repo, commit) too, as the provenance log already
   dedupes deploys;
 - a job whose proof fails -- refused and logged; the repo's status says why.
