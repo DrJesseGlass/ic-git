@@ -4,6 +4,7 @@
 //! no calls, nothing that reads the object store.
 
 pub mod authority_side;
+pub mod commit;
 pub mod deploy;
 pub mod domains;
 pub mod git_side;

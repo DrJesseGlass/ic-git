@@ -588,6 +588,27 @@ mod tests {
         assert_eq!(store::get_ref("ff-rule", side), Some(other));
     }
 
+    /// A fast-forward is git's: a commit that names the tip in a parent
+    /// line out of its place (after the author, where git reads no
+    /// parent) does not build on the tip, and the branch is not moved to
+    /// it. Until 2026-12 the check read every parent line in the header,
+    /// so such a commit, whose history to git is an older commit's, moved
+    /// the deploy branch back past the tip as a fast-forward.
+    #[test]
+    fn a_parent_out_of_its_place_is_no_fast_forward() {
+        store::create_repo("late-parent").unwrap();
+        let branch = store::head_target("late-parent").unwrap();
+        let c1 = store::commit_file_for_tests("late-parent", "f", b"1", None);
+        let c2 = store::commit_file_for_tests("late-parent", "f", b"2", Some(c1));
+        let tree = store::put_object(ObjectType::Tree, b"");
+        let (t, p1, p2) = (store::oid_hex(&tree), store::oid_hex(&c1), store::oid_hex(&c2));
+        let forged = store::put_object(ObjectType::Commit, format!("tree {t}\nparent {p1}\nauthor a <a@a> 0 +0000\nparent {p2}\n\nback\n").as_bytes());
+        let commands = vec![Command { old: Some(c2), new: Some(forged), refname: branch.clone() }];
+        let report = String::from_utf8(apply("late-parent", Request { commands, cert: None, pack_start: 0 }, &[]).report).unwrap();
+        assert!(report.contains(&format!("ng {branch}")), "{report}");
+        assert_eq!(store::get_ref("late-parent", &branch), Some(c2));
+    }
+
     /// A push's commands share what they have walked: the history the
     /// refs reach is read once, a command builds on what an earlier one
     /// of the same push brought, and an object that is not there is still

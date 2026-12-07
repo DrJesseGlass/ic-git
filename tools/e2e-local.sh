@@ -463,6 +463,18 @@ git clone -q "http://$HOST/e2e-super.git" "$WORK/super-clone" 2>/dev/null || tru
 expect "  ...and cloned, the submodule's entry with it" "$(git -C "$WORK/super-clone" ls-tree HEAD vendor/lib 2>&1)" "^160000 commit $SUB"
 expect "  ...a clone git finds whole" "$(git -C "$WORK/super-clone" fsck 2>&1; echo "fsck $?")" '^fsck 0$'
 
+section "a commit with two readings"
+# A parent line after the author is no parent to git, which reads only the
+# ones right after the tree; a reader that took it would see another
+# history in the commit (crates/types/src/commit.rs). git itself sends
+# such a commit (hash-object --literally makes it), and no push brings it.
+SUPER_TIP=$(git -C "$SW" rev-parse HEAD)
+LATE=$(printf 'tree %s\nparent %s\nauthor E2E <e2e@local> 0 +0000\ncommitter E2E <e2e@local> 0 +0000\nparent %s\n\nlate parent\n' \
+  "$(git -C "$SW" rev-parse 'HEAD^{tree}')" "$SUPER_TIP" "$SUPER_TIP" | git -C "$SW" hash-object -t commit -w --literally --stdin)
+OUT=$(GIT_TERMINAL_PROMPT=0 git -C "$SW" push "http://ic:$ST@$HOST/e2e-super.git" "${LATE}:refs/heads/main" 2>&1 || true)
+expect "a commit with a parent line after its author is refused" "$OUT" 'parent out of its place'
+expect "  ...and the branch stays" "$(git ls-remote "http://$HOST/e2e-super.git" refs/heads/main | cut -f1)" "^$SUPER_TIP\$"
+
 section "operator guard"
 expect "tenant: evm_set_config refused" "$(ic "$TEN" evm_set_config '("x", "dfx_test_key", 11155111 : nat64, vec {})')" 'is not an operator'
 expect "tenant: evm_set_fee_fallback refused" "$(ic "$TEN" evm_set_fee_fallback '(opt record { max_fee_gwei = 50 : nat64; tip_gwei = 2 : nat64 })')" 'is not an operator'

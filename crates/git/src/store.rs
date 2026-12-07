@@ -319,18 +319,26 @@ impl StoredObject {
     /// after it, so a walk of a commit's history inflates some fifty bytes
     /// a parent, not the commit's message, which may be megabytes (a
     /// letter repeated deflates to a few kilobytes of store). `None` for
-    /// one whose first line names no tree.
+    /// one whose first line names no tree, or with a malformed parent.
+    /// The lines are read as `ic_git_types::commit` reads them, and the
+    /// parents are the ones it finds: no push brings a commit with a
+    /// `tree` or `parent` line further on (`pack::read`), which is what
+    /// this read does not look at.
     pub fn parents(&self) -> Option<Vec<Oid>> {
+        use ic_git_types::commit::{parent_line, tree_line, PARENT};
         let mut content = ZlibDecoder::new(self.zlib());
         let mut tree = [0u8; 46];
         content.read_exact(&mut tree).ok()?;
-        if !tree.starts_with(b"tree ") || tree[45] != b'\n' {
+        if tree[45] != b'\n' || tree_line(&tree[..45]).is_none() {
             return None;
         }
         let mut parents = Vec::new();
         let mut line = [0u8; 48];
-        while content.read_exact(&mut line).is_ok() && line.starts_with(b"parent ") && line[47] == b'\n' {
-            parents.push(parse_oid(std::str::from_utf8(&line[7..47]).ok()?).ok()?);
+        while content.read_exact(&mut line).is_ok() && line.starts_with(PARENT) {
+            if line[47] != b'\n' {
+                return None;
+            }
+            parents.push(Oid::try_from(parent_line(&line[..47])?.as_slice()).ok()?);
         }
         Some(parents)
     }

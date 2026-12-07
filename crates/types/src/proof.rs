@@ -135,23 +135,12 @@ fn object<'a>(raw: &'a [u8], kind: &str, id: &[u8; 20]) -> Result<&'a [u8], Stri
     Ok(body)
 }
 
-/// A commit's tree: its first line, `tree <40 lowercase hex>`, and the
-/// only `tree` line in its header. `object::commit_refs`, which browsing and
-/// the deploy resolver use, takes the *last* one, so a commit naming two
-/// would have two readings; the proof certifies neither.
+/// A commit's tree: its first line, `tree <40 lowercase hex>`, read as
+/// every reader here reads a commit (`crate::commit`): a commit with a
+/// `tree` or `parent` line out of its place has no reading, and the proof
+/// certifies none.
 pub fn tree_of(commit: &[u8]) -> Result<[u8; 20], String> {
-    let mut header = commit.split(|&b| b == b'\n').take_while(|l| !l.is_empty());
-    let line = header.next().unwrap_or_default();
-    if header.any(|l| l.starts_with(b"tree ")) {
-        return Err("a commit names more than one tree".into());
-    }
-    let hex = line.strip_prefix(b"tree ").ok_or("a commit does not start with its tree")?;
-    if hex.len() != 40 || !hex.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) {
-        return Err("a commit's tree id is malformed".into());
-    }
-    let mut id = [0u8; 20];
-    hex::decode_to_slice(hex, &mut id).map_err(|e| e.to_string())?;
-    Ok(id)
+    crate::commit::parse(commit).map(|h| h.tree)
 }
 
 #[derive(Debug)]
