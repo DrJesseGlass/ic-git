@@ -78,6 +78,9 @@ tools/verify.mjs        check a served site against its registry record (CLI);
                         hostile response or RPC can make it run or print
 tools/console-routes-test.mjs
                         the console's routing between the two canisters, offline
+tools/console-escape-test.mjs
+                        the browser and console against hostile /api and query
+                        answers: no markup written, gas ledgers pinned; offline
 core/verifier.js        the verification core: the loader inlines it and the
                         extension copies it (both synced by tools/sync-core.mjs);
                         readCanisterState reads a canister's module hash and
