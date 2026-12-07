@@ -25,6 +25,14 @@ updates:
     commit-message:
       prefix: deps
     groups:
+      # wat, wast, wasm-encoder and wasmparser are released together from
+      # one repository (bytecodealliance/wasm-tools), and wat brings its own
+      # wasm-encoder. Bumped one at a time they put two wasm-encoders in the
+      # attested wasm, which deny.toml refuses (#234 and #235, 2026-12-07).
+      # A crate goes to the first group it matches, so this one stays above
+      # cargo-minor-patch.
+      wasm-tools:
+        patterns: [wat, wast, wasm-encoder, wasmparser]
       # Patch and minor bumps arrive as one pull request a week rather than
       # one per crate; a major bump, or a security update, comes on its own.
       cargo-minor-patch:

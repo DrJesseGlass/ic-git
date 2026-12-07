@@ -15,11 +15,16 @@ hex = { version = "0.4", features = ["serde"] }
 
 # Track B, rung R0 (see ROADMAP.md): on-chain WAT -> wasm assembler plus a
 # validation pass. Both pure Rust, no filesystem/threads, target
-# wasm32-unknown-unknown. wasmparser is already in-tree via wat/wast.
+# wasm32-unknown-unknown.
+#
+# wat, wasmparser and wasm-encoder are one upstream release (wasm-tools) and
+# move together: wat brings its own wasm-encoder through wast, so a bump of
+# one alone puts two wasm-encoders in the module, which deny.toml refuses.
+# Dependabot sends them as one pull request (the wasm-tools group).
 wat = "1"
-wasmparser = "0.263"
+wasmparser = "0.264"
 # Track B, rung R1: emit wasm directly from our own compiler (no LLVM).
-wasm-encoder = "0.263"
+wasm-encoder = "0.264"
 # Track B, rung R6: interpret a wasm32-wasip1 module (eventually rustc.wasm)
 # held as data in stable memory. Pure Rust, builds to wasm32-unknown-unknown.
 # Not 2.0: its instruction encoder (wasmi_ir::Op::encode) compiles into one
