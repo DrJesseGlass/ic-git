@@ -237,7 +237,8 @@ mod tests {
     }
 
     /// The commit Codex described on #89: a header naming tree A, then tree
-    /// B. object::commit_refs reads B; the proof must not certify A.
+    /// B. object::commit_refs read B until 2026-12, and the proof must not
+    /// certify A; now no reader reads either (ic_git_types::commit).
     #[test]
     fn a_commit_with_two_trees_cannot_be_proved() {
         let a_blob = store::put_object(ObjectType::Blob, b"from A");
@@ -250,7 +251,7 @@ mod tests {
             store::oid_hex(&b)
         );
         let c = store::put_object(ObjectType::Commit, body.as_bytes());
-        assert_eq!(crate::object::commit_refs(body.as_bytes()).unwrap().tree, b);
+        assert!(crate::object::commit_refs(body.as_bytes()).err().is_some_and(|e| e.contains("more than one tree")));
         assert!(prove(&c, "f").unwrap_err().contains("more than one tree"));
         let (_, a_body) = store::get_object_parsed(&a).unwrap();
         let proof = vec![canonical(ObjectType::Commit, body.as_bytes()), canonical(ObjectType::Tree, &a_body)];

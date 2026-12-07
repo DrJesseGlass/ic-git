@@ -60,20 +60,16 @@ pub struct CommitRefs {
     pub parents: Vec<Oid>,
 }
 
+/// A commit's tree and parents, as git reads them, and the one reading
+/// every reader here takes (`ic_git_types::commit`): `Err` for a commit
+/// with a `tree` or `parent` line out of its place. No push brings one
+/// (`pack::read`); one stored before 2026-12 is read as none.
 pub fn commit_refs(content: &[u8]) -> Result<CommitRefs, String> {
-    let mut tree = None;
-    let mut parents = Vec::new();
-    for line in header_lines(content) {
-        let line = std::str::from_utf8(line).map_err(|_| "non-utf8 commit header")?;
-        if let Some(hex) = line.strip_prefix("tree ") {
-            tree = Some(store::parse_oid(hex.get(..40).ok_or("short tree line")?)?);
-        } else if let Some(hex) = line.strip_prefix("parent ") {
-            parents.push(store::parse_oid(hex.get(..40).ok_or("short parent line")?)?);
-        }
-    }
+    let header = ic_git_types::commit::parse(content)?;
+    let oid = |id: [u8; 20]| Oid::try_from(id.as_slice()).expect("20 bytes");
     Ok(CommitRefs {
-        tree: tree.ok_or("commit without tree")?,
-        parents,
+        tree: oid(header.tree),
+        parents: header.parents.into_iter().map(oid).collect(),
     })
 }
 
@@ -221,6 +217,31 @@ mod tests {
 
         let tag = format!("object {}\ntype commit\ntag v1\n\nmsg\n", store::oid_hex(&tree_oid));
         assert_eq!(tag_target(tag.as_bytes()).unwrap(), tree_oid);
+    }
+
+    /// A commit is read as git reads it, and only so: the tree on its
+    /// first line, the parents on the lines right after it. One with a
+    /// `tree` or `parent` line anywhere else in its header has a second
+    /// reading (until 2026-12 this one took the last tree and every
+    /// parent, git the first and the leading ones), and is refused.
+    #[test]
+    fn a_commit_has_one_reading_or_none() {
+        let (t1, t2, p1, p2) = ("11".repeat(20), "22".repeat(20), "33".repeat(20), "44".repeat(20));
+        let ok = |c: String| commit_refs(c.as_bytes()).map(|r| (store::oid_hex(&r.tree), r.parents.iter().map(store::oid_hex).collect::<Vec<_>>()));
+        assert_eq!(ok(format!("tree {t1}\nparent {p1}\nparent {p2}\nauthor a <a@a> 0 +0000\n\nparent {p2}\ntree {t2}\n")), Ok((t1.clone(), vec![p1.clone(), p2.clone()])));
+        for (what, c) in [
+            ("a second tree", format!("tree {t1}\nparent {p1}\nauthor a <a@a> 0 +0000\ntree {t2}\n\nmsg\n")),
+            ("a tree after the parents", format!("tree {t1}\nparent {p1}\ntree {t2}\n\nmsg\n")),
+            ("a parent after the author", format!("tree {t1}\nparent {p1}\nauthor a <a@a> 0 +0000\nparent {p2}\n\nmsg\n")),
+            ("a parent before the tree", format!("parent {p1}\ntree {t1}\n\nmsg\n")),
+            ("a tree not first", format!("author a <a@a> 0 +0000\ntree {t1}\n\nmsg\n")),
+            ("capitals", format!("tree {}\n\nmsg\n", t1.replace('1', "A"))),
+            ("more after the id", format!("tree {t1}x\n\nmsg\n")),
+            ("a malformed parent", format!("tree {t1}\nparent {}\n\nmsg\n", &p1[..39])),
+            ("no newline after the tree", format!("tree {t1}")),
+        ] {
+            assert!(ok(c).is_err(), "{what}");
+        }
     }
 
     /// Build blob -> subtree -> tree -> commit in the store, then resolve.

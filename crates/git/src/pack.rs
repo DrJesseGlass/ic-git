@@ -665,6 +665,13 @@ pub fn read(data: &[u8], meter: &mut Meter) -> Result<Prepared, String> {
             return Err(format!("the pack's objects and delta bases come to more than {MAX_PACK_INFLATED} bytes inflated; push it in parts"));
         }
         let oid = store::oid_of_metered(object_type, &content, &mut work)?;
+        // A commit has one reading, git's, or it is not taken: one with a
+        // `tree` or `parent` line out of its place would be another
+        // history to a reader that took that line (ic_git_types::commit).
+        // Asked of every commit the pack carries, held already or not.
+        if object_type == ObjectType::Commit {
+            ic_git_types::commit::parse(&content).map_err(|e| format!("commit {}: {e}", store::oid_hex(&oid)))?;
+        }
         let value = if held.contains_key(&oid) || store::has_object(&oid) {
             None
         } else {
@@ -1094,6 +1101,26 @@ mod tests {
         let n = bad.len();
         bad[n - 1] ^= 0xFF;
         assert!(ingest_pack(&bad).unwrap_err().contains("checksum"));
+    }
+
+    /// No pack brings a commit with two readings: one whose header has a
+    /// `tree` or `parent` line out of its place (`ic_git_types::commit`)
+    /// refuses the pack, whether the store already holds it or not, and
+    /// a commit git writes goes through.
+    #[test]
+    fn a_pack_with_a_commit_of_two_readings_is_refused() {
+        let tree = store::put_object(ObjectType::Tree, b"");
+        let (t, p) = (store::oid_hex(&tree), "33".repeat(20));
+        let good = store::put_object(ObjectType::Commit, format!("tree {t}\nparent {p}\nauthor a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\n\nok\n").as_bytes());
+        assert!(prepare(&build_pack(&[(tree, ObjectType::Tree), (good, ObjectType::Commit)])).is_ok());
+        for forged in [
+            format!("tree {t}\nauthor a <a@a> 0 +0000\nparent {p}\n\nlate parent\n"),
+            format!("tree {t}\ntree {}\n\ntwo trees\n", "44".repeat(20)),
+        ] {
+            let forged = store::put_object(ObjectType::Commit, forged.as_bytes());
+            let e = prepare(&build_pack(&[(tree, ObjectType::Tree), (forged, ObjectType::Commit)])).err().unwrap_or_default();
+            assert!(e.contains(&store::oid_hex(&forged)), "{e}");
+        }
     }
 
     #[test]

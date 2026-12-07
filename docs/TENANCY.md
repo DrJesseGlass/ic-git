@@ -352,6 +352,20 @@ canister imports no more once it has thawed after an import
 (docs/CANISTER_SPLIT.md, step 13); a ref moves by a push, or by a voted
 upgrade, which is public.
 
+A commit is read as git reads it, and only so: its tree on its first
+line, its parents on the lines right after it (crates/types/src/
+commit.rs, which every reader here goes through, the proof checker on
+the authority's side included). git takes no `tree` or `parent` line
+from anywhere else in the header, and a push that brings a commit with
+one is refused (`a commit names a parent out of its place` or `more
+than one tree`): such a commit would be one history to git and another
+to a reader that took the line. Until 2026-12 one reader here did (an
+audit finding): it took the last tree line and every parent line, so a
+commit whose history to git was an older commit's, with the tip named
+on a line after its author, passed the fast-forward check and moved the
+deploy branch back, and a site could serve a tree git did not show its
+reviewers.
+
 A push's checks cost what the push brings. Every command is checked for
 objects it reaches that the store does not hold, and an update for being
 a fast-forward; the commands of one push share that work: the history
