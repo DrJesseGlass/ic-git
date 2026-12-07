@@ -549,8 +549,12 @@ const Routes = (() => {
   const GIT = Routes.originOf(HERE, Routes.hostOf(HERE));
   // Its headers reach the page only from its own origin: cross-origin the
   // gateway exposes none of ours (access-control-expose-headers is its
-  // own list), so there the commit comes from a body.
-  const SAME = GIT === location.origin;
+  // own list), so there the commit comes from a body. The page's origin
+  // is globalThis.origin, not location.origin: at /site/ on the canister's
+  // host the page is sandboxed (docs/TENANCY.md, "Custom domains"), its
+  // origin is "null" while its URL's is the host's, and every fetch it
+  // makes is cross-origin.
+  const SAME = GIT === globalThis.origin;
   async function api(path) {
     const r = await fetch(GIT + '/api/' + path, { headers: { 'Accept': 'application/json' } });
     const ct = r.headers.get('content-type') || '';
