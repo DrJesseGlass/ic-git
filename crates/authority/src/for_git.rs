@@ -48,7 +48,10 @@ pub struct Authority;
 /// publish to (no registry) is refused before the chain is touched. A
 /// publish that fails is kept and tried again, the module read again
 /// before each try (own_records). Paid by this canister, as its own
-/// record is: no repo is being served.
+/// record is: no repo is being served. Held to
+/// `own_records::GIT_SENDS_PER_MODULE` sends per module the git canister
+/// runs; the record the registry already names, asked again, is answered
+/// with the transaction that wrote it.
 pub async fn publish_git_record(
     commit_hex: &str,
     module_sha256_hex: &str,

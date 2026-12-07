@@ -27,11 +27,27 @@
 //! What is kept is heap state: an upgrade of this canister drops it with
 //! the module it named, and the governor asks for the new one.
 //! `registry_pending_records` lists it.
+//!
+//! The git canister's record is asked by the git canister itself
+//! (`for_git::publish_git_record`), and each send of it is paid by the
+//! float and takes the send lock's reserved turn. Until 2026-12 nothing
+//! bounded how often (audit 2026-12-05): a git canister not running what
+//! it should could ask until the float was spent, and keep a record
+//! waiting ahead of every tenant's send. A record names the module the
+//! git canister runs, which only its governor's install changes, so its
+//! sends are counted per module and held to `GIT_SENDS_PER_MODULE`, each
+//! whose broadcast was accepted or may have been (`GitSends`, in META, so
+//! an upgrade of this canister keeps it). The record the registry already
+//! names, asked again, is answered with the transaction that recorded it
+//! and sends nothing, as the governor's trial upgrade of the module the
+//! git canister already runs asks. Every try is held to it, a waiting one
+//! when its turn comes, and one held back is not kept.
 
 use crate::evm::{SendError, TxOutcome};
 use crate::peer::CanisterInfo;
 use crate::provenance::{Record, GIT_CANISTER_KEY};
 use candid::{CandidType, Principal};
+use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
@@ -42,6 +58,62 @@ pub const RETRY_MAX_SECS: u64 = 3_600;
 /// Failed tries, the governor's ask included, after which a record is
 /// tried no more: about a day of them. The next install asks again.
 pub const MAX_TRIES: u32 = 30;
+
+/// Sends of the git canister's record that may go out for one module it
+/// runs, each whose broadcast was accepted or may have been: the record,
+/// and two corrections of the commit stated with it.
+pub const GIT_SENDS_PER_MODULE: u32 = 3;
+
+/// META key of `GitSends`.
+const GIT_SENDS_KEY: &str = "own_records:git_sends";
+
+/// The sends of the git canister's record for the module it last named.
+#[derive(Serialize, Deserialize)]
+struct GitSends {
+    module_sha256: String,
+    sends: u32,
+    /// The commit the last send named, and its outcome, when its broadcast
+    /// was accepted: the record the registry names, as far as this canister
+    /// wrote it. None after a send of unknown outcome.
+    landed: Option<(String, TxOutcome)>,
+}
+
+/// What the bound says of a try of the git canister's record.
+enum Bound {
+    Open,
+    /// The registry names it already, written by this transaction.
+    Recorded(TxOutcome),
+    Spent(String),
+}
+
+fn git_bound(record: &Record) -> Bound {
+    let module = hex::encode(record.bundle);
+    let Some(s) = crate::kv::get_json::<GitSends>(GIT_SENDS_KEY).filter(|s| s.module_sha256 == module) else {
+        return Bound::Open;
+    };
+    match &s.landed {
+        Some((commit, out)) if *commit == hex::encode(record.commit) => Bound::Recorded(out.clone()),
+        _ if s.sends >= GIT_SENDS_PER_MODULE => Bound::Spent(format!(
+            "the git canister's record has gone out {} times for module {module}, the most one module may send: \
+             nothing sent. The registry names {}; the git canister's next install records it again",
+            s.sends,
+            s.landed.as_ref().map_or("what the last of them wrote, if it landed".to_string(), |(c, o)| format!("commit {c} (tx {})", o.tx_hash)),
+        )),
+        _ => Bound::Open,
+    }
+}
+
+/// Count a send of the git canister's record that went out or may have:
+/// `landed` is its outcome when its broadcast was accepted.
+fn note_git_send(record: &Record, landed: Option<&TxOutcome>) {
+    let module = hex::encode(record.bundle);
+    let mut s = crate::kv::get_json::<GitSends>(GIT_SENDS_KEY)
+        .filter(|s| s.module_sha256 == module)
+        .unwrap_or(GitSends { module_sha256: module, sends: 0, landed: None });
+    s.sends = s.sends.saturating_add(1);
+    s.landed = landed.map(|o| (hex::encode(record.commit), o.clone()));
+    crate::kv::set_json(GIT_SENDS_KEY, &s);
+}
 
 /// Where an answer points for what is kept.
 const LISTED: &str = "registry_pending_records";
@@ -162,6 +234,14 @@ async fn attempt(
         if !current(key, ask) {
             return Tried::Dropped("replaced while the git canister's module was read".into());
         }
+        match git_bound(&record) {
+            Bound::Open => {}
+            Bound::Recorded(out) => {
+                PENDING.with(|p| p.borrow_mut().remove(key));
+                return Tried::Published(out);
+            }
+            Bound::Spent(e) => return dropped(key, ask, e),
+        }
     }
     if let Err(e) = crate::evm::require_publish_target() {
         return dropped(key, ask, e);
@@ -176,14 +256,23 @@ async fn attempt(
         return Tried::Waiting;
     }
     with(key, ask, |p| p.waiting = false);
-    match publish(record).await {
+    let git = key == GIT_CANISTER_KEY;
+    match publish(record.clone()).await {
         Ok(out) => {
+            if git {
+                note_git_send(&record, Some(&out));
+            }
             if current(key, ask) {
                 PENDING.with(|p| p.borrow_mut().remove(key));
             }
             Tried::Published(out)
         }
-        Err(e) if e.maybe_sent => dropped(key, ask, e.message),
+        Err(e) if e.maybe_sent => {
+            if git {
+                note_git_send(&record, None);
+            }
+            dropped(key, ask, e.message)
+        }
         Err(e) => failed(key, ask, e.message),
     }
 }
@@ -513,6 +602,89 @@ mod tests {
         assert!(e.contains("runs module cdcd"), "{e}");
         assert_eq!(sent.get(), 1);
         assert!(pending().is_empty());
+    }
+
+    /// A git canister that asks for its record again and again pays for
+    /// each from the float and takes the send lock's reserved turn each
+    /// time (audit 2026-12-05: publish_git_record unbounded). It names the
+    /// module it runs, which only its governor's install changes, so its
+    /// record is held to `GIT_SENDS_PER_MODULE` sends per module: the
+    /// record and two corrections of the commit. The same record asked
+    /// again is answered with the transaction that recorded it, and sends
+    /// nothing; the next module starts again.
+    #[test]
+    fn the_git_record_goes_out_a_bounded_number_of_times_per_module() {
+        configured();
+        crate::peer::GIT.set(Principal::from_slice(&[6; 8]));
+        let module = RefCell::new(hex::decode(HASH).unwrap());
+        let runs = async |_: Principal| -> Result<CanisterInfo, String> {
+            Ok(CanisterInfo { controllers: vec![], module_hash: Some(module.borrow().clone()) })
+        };
+        let sent = RefCell::new(Vec::new());
+        let land = async |r: Record| -> Result<TxOutcome, SendError> {
+            sent.borrow_mut().push(hex::encode(r.commit));
+            Ok(TxOutcome { tx_hash: format!("0x{}", sent.borrow().len()), nonce: 7, from: "0x02".into(), contract_address: None })
+        };
+        let ask = |commit: &str| {
+            let hash = hex::encode(&*module.borrow());
+            block_on(ask_with(git_record(commit, &hash).unwrap(), &land, &runs))
+        };
+        assert_eq!(ask(COMMIT).unwrap().tx_hash, "0x1");
+        assert_eq!(ask(COMMIT).unwrap().tx_hash, "0x1", "answered with the transaction that recorded it");
+        assert_eq!(sent.borrow().len(), 1, "and nothing sent");
+
+        let other = "b".repeat(40);
+        assert_eq!(ask(&other).unwrap().tx_hash, "0x2", "a correction of the commit");
+        assert_eq!(ask(COMMIT).unwrap().tx_hash, "0x3", "and another");
+        let e = ask(&other).unwrap_err();
+        assert!(e.contains("3 times") && e.contains(HASH), "{e}");
+        assert_eq!(sent.borrow().len(), GIT_SENDS_PER_MODULE as usize);
+        assert!(pending().is_empty() && !waiting(), "a refused ask is not kept, and holds no turn");
+        assert_eq!(ask(COMMIT).unwrap().tx_hash, "0x3", "what the registry names is still answered");
+
+        *module.borrow_mut() = vec![0xab; 32];
+        assert_eq!(ask(&other).unwrap().tx_hash, "0x4", "the next install records again");
+        assert_eq!(sent.borrow().len(), 4);
+    }
+
+    /// A send of unknown outcome counts toward the bound: a provider may
+    /// hold it, and the float pays for it if it lands. Nor is it answered
+    /// as the record: it may never land.
+    #[test]
+    fn a_git_record_of_unknown_outcome_counts_toward_the_bound() {
+        configured();
+        crate::peer::GIT.set(Principal::from_slice(&[6; 8]));
+        let runs = async |_: Principal| -> Result<CanisterInfo, String> {
+            Ok(CanisterInfo { controllers: vec![], module_hash: Some(hex::decode(HASH).unwrap()) })
+        };
+        let sent = Cell::new(0);
+        let unknown = async |_: Record| -> Result<TxOutcome, SendError> {
+            sent.set(sent.get() + 1);
+            Err(SendError { message: "outcome unknown: tx 0x03 may be live".into(), maybe_sent: true, spent: 0, tx: None })
+        };
+        for _ in 0..GIT_SENDS_PER_MODULE {
+            let e = block_on(ask_with(git_record(COMMIT, HASH).unwrap(), &unknown, &runs)).unwrap_err();
+            assert!(e.contains("outcome unknown"), "{e}");
+        }
+        let e = block_on(ask_with(git_record(COMMIT, HASH).unwrap(), &unknown, &runs)).unwrap_err();
+        assert!(e.contains("3 times"), "{e}");
+        assert_eq!(sent.get(), GIT_SENDS_PER_MODULE);
+    }
+
+    /// The bound is the git canister's: this canister's own record is
+    /// asked only by its controller, its governor.
+    #[test]
+    fn the_canisters_own_record_is_not_held_to_the_git_records_bound() {
+        configured();
+        let sent = Cell::new(0);
+        let land = async |_: Record| -> Result<TxOutcome, SendError> {
+            sent.set(sent.get() + 1);
+            Ok(tx())
+        };
+        for _ in 0..4 {
+            block_on(ask_with(canister_record(COMMIT, HASH).unwrap(), &land, &no_info)).unwrap();
+        }
+        assert_eq!(sent.get(), 4);
     }
 
     /// An ask replaces what was kept under its key, and a try of the

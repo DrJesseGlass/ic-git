@@ -18,7 +18,8 @@ its threshold key, on the one chain its `EvmConfig` names (Sepolia).
 That address pays the gas of two kinds of transaction:
 
 - a tenant's deploy, a CREATE whose gas limit the repo's config sets,
-  anywhere from 53k to `MAX_DEPLOY_GAS` (10M);
+  anywhere from 53k to `MAX_DEPLOY_GAS` (10M), and at the deploy at
+  least what its init code uses before it runs (`create_gas_floor`);
 - a registry write, `REGISTRY_SET_GAS` (1M), for ic-git's own records
   and for the record a tenant's deploy publishes (#177).
 
@@ -87,11 +88,19 @@ signature and the outcalls. `evm_gas` is retired.
    releases the rest of the reservation. A reverted transaction still
    used gas and is charged for it. A receipt no read brings back (its
    logs are more than a provider's reply may hold, which a deploy can
-   arrange) leaves the hold open past every poll; the operators settle
-   it by the hold's id at what the chain shows the transaction cost
-   (`gas_settle_hold(id, gas_used, effective_gas_price)`), charged as
-   the receipt would have charged it. Releasing it whole would leave
-   the float paying for a transaction the tenant chose.
+   arrange) leaves the hold open past every poll. Once its nonce is
+   finalized it settles from the transaction, which carries no logs, at
+   the recheck of stale holds (point 3): the transaction is asked of
+   one provider and believed only if its fields hash to the hold's
+   transaction, its block is read under consensus and must list it,
+   the gas it used is read off the receipts either side of it, and the
+   price is its block's base fee and its tip. A neighbour whose receipt
+   cannot be read either leaves the gas limit at that price, the most
+   it can have used. Until 2026-12 only the operators settled such a
+   hold; they still can, by its id, at what the chain shows the
+   transaction cost (`gas_settle_hold(id, gas_used,
+   effective_gas_price)`). Releasing it whole would leave the float
+   paying for a transaction the tenant chose.
 3. **A send that may be out stays reserved.** If a broadcast's outcome
    is unknown (`maybe_sent`), the reservation is held until a receipt
    settles it, or an operator resolves it as dropped and it is released.

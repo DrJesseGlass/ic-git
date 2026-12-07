@@ -27,4 +27,4 @@ pub mod tx;
 pub use float::{float_covers, BalanceRead, GasFloat, FALLBACK_TX_GAS};
 pub use host::{FloatTxs, Host, Owner};
 pub use signer::*;
-pub use tx::{checksum_address, create_address, eoa_of_pubkey, keccak256, Tx};
+pub use tx::{checksum_address, create_address, create_gas_floor, eoa_of_pubkey, keccak256, Tx};

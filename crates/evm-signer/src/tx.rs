@@ -141,6 +141,23 @@ impl Tx {
     }
 }
 
+/// The gas a CREATE carrying `init_code` uses before the init code runs,
+/// which is the least a valid one may be given: 21,000, 32,000 for the
+/// creation, 16 per nonzero byte and 4 per zero byte of the init code
+/// (EIP-2028), and 2 per 32-byte word of it (EIP-3860); or, if more, the
+/// floor a transaction's data costs since Prague (EIP-7623), 21,000 and 10
+/// per token, a zero byte one token and a nonzero byte four. A chain
+/// without EIP-7623 takes a little less for a large init code; the floor
+/// holds there too.
+pub fn create_gas_floor(init_code: &[u8]) -> u64 {
+    let len = init_code.len() as u64;
+    let zeros = init_code.iter().filter(|&&b| b == 0).count() as u64;
+    let nonzeros = len - zeros;
+    let intrinsic = 53_000 + 16 * nonzeros + 4 * zeros + 2 * len.div_ceil(32);
+    let floor = 21_000 + 10 * (zeros + 4 * nonzeros);
+    intrinsic.max(floor)
+}
+
 /// The address a CREATE from `sender` at `nonce` deploys to:
 /// keccak256(rlp([sender, nonce]))[12..]. Deterministic, so we can report the
 /// contract address without waiting for the receipt.
@@ -310,6 +327,23 @@ mod tests {
         // The signed body must extend the unsigned field list: same fields,
         // three more items, strictly longer.
         assert!(raw.len() > rlp::list(&tx.payload()).len() + 2);
+    }
+
+    #[test]
+    fn a_creates_gas_floor_is_its_intrinsic_gas_or_eip_7623s() {
+        assert_eq!(create_gas_floor(&[]), 53_000);
+        assert_eq!(create_gas_floor(&[0x60]), 53_000 + 16 + 2);
+        assert_eq!(create_gas_floor(&[0; 33]), 53_000 + 4 * 33 + 2 * 2);
+        assert_eq!(create_gas_floor(&[0x60; 1_000]), 69_064);
+        // Past about 1,340 nonzero bytes EIP-7623's floor is the larger.
+        assert_eq!(create_gas_floor(&[0x60; 1_300]), 53_000 + 16 * 1_300 + 2 * 41);
+        assert_eq!(create_gas_floor(&[0x60; 1_400]), 21_000 + 40 * 1_400);
+        // Zero bytes, at 4 against 10, past about 5,390.
+        assert_eq!(create_gas_floor(&[0; 1_000]), 53_000 + 4 * 1_000 + 2 * 32);
+        assert_eq!(create_gas_floor(&[0; 10_000]), 21_000 + 10 * 10_000);
+        assert_eq!(create_gas_floor(&[0x60; 49_152]), 1_987_080);
+        // The largest is within what a deploy may be given (MAX_DEPLOY_GAS).
+        assert!(create_gas_floor(&[0xff; 49_152]) < 10_000_000);
     }
 
     #[test]

@@ -24,7 +24,7 @@ use crate::host::{get_json, set_json, try_get_json, Host, Owner};
 use crate::rpc_common::{
     all_but_one, HttpHeader, HttpOutcallError, JsonRpcError, RejectionCode, RpcConfig, SIGN_CYCLES,
 };
-use crate::tx::{checksum_address, create_address, eoa_of_pubkey, keccak256, parse_address, recover_parity, Tx};
+use crate::tx::{checksum_address, create_address, create_gas_floor, eoa_of_pubkey, keccak256, parse_address, recover_parity, Tx};
 use candid::{CandidType, Principal};
 use ic_custody::gas::{GasPayer, SignedTx};
 use ic_dev_kit_rs::intercanister;
@@ -369,6 +369,19 @@ struct TransactionReceipt {
     gas_used: u128,
     #[serde(rename = "cumulativeGasUsed")]
     cumulative_gas_used: u128,
+}
+
+/// The fields of the RPC canister's `Block` that a settlement without a
+/// receipt reads (`settle_without_logs`); candid passes over the rest.
+/// `transactions` is the block's transaction hashes, in order.
+#[derive(CandidType, Deserialize, Debug, Clone, PartialEq)]
+struct Block {
+    number: u128,
+    #[serde(rename = "baseFeePerGas")]
+    base_fee_per_gas: Option<u128>,
+    #[serde(rename = "gasUsed")]
+    gas_used: u128,
+    transactions: Vec<String>,
 }
 
 #[derive(CandidType, Deserialize, Debug, Clone, PartialEq)]
@@ -957,6 +970,7 @@ impl Signer {
     /// while a provider may hold the transaction, settled by its receipt, and
     /// given back whole when no provider can. `None` is ic-git's own
     /// transaction, paid by the EOA's float alone.
+    #[allow(clippy::too_many_arguments)]
     async fn send_tx(
         &self,
         cfg: &EvmConfig,
@@ -1136,6 +1150,9 @@ impl Signer {
     /// answer yet, is not taken for one dropped. Its nonce is the hold's own
     /// (`SignedTx`): the nonce store lags what was signed after
     /// `evm_reset_nonce`, or an upgrade that dropped a broadcast's reply.
+    /// One whose receipt no read brings back, once its nonce is finalized,
+    /// is settled from its transaction and its block
+    /// (`settle_without_logs`).
     async fn recheck_stale_holds(
         &self,
         cfg: &EvmConfig,
@@ -1146,12 +1163,12 @@ impl Signer {
         meter: &Meter,
     ) {
         let before = self.host.now_ns().saturating_sub(STALE_HOLD_NS);
-        let stale: Vec<(String, u64, u64)> = self.gas.stale_holds(ledger, who, before)
+        let stale: Vec<(String, SignedTx, u64)> = self.gas.stale_holds(ledger, who, before)
             .into_iter()
             .filter(|h| others || h.who == *who)
             .filter_map(|h| {
                 let s = h.signed?;
-                (s.chain_id == cfg.chain_id && s.from == from).then_some((h.tx_hash?, s.nonce, h.id))
+                (s.chain_id == cfg.chain_id && s.from == from).then_some((h.tx_hash?, s, h.id))
             })
             .take(STALE_RECHECKS)
             .collect();
@@ -1164,11 +1181,17 @@ impl Signer {
         )
         .await;
         let Ok(used) = used else { return };
-        for ((_, nonce, id), found) in stale.into_iter().zip(receipts) {
-            if matches!(found, Ok(None)) && used > nonce {
-                self.gas.release(id);
+        let mut unread = Vec::new();
+        for ((tx, signed, id), found) in stale.into_iter().zip(receipts) {
+            match found {
+                Ok(None) if used > signed.nonce => self.gas.release(id),
+                Err(_) if used > signed.nonce => unread.push((tx, signed)),
+                _ => {}
             }
         }
+        // What fails here is tried again at the next recheck; nothing is
+        // settled on a read that did not check out.
+        futures::future::join_all(unread.iter().map(|(tx, signed)| self.settle_without_logs(cfg, tx, signed, meter))).await;
     }
 
     /// Everything before the broadcast: nonce, fees, the payer's reservation,
@@ -1571,6 +1594,27 @@ pub const MAX_DEPLOY_GAS: u64 = 10_000_000;
 /// may be live.
 pub const MAX_INITCODE: usize = 49_152;
 
+/// Can `gas_limit` pay for what a CREATE of `bytecode` uses before its
+/// init code runs (`create_gas_floor`)? Under it the transaction is
+/// invalid: every provider refuses it, or, on a provider fault, its
+/// outcome is unknown and its nonce is reserved for a transaction no
+/// provider holds, a gap every later send from the EOA queues behind.
+/// Checked here, where the init code is known; `deploy_target` holds a
+/// config only to the 53k any CREATE needs. A limit over this floor and
+/// under what the constructor and the code it keeps need is a valid
+/// transaction that runs out of gas: mined, charged, its nonce used.
+fn check_create_gas(bytecode: &[u8], gas_limit: u64) -> Result<(), String> {
+    let need = create_gas_floor(bytecode);
+    if gas_limit < need {
+        return Err(format!(
+            "the gas_limit {gas_limit} is under the {need} a CREATE of these {} bytes of init code uses before it runs \
+             (EIP-2028, EIP-3860, EIP-7623): the chain would refuse it, so nothing was signed or sent",
+            bytecode.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Is this init code a CREATE could carry?
 fn check_initcode(bytecode: &[u8]) -> Result<(), String> {
     if bytecode.is_empty() {
@@ -1589,7 +1633,8 @@ impl Signer {
     /// The canister-level preconditions for a CREATE deploy: a chain config, and a
     /// gas limit that could pay for one (21k intrinsic + 32k for the CREATE) and
     /// is not above `MAX_DEPLOY_GAS`. Until 2026-11 there was a floor and no
-    /// ceiling.
+    /// ceiling. What the init code itself needs is checked once it is known
+    /// (`check_create_gas`).
     ///
     /// One definition, used from three places on purpose -- `deploy_bytecode`
     /// needs the config, while `require_deploy_target` lets `configs::set_evm`
@@ -1630,6 +1675,7 @@ impl Signer {
     ) -> Result<TxOutcome, SendError> {
         let cfg = self.deploy_target(gas_limit).map_err(SendError::before)?;
         check_initcode(&bytecode).map_err(SendError::before)?;
+        check_create_gas(&bytecode, gas_limit).map_err(SendError::before)?;
         // Hashed here rather than taken from the caller: the log has to record what
         // this canister actually broadcast, a property that must survive the caller
         // becoming a separate canister.
@@ -1816,6 +1862,246 @@ impl Signer {
     /// site bundle only to discover there is nowhere to write the result.
     pub fn require_publish_target(&self) -> Result<(), String> {
         self.publish_target().map(|_| ())
+    }
+}
+
+// --- a receipt too large to read ----------------------------------------------
+
+/// The most a provider's eth_getTransactionByHash reply may be: the hex of
+/// the largest init code a CREATE carries, and room for the other fields.
+const TX_REPLY_BYTES: u64 = 2 * MAX_INITCODE as u64 + 8_192;
+/// Cycles attached to that request, which pays for the reply size it
+/// reserves; surplus refunded.
+const RAW_CYCLES: u128 = 10_000_000_000;
+
+/// One raw JSON-RPC request to one provider (the RPC canister's `request`),
+/// its reply as the provider wrote it: no consensus, so for a read whose
+/// answer is checked by other means.
+async fn rpc_raw(cfg: &EvmConfig, service: RpcService, json: String, meter: &Meter) -> Result<String, String> {
+    let rpc = rpc_principal(cfg)?;
+    meter.add(RAW_CYCLES);
+    let reply: RpcResult<String> =
+        intercanister::call_with_payment(rpc, "request", (service, json, TX_REPLY_BYTES), RAW_CYCLES).await?;
+    match reply {
+        RpcResult::Ok(text) => Ok(text),
+        RpcResult::Err(e) => Err(format!("request: {}", e.render())),
+    }
+}
+
+/// The providers `services` reaches, one at a time, for a raw request: the
+/// configured URLs, or two of the RPC canister's own for the chain.
+fn providers(cfg: &EvmConfig) -> Vec<RpcService> {
+    if !cfg.rpc_urls.is_empty() {
+        return cfg
+            .rpc_urls
+            .iter()
+            .map(|url| RpcService::Custom(RpcApi { url: url.clone(), headers: None }))
+            .collect();
+    }
+    match cfg.chain_id {
+        1 => vec![
+            RpcService::EthMainnet(EthMainnetService::PublicNode),
+            RpcService::EthMainnet(EthMainnetService::Ankr),
+        ],
+        _ => vec![
+            RpcService::EthSepolia(EthSepoliaService::PublicNode),
+            RpcService::EthSepolia(EthSepoliaService::Ankr),
+        ],
+    }
+}
+
+/// A transaction a provider says was mined, its fee fields shown to be
+/// the ones its hash signs (`verified_tx`). Where it was mined is the
+/// provider's word until its block, read under consensus, lists it there
+/// (`place`).
+#[derive(Clone, Debug, PartialEq)]
+struct MinedTx {
+    block: u128,
+    index: usize,
+    gas_limit: u64,
+    max_fee: u128,
+    tip: u128,
+}
+
+fn json_text<'a>(v: &'a serde_json::Value, field: &str) -> Result<&'a str, String> {
+    v.get(field).and_then(|x| x.as_str()).ok_or_else(|| format!("eth_getTransactionByHash: no {field}"))
+}
+
+/// A JSON-RPC quantity: 0x and at most 32 hex digits.
+fn quantity(v: &serde_json::Value, field: &str) -> Result<u128, String> {
+    let text = json_text(v, field)?;
+    let digits = text.strip_prefix("0x").filter(|d| !d.is_empty() && d.len() <= 32);
+    let digits = digits.ok_or_else(|| format!("eth_getTransactionByHash: {field} is not a quantity: {text}"))?;
+    u128::from_str_radix(digits, 16).map_err(|e| format!("eth_getTransactionByHash: {field}: {e}"))
+}
+
+/// A signature's r or s: a quantity of up to 256 bits, as 32 bytes.
+fn word(v: &serde_json::Value, field: &str) -> Result<[u8; 32], String> {
+    let text = json_text(v, field)?;
+    let digits = text.strip_prefix("0x").filter(|d| !d.is_empty() && d.len() <= 64);
+    let digits = digits.ok_or_else(|| format!("eth_getTransactionByHash: {field} is not a word: {text}"))?;
+    let bytes = hex::decode(format!("{digits:0>64}")).map_err(|e| format!("eth_getTransactionByHash: {field}: {e}"))?;
+    bytes.try_into().map_err(|_| format!("eth_getTransactionByHash: {field} is not 32 bytes"))
+}
+
+/// A provider's reply to eth_getTransactionByHash for `tx_hash`, signed as
+/// `signed`, once checked: the EIP-1559 transaction its fields make, with
+/// its signature, must hash to `tx_hash`, so no fee field is the
+/// provider's invention; and its chain and nonce must be the hold's.
+fn verified_tx(reply: &str, tx_hash: &str, signed: &SignedTx) -> Result<MinedTx, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(reply).map_err(|e| format!("eth_getTransactionByHash: the reply is not JSON: {e}"))?;
+    if let Some(e) = v.get("error") {
+        return Err(format!("eth_getTransactionByHash: {e}"));
+    }
+    let t = v
+        .get("result")
+        .filter(|r| !r.is_null())
+        .ok_or("eth_getTransactionByHash: the provider does not know the transaction")?;
+    if t.get("blockNumber").is_none_or(|b| b.is_null()) {
+        return Err("eth_getTransactionByHash: not mined, as the provider sees it".into());
+    }
+    if quantity(t, "type")? != 2 {
+        return Err("eth_getTransactionByHash: not an EIP-1559 transaction".into());
+    }
+    if t.get("accessList").and_then(|a| a.as_array()).is_some_and(|a| !a.is_empty()) {
+        return Err("eth_getTransactionByHash: it carries an access list, which no send of the signer's does".into());
+    }
+    let to = match t.get("to") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(_) => Some(parse_address(json_text(t, "to")?)?),
+    };
+    let small = |field: &str| -> Result<u64, String> {
+        u64::try_from(quantity(t, field)?).map_err(|_| format!("eth_getTransactionByHash: {field} overflows u64"))
+    };
+    let input = json_text(t, "input")?;
+    let data = hex::decode(input.strip_prefix("0x").unwrap_or(input))
+        .map_err(|e| format!("eth_getTransactionByHash: input: {e}"))?;
+    let tx = Tx {
+        chain_id: small("chainId")?,
+        nonce: small("nonce")?,
+        max_priority_fee_per_gas: quantity(t, "maxPriorityFeePerGas")?,
+        max_fee_per_gas: quantity(t, "maxFeePerGas")?,
+        gas_limit: small("gas")?,
+        to,
+        value: quantity(t, "value")?,
+        data,
+    };
+    let parity = quantity(t, "yParity").or_else(|_| quantity(t, "v"))?;
+    if parity > 1 {
+        return Err(format!("eth_getTransactionByHash: y parity {parity}"));
+    }
+    let raw = tx.raw_signed(parity as u8, &word(t, "r")?, &word(t, "s")?);
+    let hash = format!("0x{}", hex::encode(keccak256(&raw)));
+    if !hash.eq_ignore_ascii_case(tx_hash) {
+        return Err(format!("eth_getTransactionByHash: the provider's fields hash to {hash}, not {tx_hash}"));
+    }
+    if tx.chain_id != signed.chain_id || tx.nonce != signed.nonce {
+        return Err(format!(
+            "eth_getTransactionByHash: chain {} nonce {}, where the hold was signed for chain {} nonce {}",
+            tx.chain_id, tx.nonce, signed.chain_id, signed.nonce
+        ));
+    }
+    let index = usize::try_from(quantity(t, "transactionIndex")?)
+        .map_err(|_| "eth_getTransactionByHash: transactionIndex overflows".to_string())?;
+    Ok(MinedTx {
+        block: quantity(t, "blockNumber")?,
+        index,
+        gas_limit: tx.gas_limit,
+        max_fee: tx.max_fee_per_gas,
+        tip: tx.max_priority_fee_per_gas,
+    })
+}
+
+/// `tx_hash` in `block`, at the index the provider gave: the transactions
+/// either side of it, None before the first or after the last.
+fn place<'a>(block: &'a Block, mined: &MinedTx, tx_hash: &str) -> Result<(Option<&'a str>, Option<&'a str>), String> {
+    let listed = block.number == mined.block
+        && block.transactions.get(mined.index).is_some_and(|h| h.eq_ignore_ascii_case(tx_hash));
+    if !listed {
+        return Err(format!("block {} does not list {tx_hash} at index {}", mined.block, mined.index));
+    }
+    let before = mined.index.checked_sub(1).map(|i| block.transactions[i].as_str());
+    let after = block.transactions.get(mined.index + 1).map(String::as_str);
+    Ok((before, after))
+}
+
+/// The gas a transaction used: the block's running total after it less
+/// before it. Its gas limit, the most it can have used, when either is
+/// unknown or the two make no transaction of it.
+fn gas_used_from(before: Option<u128>, after: Option<u128>, gas_limit: u64) -> u128 {
+    let limit = gas_limit as u128;
+    match (before, after) {
+        (Some(b), Some(a)) => a.checked_sub(b).filter(|&g| (21_000..=limit).contains(&g)).unwrap_or(limit),
+        _ => limit,
+    }
+}
+
+/// What an EIP-1559 transaction paid per gas: its block's base fee and its
+/// tip, never above its fee cap.
+fn effective_price(max_fee: u128, tip: u128, base_fee: Option<u128>) -> u128 {
+    base_fee.map_or(max_fee, |b| max_fee.min(b.saturating_add(tip)))
+}
+
+impl Signer {
+    /// Settle the hold of `tx_hash`, signed as `signed`, for a transaction
+    /// whose receipt no read brings back: its logs are more than a
+    /// provider's reply may hold, which a deploy can arrange. Until 2026-12
+    /// only the operators settled such a hold (`gas_settle_hold`), and
+    /// until they did it held the payer's balance (audit 2026-12-05).
+    ///
+    /// The transaction carries no logs: it is asked of one provider at a
+    /// time (eth_getTransactionByHash, raw), and believed once its fields
+    /// hash to `tx_hash` (`verified_tx`). The block it names is read under
+    /// consensus and must list it there (`place`). The gas it used is the
+    /// block's running total after it less before it, read off the receipts
+    /// either side (the block's total, after the last; 0, before the
+    /// first), and the price its block's base fee and its tip. A
+    /// neighbour's receipt unread too leaves its gas limit, the most it can
+    /// have used, at that price. The charge is never more than the hold.
+    async fn settle_without_logs(&self, cfg: &EvmConfig, tx_hash: &str, signed: &SignedTx, meter: &Meter) -> Result<(), String> {
+        let json = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionByHash","params":["{tx_hash}"]}}"#);
+        let mut mined = Err("no provider to ask".to_string());
+        for service in providers(cfg).into_iter().take(3) {
+            mined = match rpc_raw(cfg, service, json.clone(), meter).await {
+                Ok(reply) => verified_tx(&reply, tx_hash, signed),
+                Err(e) => Err(e),
+            };
+            if mined.is_ok() {
+                break;
+            }
+        }
+        let mined = mined?;
+        let block: Block =
+            rpc_read(cfg, "eth_getBlockByNumber", BlockTag::Number(mined.block), "eth_getBlockByNumber", meter).await?;
+        let (before, after) = place(&block, &mined, tx_hash)?;
+        let read = |hash: &str| {
+            rpc_read::<String, Option<TransactionReceipt>>(
+                cfg,
+                "eth_getTransactionReceipt",
+                hash.to_string(),
+                "eth_getTransactionReceipt",
+                meter,
+            )
+        };
+        let (before, after) = futures::future::join(
+            async {
+                match before {
+                    None => Some(0),
+                    Some(h) => read(h).await.ok().flatten().map(|r| r.cumulative_gas_used),
+                }
+            },
+            async {
+                match after {
+                    None => Some(block.gas_used),
+                    Some(h) => read(h).await.ok().flatten().and_then(|r| r.cumulative_gas_used.checked_sub(r.gas_used)),
+                }
+            },
+        )
+        .await;
+        let gas_used = gas_used_from(before, after, mined.gas_limit);
+        let price = effective_price(mined.max_fee, mined.tip, block.base_fee_per_gas);
+        self.gas.settle(tx_hash, gas_used, price).map(|_| ()).ok_or_else(|| format!("no open gas hold names {tx_hash}"))
     }
 }
 
@@ -2163,6 +2449,244 @@ mod tests {
         assert_eq!(e.refundable(50), 50, "nothing was spent");
         assert_eq!(S.next_nonce(), None, "no nonce is reserved");
         assert_eq!(S.history_of("big").len(), logged, "and nothing is logged as possibly live");
+    }
+
+    /// A CREATE whose gas limit is under what it uses before its init code
+    /// runs is invalid: every provider refuses it, or, on a provider fault,
+    /// the outcome is unknown and its nonce is reserved for a transaction no
+    /// provider holds, a gap every later send queues behind. The 53k floor
+    /// a config is held to covers no init code at all, so the limit is held
+    /// to what this init code needs, and one under it is refused before
+    /// anything is read, signed or sent (audit 2026-12-05, a low).
+    #[test]
+    fn a_create_under_the_gas_its_init_code_needs_is_refused_before_it_is_signed() {
+        S.set_config("aaaaa-aa".into(), "k".into(), 11155111, vec![]).unwrap();
+        // 1,000 bytes of PUSH1: 53,000 + 16 per byte + 2 per word = 69,064.
+        let code = vec![0x60; 1_000];
+        let e = futures::executor::block_on(S.deploy_bytecode("tight".into(), code.clone(), 69_063, "c".into(), None)).unwrap_err();
+        assert!(e.message.contains("69063") && e.message.contains("69064"), "{}", e.message);
+        assert!(!e.maybe_sent && e.tx.is_none());
+        assert_eq!(e.refundable(50), 50, "nothing was spent");
+        assert_eq!(S.next_nonce(), None, "no nonce is reserved");
+        assert!(S.history_of("tight").is_empty(), "and nothing is logged as possibly live");
+        // EIP-7623's floor is what a large one needs: 21,000 + 40 per
+        // nonzero byte is more than 53,000 + 16 per byte past about 1,340.
+        let big = vec![0x60; MAX_INITCODE];
+        let e = futures::executor::block_on(S.deploy_bytecode("big".into(), big, 1_000_000, "c".into(), None)).unwrap_err();
+        assert!(e.message.contains("1987080"), "{}", e.message);
+        assert!(!e.maybe_sent && S.next_nonce().is_none());
+    }
+
+    /// A transaction of the EOA's, and what a provider's
+    /// eth_getTransactionByHash says of it once it is mined at `block`,
+    /// `index`: (its hash, the reply).
+    fn mined_reply(tx: &Tx, block: u128, index: u128) -> (String, serde_json::Value) {
+        use k256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
+        let sk = SigningKey::from_slice(&[0x42u8; 32]).unwrap();
+        let pk = sk.verifying_key().to_encoded_point(true);
+        let sighash = tx.signature_hash();
+        let sig: Signature = sk.sign_prehash(&sighash).unwrap();
+        let (parity, r, s) = crate::tx::recover_parity(pk.as_bytes(), &sighash, &sig.to_bytes().into()).unwrap();
+        let hash = format!("0x{}", hex::encode(keccak256(&tx.raw_signed(parity, &r, &s))));
+        let q = |v: u128| format!("0x{v:x}");
+        // As a provider writes them: quantities without leading zeros.
+        let w = |b: &[u8; 32]| format!("0x{}", hex::encode(b).trim_start_matches('0'));
+        let reply = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {
+            "blockHash": format!("0x{}", "ab".repeat(32)),
+            "blockNumber": q(block),
+            "from": "0x3f17f1962b36e491b30a40b2405849e597ba5fb5",
+            "gas": q(tx.gas_limit as u128),
+            "gasPrice": q(tx.max_fee_per_gas),
+            "maxFeePerGas": q(tx.max_fee_per_gas),
+            "maxPriorityFeePerGas": q(tx.max_priority_fee_per_gas),
+            "hash": hash,
+            "input": format!("0x{}", hex::encode(&tx.data)),
+            "nonce": q(tx.nonce as u128),
+            "to": tx.to.map(|a| format!("0x{}", hex::encode(a))),
+            "transactionIndex": q(index),
+            "value": q(tx.value),
+            "type": "0x2",
+            "accessList": [],
+            "chainId": q(tx.chain_id as u128),
+            "v": q(parity as u128),
+            "yParity": q(parity as u128),
+            "r": w(&r),
+            "s": w(&s),
+        }});
+        (hash, reply)
+    }
+
+    fn a_deploy(nonce: u64) -> Tx {
+        Tx {
+            chain_id: 11155111,
+            nonce,
+            max_priority_fee_per_gas: 2_000_000_000,
+            max_fee_per_gas: 30_000_000_000,
+            gas_limit: 3_000_000,
+            to: None,
+            value: 0,
+            data: vec![0x60; 300],
+        }
+    }
+
+    /// A receipt whose logs are more than a provider's reply may hold, which
+    /// a deploy can arrange, is read by no eth_getTransactionReceipt. Its
+    /// hold settles from the transaction instead, which carries no logs:
+    /// asked of one provider, so believed only once its fields hash to the
+    /// hold's transaction, the price it paid made of those fields and its
+    /// block's base fee (audit 2026-12-05).
+    #[test]
+    fn a_transaction_a_provider_gives_is_believed_only_if_it_hashes_to_the_hold() {
+        let signed = SignedTx { chain_id: 11155111, from: "0x3f17".into(), nonce: 9 };
+        let (hash, reply) = mined_reply(&a_deploy(9), 7_000_123, 4);
+        let mined = verified_tx(&reply.to_string(), &hash, &signed).unwrap();
+        assert_eq!(
+            mined,
+            MinedTx { block: 7_000_123, index: 4, gas_limit: 3_000_000, max_fee: 30_000_000_000, tip: 2_000_000_000 }
+        );
+        assert_eq!(verified_tx(&reply.to_string(), &hash.to_ascii_uppercase().replace("0X", "0x"), &signed), Ok(mined));
+
+        let with = |field: &str, value: serde_json::Value| {
+            let mut r = reply.clone();
+            r["result"][field] = value;
+            verified_tx(&r.to_string(), &hash, &signed)
+        };
+        let e = with("maxFeePerGas", "0x1".into()).unwrap_err();
+        assert!(e.contains("hash to"), "a fee field the signature does not sign: {e}");
+        assert!(with("gas", "0x5208".into()).unwrap_err().contains("hash to"));
+        assert!(with("input", "0x6060".into()).unwrap_err().contains("hash to"));
+        assert!(with("accessList", serde_json::json!([{"address": "0x00", "storageKeys": []}])).is_err());
+        assert!(with("type", "0x0".into()).is_err());
+        assert!(with("blockNumber", serde_json::Value::Null).unwrap_err().contains("not mined"));
+        // Where it was mined is not signed: the block read checks it.
+        assert_eq!(with("transactionIndex", "0x5".into()).unwrap().index, 5);
+
+        let mut unknown = reply.clone();
+        unknown["result"] = serde_json::Value::Null;
+        assert!(verified_tx(&unknown.to_string(), &hash, &signed).unwrap_err().contains("does not know"));
+        let refused = serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32005, "message": "limit"}});
+        assert!(verified_tx(&refused.to_string(), &hash, &signed).is_err());
+        assert!(verified_tx("<html>", &hash, &signed).is_err());
+        let other = SignedTx { nonce: 10, ..signed.clone() };
+        assert!(verified_tx(&reply.to_string(), &hash, &other).unwrap_err().contains("nonce"));
+        let (another, _) = mined_reply(&a_deploy(10), 7_000_123, 4);
+        assert!(verified_tx(&reply.to_string(), &another, &signed).unwrap_err().contains("hash to"));
+    }
+
+    /// The block a provider named, read under consensus, must list the
+    /// transaction where it said; the gas it used is the block's running
+    /// total after it less before it.
+    #[test]
+    fn the_gas_a_transaction_used_is_read_off_its_block_and_neighbours() {
+        let mined = MinedTx { block: 50, index: 1, gas_limit: 3_000_000, max_fee: 30, tip: 2 };
+        let block = Block {
+            number: 50,
+            base_fee_per_gas: Some(10),
+            gas_used: 900_000,
+            transactions: vec!["0xa".into(), "0xB".into(), "0xc".into()],
+        };
+        assert_eq!(place(&block, &mined, "0xb"), Ok((Some("0xa"), Some("0xc"))));
+        let first = MinedTx { index: 0, ..mined.clone() };
+        assert_eq!(place(&block, &first, "0xa"), Ok((None, Some("0xB"))));
+        let last = MinedTx { index: 2, ..mined.clone() };
+        assert_eq!(place(&block, &last, "0xc"), Ok((Some("0xB"), None)));
+        assert!(place(&block, &mined, "0xc").unwrap_err().contains("does not list"));
+        assert!(place(&block, &MinedTx { index: 3, ..mined.clone() }, "0xb").is_err());
+        assert!(place(&Block { number: 51, ..block.clone() }, &mined, "0xb").is_err());
+
+        assert_eq!(gas_used_from(Some(100_000), Some(160_000), 3_000_000), 60_000);
+        assert_eq!(gas_used_from(Some(0), Some(53_000), 3_000_000), 53_000);
+        assert_eq!(gas_used_from(None, Some(160_000), 3_000_000), 3_000_000, "a neighbour unread: the most it can have used");
+        assert_eq!(gas_used_from(Some(100_000), None, 3_000_000), 3_000_000);
+        assert_eq!(gas_used_from(Some(160_000), Some(100_000), 3_000_000), 3_000_000, "totals that make no sense");
+        assert_eq!(gas_used_from(Some(0), Some(5_000_000), 3_000_000), 3_000_000, "nor more than its limit");
+        assert_eq!(gas_used_from(Some(0), Some(20_999), 3_000_000), 3_000_000, "nor less than any transaction uses");
+
+        assert_eq!(effective_price(30, 2, Some(10)), 12);
+        assert_eq!(effective_price(30, 2, Some(29)), 30, "never above its cap");
+        assert_eq!(effective_price(30, 2, None), 30);
+    }
+
+    /// The RPC canister replies with its whole `Block` record (evm_rpc.did);
+    /// the mirror reads four of its fields, and candid passes over the rest.
+    #[test]
+    fn the_rpc_canisters_block_decodes_into_what_a_settlement_reads() {
+        #[allow(non_snake_case)]
+        #[derive(CandidType)]
+        struct FullBlock {
+            miner: String,
+            totalDifficulty: Option<candid::Nat>,
+            receiptsRoot: String,
+            stateRoot: String,
+            hash: String,
+            difficulty: Option<candid::Nat>,
+            size: candid::Nat,
+            uncles: Vec<String>,
+            baseFeePerGas: Option<candid::Nat>,
+            extraData: String,
+            transactionsRoot: Option<String>,
+            sha3Uncles: String,
+            nonce: candid::Nat,
+            number: candid::Nat,
+            timestamp: candid::Nat,
+            transactions: Vec<String>,
+            gasLimit: candid::Nat,
+            logsBloom: String,
+            parentHash: String,
+            gasUsed: candid::Nat,
+            mixHash: String,
+        }
+        let n = |v: u64| candid::Nat::from(v);
+        let full = FullBlock {
+            miner: "0x00".into(),
+            totalDifficulty: None,
+            receiptsRoot: "0x01".into(),
+            stateRoot: "0x02".into(),
+            hash: "0x03".into(),
+            difficulty: Some(n(0)),
+            size: n(1_234),
+            uncles: vec![],
+            baseFeePerGas: Some(n(7)),
+            extraData: "0x".into(),
+            transactionsRoot: Some("0x04".into()),
+            sha3Uncles: "0x05".into(),
+            nonce: n(0),
+            number: n(50),
+            timestamp: n(1_700_000_000),
+            transactions: vec!["0xa".into(), "0xb".into()],
+            gasLimit: n(30_000_000),
+            logsBloom: "0x06".into(),
+            parentHash: "0x07".into(),
+            gasUsed: n(900_000),
+            mixHash: "0x08".into(),
+        };
+        let reply: MultiResult<FullBlock> = MultiResult::Consistent(RpcResult::Ok(full));
+        let bytes = candid::encode_one(reply).unwrap();
+        let read: MultiResult<Block> = candid::decode_one(&bytes).unwrap();
+        assert_eq!(
+            read.into_result("eth_getBlockByNumber").unwrap(),
+            Block { number: 50, base_fee_per_gas: Some(7), gas_used: 900_000, transactions: vec!["0xa".into(), "0xb".into()] }
+        );
+        // And `request` answers variant { Ok : text; Err : RpcError }.
+        let text: RpcResult<String> = candid::decode_one(&candid::encode_one(RpcResult::<String>::Ok("{}".into())).unwrap()).unwrap();
+        assert!(matches!(text, RpcResult::Ok(t) if t == "{}"));
+    }
+
+    /// Settled so, a hold is charged what the transaction cost, with the
+    /// rest given back, and only once.
+    #[test]
+    fn a_hold_settled_without_its_receipt_is_charged_what_it_used() {
+        let who = Principal::from_slice(&[9; 29]);
+        BOOK.credit(&ledger(), &who, 100_000_000_000_000_000);
+        let h = BOOK.reserve(&who, ledger(), 3_000_000, 30_000_000_000, 0).unwrap();
+        let signed = SignedTx { chain_id: 11155111, from: "0x3f17".into(), nonce: 9 };
+        BOOK.attach(h.id, "0xfeed", signed);
+        let (gas, price) = (gas_used_from(Some(100_000), Some(1_600_000), 3_000_000), effective_price(30_000_000_000, 2_000_000_000, Some(8_000_000_000)));
+        let c = S.gas.settle("0xfeed", gas, price).unwrap();
+        assert_eq!((c.gas_used, c.effective_gas_price, c.cost), (1_500_000, 10_000_000_000, 15_000_000_000_000_000));
+        let a = BOOK.account(&ledger(), &who);
+        assert_eq!((a.reserved, a.available), (0, 100_000_000_000_000_000 - c.cost));
+        assert!(S.gas.settle("0xfeed", gas, price).is_none(), "once");
     }
 
     /// Which broadcast failures leave the transaction possibly held by a

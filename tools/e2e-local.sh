@@ -1487,6 +1487,14 @@ expect "the module is staged in chunks, hash matching" "$(flat "$(stage "$OP" "$
 # target keeps its record and tries it again (own_records).
 expect "the target is given a chain whose RPC canister answers nothing" "$(call "$OP" ruled evm_set_config "(\"$GOV\", \"dfx_test_key\", 11155111 : nat64, vec {})")" 'Ok'
 expect "  ...and a registry" "$(call "$OP" ruled evm_set_registry '("0x00000000000000000000000000000000000000aa")')" 'Ok'
+# A CREATE whose gas limit is under what its init code uses before it runs
+# is invalid on the chain: it is refused before any outcall, so no nonce is
+# reserved and nothing is logged as possibly live. 1,000 bytes of PUSH1
+# need 69,064.
+INIT=$(printf '60%.0s' $(seq 1000))
+expect "a deploy under the gas its init code needs is refused before it is signed" "$(call "$OP" ruled evm_deploy "(\"$INIT\", 69063 : nat64)")" 'under the 69064 a CREATE'
+expect "  ...with no nonce reserved" "$(call "$OP" ruled evm_next_nonce --query)" '^\(null\)$'
+expect "  ...and nothing logged" "$(call "$OP" ruled evm_deploy_history '(null)' --query)" 'vec \{\}'
 OUT=$(flat "$(gov "$OP" vote "($U1 : nat64, variant { Approve }, null)")")
 expect "1 of 1 approves: executed in the same call" "$OUT" "reached = true.*Ok = \"upgraded $R to $GZ_SHA"
 expect "  ...the target asked the new code to publish its record, which failed and is kept" "$OUT" 'record not published: .*tried again in 60 s until it lands'
