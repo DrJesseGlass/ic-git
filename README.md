@@ -61,9 +61,12 @@ crates/common/, crates/types/, crates/compiler/
                         shared storage helpers, the wire types and proof
                         checker, the .wat/.lang compiler
 crates/custody/         ic-custody: the ICRC, cycles ledger and CMC
-                        interfaces, and the journal that settles a ledger
-                        transfer exactly once (gas and ICP deposits); no
-                        ic-git types, meant to be published on its own
+                        interfaces, the journal that settles a ledger
+                        transfer exactly once (gas and ICP deposits), and
+                        the gas balances with the holds a transaction takes
+                        on them (GasPayer, the seam the EVM signer charges
+                        through); no ic-git types, meant to be published on
+                        its own
 canisters/governor/     the governor: ic-git's only controller once handed
                         over; changes its code only by K-of-N vote
                         (docs/GOVERNOR.md; tools/governor.sh drives it)

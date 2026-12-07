@@ -481,7 +481,8 @@ not use:
   providers disagreeing, the call to the RPC canister failing): the full
   charge stays, and so does the hold on the gas balance, until a receipt
   settles it or the operators release it (`gas_release_hold`) for a
-  transaction that never landed. A hold still open after its receipt
+  transaction that never landed, or settle it (`gas_settle_hold`) for
+  one that landed with a receipt too large to read. A hold still open after its receipt
   polls (about 28 minutes) is looked at again when it would refuse the
   owner's next send, or anyone's for the float: a receipt found then
   settles it, and one that can no longer be mined (a finalized
@@ -1500,6 +1501,11 @@ cannot put markup into the page that signs (`tools/console-escape-test.mjs`).
   under way. `gas_release_hold(id)` gives back the hold of a
   transaction that never landed; a send that finds the hold blocking
   it does so itself once a finalized transaction has used its nonce.
+  `gas_settle_hold(id, gas_used, effective_gas_price)` settles the hold
+  of one that landed but whose receipt no read brings back (its logs
+  are more than a provider's reply may hold), at what a block explorer
+  shows it cost: charged as its receipt would have charged it, never
+  more than the hold.
   `gas_resolve_failed(id, happened)` settles a transfer in
   `failed_gas_transfers` by what its ledger shows. `set_gas_ledger`
   names a gas ledger other than the chain's ck ledger (the local e2e
