@@ -65,14 +65,13 @@ const sets = (rule, header, value) => rule.action.type === 'modifyHeaders'
 const chromeRules = JSON.parse(read('extension/rules.json'));
 
 // The directive the git canister sends on every page of its /site family:
-// crates/git/src/site.rs SITE_SANDBOX. Read from there; until the
-// canister's half of H3b is on this branch, the literal it will send.
-const SANDBOX_LITERAL = 'sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads';
+// crates/git/src/site.rs SITE_SANDBOX, read from there. Not finding it is
+// a failure, not a fallback: a renamed constant would otherwise leave the
+// extensions compared with nothing.
 const SANDBOX = (() => {
-  let src = '';
-  try { src = read('crates/git/src/site.rs'); } catch (_) { src = ''; }
-  const m = /pub const SITE_SANDBOX:\s*&str\s*=\s*"([^"]*)";/.exec(src);
-  return m ? m[1] : SANDBOX_LITERAL;
+  const m = /pub const SITE_SANDBOX:\s*&str\s*=\s*"([^"]*)";/.exec(read('crates/git/src/site.rs'));
+  if (!m) throw new Error('crates/git/src/site.rs has no `pub const SITE_SANDBOX: &str = "...";` to hold the extensions to');
+  return m[1];
 })();
 const cspOf = headers => headers.filter(h => h.name.toLowerCase() === 'content-security-policy').map(h => h.value);
 
