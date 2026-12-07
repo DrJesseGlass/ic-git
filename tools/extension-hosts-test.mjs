@@ -442,6 +442,38 @@ await stepAsync('Chrome: "open anyway" opens a sandboxed page\'s calls too', asy
   assert.equal(judge([...chromeRules, ...added, { id: 1e9, priority: 1, action: { type: 'block' }, condition: { regexFilter: '^https://icp-api\\.io/', tabIds: [7] } }], 'https://icp-api.io/api/v2/canister/aaaaa-aa/call', 'xmlhttprequest', 7), 'allow');
 });
 
+await stepAsync('Chrome: "open anyway" is for the page it was given on: the tab leaving it takes the exception away', async () => {
+  // The calls rule names the tab alone (a sandboxed page names no
+  // initiator), so it would follow the tab to the next site, on either
+  // host or at a pinned domain, and pass that site's calls to canisters
+  // nobody judged, unless the tab leaving takes it away.
+  const domain = Object.keys(Verifier.DEFAULTS.domains)[0];
+  for (const away of [B, 'https://' + Verifier.DEFAULTS.canister + '.raw.icp0.io/site/a/', A + 'sub.html', 'https://example.com/', ...(domain ? ['https://' + domain + '/'] : [])]) {
+    const store = {};
+    const { w, log } = load('extension/background.js', ['allow', 'moved'], store);
+    const session = new Map();
+    const apply = () => {
+      for (const [p, a] of log.splice(0)) {
+        if (p !== 'api.declarativeNetRequest.updateSessionRules') continue;
+        for (const id of a[0].removeRuleIds || []) session.delete(id);
+        for (const r of a[0].addRules || []) session.set(r.id, r);
+      }
+    };
+    const tabBlock = { id: 1e9, priority: 1, action: { type: 'block' }, condition: { regexFilter: '^https://icp-api\\.io/', tabIds: [7] } };
+    const verdict = () => judge([...chromeRules, ...session.values(), tabBlock], 'https://icp-api.io/api/v2/canister/aaaaa-aa/call', 'xmlhttprequest', 7);
+    await w.allow(7, Verifier.DEFAULTS.git, 'a'); apply();
+    assert.equal(verdict(), 'allow', 'open anyway did not open the page\'s calls');
+    // Its own entrypoint, another query or fragment: still the page.
+    for (const url of [A + '?x=1', A + '#/r', A + 'index.html']) {
+      await w.moved(7, { url }, { url }); await new Promise(r => setTimeout(r, 0)); apply();
+      assert.equal(verdict(), 'allow', 'a move within the page took the exception at ' + url);
+    }
+    await w.moved(7, { url: away }, { url: away }); await new Promise(r => setTimeout(r, 0)); apply();
+    assert.equal(verdict(), 'block', 'the exception followed the tab to ' + away);
+    assert.deepEqual(Object.keys(store.allowed || {}), [], 'the exception is still stored after the tab left for ' + away);
+  }
+});
+
 await stepAsync('Firefox: a sandboxed page\'s calls are judged by its tab\'s page, not passed as no page\'s', async () => {
   // Firefox names a sandboxed document by its null principal, not its
   // address, as a request's document and origin.
