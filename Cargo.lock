@@ -794,7 +794,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "wasm-encoder",
+ "wasm-encoder 0.264.0",
  "wasmi",
  "wasmparser 0.263.0",
  "wat",
@@ -1476,6 +1476,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasm-encoder"
+version = "0.264.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "574848c680febb315739f766586b322da8ef271572c495ff5504c780d5de40ad"
+dependencies = [
+ "leb128fmt",
+ "wasmparser 0.264.0",
+]
+
+[[package]]
 name = "wasmi"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1540,6 +1550,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmparser"
+version = "0.264.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fef67d509e777f18cd3854c71b8ed194dec928860e306f620077d9b7c9b32224"
+dependencies = [
+ "bitflags",
+ "indexmap",
+ "semver",
+]
+
+[[package]]
 name = "wast"
 version = "263.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1549,7 +1570,7 @@ dependencies = [
  "leb128fmt",
  "memchr",
  "unicode-width",
- "wasm-encoder",
+ "wasm-encoder 0.263.0",
 ]
 
 [[package]]
