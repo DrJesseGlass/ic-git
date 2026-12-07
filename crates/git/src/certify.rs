@@ -77,7 +77,8 @@
 //! site to another (site.rs `set_domains`, with its proof) moves in one
 //! message: the holder's entries at it go and the taker's are made
 //! (`domains_taken`), so no certified state has it no site's, or still
-//! the holder's.
+//! the holder's. A holder too large for the domains it had takes a turn
+//! in the rebuild's steps after it, since it may fit the ones it keeps.
 //!
 //! Open (audit 2026-12-05; docs/TENANCY.md, "Custom domains"): the
 //! canister host's entries cover the response and not the Host, so a
@@ -275,8 +276,9 @@ struct State {
     /// The sha256 of each blob served, by oid.
     bodies: BTreeMap<Vec<u8>, [u8; 32]>,
     /// The sites a rebuild has not reached, with no entries until their
-    /// turn: (whether it has no domain, the repo), so the ones with
-    /// domains are first.
+    /// turn, and the sites a domain move sent back to it, which keep theirs
+    /// until then (`domains_taken`): (whether it has no domain, the repo),
+    /// so the ones with domains are first.
     pending: BTreeSet<(bool, String)>,
     /// The site a rebuild is part-way through.
     work: Option<Work>,
@@ -593,11 +595,30 @@ pub fn site_changed(repo: &str) {
 /// instructions, before the taker's change starts on its budget, which
 /// is the message's instruction count (`Meter::change`): what they take
 /// is taken from that budget, not added to the message.
+///
+/// A holder too large for the domains it had (`refuse`) may fit the ones
+/// it keeps, and nothing else would certify it again: its list is
+/// unchanged, so a call that names it changes nothing. It takes a turn in
+/// the rebuild's steps, among the sites that wait, keeping its one 404 at
+/// those domains, certified and served as before, until then; its turn
+/// makes its pages there if they fit now. In the steps, and not in this
+/// message, which is the taker's.
 pub fn domains_taken(repo: &str, holder: &str, lost: &[String]) {
-    STATE.with(|s| drop_hosts(&mut s.borrow_mut(), holder, lost));
+    let again = STATE.with(|s| {
+        let s = &mut *s.borrow_mut();
+        drop_hosts(s, holder, lost);
+        let again = s.domains.get(holder).is_some_and(|d| d.too_large);
+        if again {
+            s.pending.insert((false, holder.to_string()));
+        }
+        again
+    });
     site_entries(repo);
     STATE.with(|s| between(&mut s.borrow_mut()));
     publish();
+    if again {
+        arm();
+    }
 }
 
 /// Out with a site's entries at some of its domains, and their place in
@@ -2354,6 +2375,59 @@ mod tests {
         site_changed("web");
         assert!(!too_large_at_domains("web"));
         assert!(served_at_domain_as_certified("web", "web.example", "GET", "more.txt"));
+        site::set_domains("web", vec![], vec![]).unwrap();
+        site::set_domains("other", vec![], vec![]).unwrap();
+    }
+
+    /// A site too large for its two domains, one of which another site
+    /// takes with its proof, may fit the one it keeps: it is certified
+    /// again in the rebuild's steps, its 404 there certified and served
+    /// until then, and its pages there after, as a rebuild makes them.
+    /// Nothing else would: its list is unchanged, and a call naming it
+    /// again changes nothing.
+    #[test]
+    fn a_holder_too_large_for_its_domains_is_certified_again_when_one_is_taken() {
+        for repo in ["web", "other"] {
+            store::create_repo(repo).unwrap();
+            crate::mirror::ungated_for_tests(repo);
+            site(repo, format!("<h1>{repo}</h1>").as_bytes());
+            site::set_config(repo, String::new()).unwrap();
+        }
+        rebuild();
+        let names = |l: &[&str]| l.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+        // Seven pages: 28 entries at two domains, 14 at one.
+        set_domain_cap_for_tests(28);
+        site::set_domains("web", names(&["a.example", "b.example"]), names(&["a.example", "b.example"])).unwrap();
+        set_domain_cap_for_tests(20);
+        site_changed("web");
+        assert!(too_large_at_domains("web"));
+        site::set_domains("other", names(&["b.example"]), names(&["b.example"])).unwrap();
+        assert_eq!(site::get_config("web").unwrap().domains, ["a.example"]);
+        assert!(served_at_domain_as_certified("other", "b.example", "GET", "docs/a.txt"));
+        // web waits for its turn, with its 404 at a.example as before.
+        assert!(waits("web"));
+        assert!(too_large_at_domains("web"));
+        assert!(served_at_domain_as_certified("web", "a.example", "GET", "docs/a.txt"));
+        assert!(most_specific("/docs/a.txt", Some("a.example"), "GET"));
+        while step(IN_UPDATE) {}
+        assert!(!waits("web") && !too_large_at_domains("web"));
+        for sub in ["", "index.html", "docs/a.txt"] {
+            assert_eq!(site::serve_at_domain("web", sub).status_code, 200, "{sub:?}");
+            for method in METHODS {
+                assert!(served_at_domain_as_certified("web", "a.example", method, sub), "{method} {sub:?}");
+                assert!(most_specific(&domain_url(sub), Some("a.example"), method), "{method} {sub:?}");
+            }
+        }
+        let stepped = held();
+        rebuild();
+        assert_eq!(held(), stepped);
+        // A holder that fits is left as it is: no turn of its own.
+        site::set_domains("web", names(&["a.example", "c.example"]), names(&["c.example"])).unwrap_err();
+        set_domain_cap_for_tests(DOMAIN_ENTRY_CAP);
+        site::set_domains("web", names(&["a.example", "c.example"]), names(&["c.example"])).unwrap();
+        site::set_domains("other", names(&["b.example", "c.example"]), names(&["c.example"])).unwrap();
+        assert!(!waits("web"));
+        assert!(served_at_domain_as_certified("web", "a.example", "HEAD", "index.html"));
         site::set_domains("web", vec![], vec![]).unwrap();
         site::set_domains("other", vec![], vec![]).unwrap();
     }
