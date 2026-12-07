@@ -22,6 +22,7 @@
 
 use crate::object;
 use crate::store::{self, ObjectType};
+use crate::tree_walk;
 use candid::CandidType;
 use core::ops::Range;
 use ic_dev_kit_rs::http::HttpResponse;
@@ -1103,7 +1104,11 @@ impl Bundle {
 /// each blob of the bundle, and each directory holding an index.html
 /// with and without its trailing slash; in tree order, so the count is
 /// the same every time. None when the site serves nothing (no config, no
-/// commit: every path is the one miss). `Err` past `cap` of them.
+/// commit: every path is the one miss). `Err` past `cap` of them, and
+/// past the bounds of the walk (`BUNDLE_DIRS`, `tree_walk`): it runs in
+/// the message that changed the site and in the rebuild after an
+/// upgrade, and a tree that names a directory at many paths would
+/// otherwise be walked there for as long as it doubles.
 pub(crate) fn bundle(repo: &str, cap: usize) -> Result<Bundle, ()> {
     let Ok((cfg, commit)) = site_state(repo) else {
         return Ok(Bundle { commit: None, pages: Vec::new() });
@@ -1111,21 +1116,38 @@ pub(crate) fn bundle(repo: &str, cap: usize) -> Result<Bundle, ()> {
     let mut pages = Vec::new();
     match object::node_at_path_oid(&commit, &cfg.root) {
         Ok((oid, ObjectType::Blob, _)) => pages.push(Page { sub: String::new(), path: cfg.root.clone(), oid }),
-        Ok((oid, ObjectType::Tree, _)) => walk_bundle(&oid, &cfg.root, "", &mut pages, cap)?,
+        Ok((oid, ObjectType::Tree, _)) => {
+            let bounds = tree_walk::Bounds { dirs: BUNDLE_DIRS, bytes: tree_walk::TREE_BYTES };
+            let mut walker = tree_walk::Walker::new(store::get_object_stored, bounds);
+            walk_bundle(&mut walker, &oid, 0, &cfg.root, "", &mut pages, cap)?
+        }
         _ => {}
     }
     Ok(Bundle { commit: Some(commit), pages })
 }
 
+/// How many directories a walk of a bundle opens, each time it opens one:
+/// twice the certifier's cap of files (`certify::SITE_FILE_CAP`), and what
+/// a diff opens (`api::DIFF_LIMITS`). A site in more directories than
+/// that is past its cap, as one of more files is.
+pub const BUNDLE_DIRS: usize = 4_000;
+
 /// `root` is the site's root in the commit's tree, `prefix` the
-/// directory under it: a page's sub-path is from the one, its tree
-/// location from both.
-fn walk_bundle(tree: &store::Oid, root: &str, prefix: &str, out: &mut Vec<Page>, cap: usize) -> Result<(), ()> {
-    let Some((ObjectType::Tree, content)) = store::get_object_parsed(tree) else {
-        return Ok(());
-    };
-    let Ok(entries) = object::tree_entries(&content) else {
-        return Ok(());
+/// directory under it, at `depth`: a page's sub-path is from the one,
+/// its tree location from both.
+fn walk_bundle<L: Fn(&store::Oid) -> Option<store::StoredObject>>(
+    walker: &mut tree_walk::Walker<L>,
+    tree: &store::Oid,
+    depth: usize,
+    root: &str,
+    prefix: &str,
+    out: &mut Vec<Page>,
+    cap: usize,
+) -> Result<(), ()> {
+    let entries = match walker.open(tree, depth) {
+        Ok(tree_walk::Opened::Tree(entries)) => entries,
+        Ok(tree_walk::Opened::Not(_)) => return Ok(()),
+        Err(_) => return Err(()),
     };
     let located = |rel: &str| match (root.is_empty(), rel.is_empty()) {
         (true, _) => rel.to_string(),
@@ -1154,12 +1176,19 @@ fn walk_bundle(tree: &store::Oid, root: &str, prefix: &str, out: &mut Vec<Page>,
     for e in &entries {
         let Ok(name) = std::str::from_utf8(&e.name) else { continue };
         let found = seen.insert(name) && !name.is_empty() && !name.contains('/');
+        if !found || object::is_gitlink_mode(&e.mode) {
+            continue;
+        }
+        // A path no longer than a walk names: one past it is past the
+        // walk's bounds, as a directory too many is.
+        if prefix.len() + 1 + name.len() > tree_walk::MAX_PATH {
+            return Err(());
+        }
         let rel = if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") };
-        match e.mode.as_str() {
-            _ if !found => {}
-            "40000" => walk_bundle(&e.oid, root, &rel, out, cap)?,
-            m if object::is_gitlink_mode(m) => {}
-            _ => out.push(Page { path: located(&rel), oid: e.oid, sub: rel }),
+        if e.mode == "40000" {
+            walk_bundle(walker, &e.oid, depth + 1, root, &rel, out, cap)?;
+        } else {
+            out.push(Page { path: located(&rel), oid: e.oid, sub: rel });
         }
         if out.len() > cap {
             return Err(());
@@ -1768,6 +1797,89 @@ mod tests {
         // Past the cap: no bundle.
         assert!(super::bundle("walked", 15).is_err());
         assert!(super::bundle("walked", 16).is_ok());
+    }
+
+    /// A pushed tree can name one directory at many paths, and nest: k+1
+    /// trees, each naming the one below twice, are 2^k directories to a
+    /// walk that follows paths, with no page in any of them, so no cap on
+    /// pages stops it. Nor does depth alone, or width alone: one tree of
+    /// tens of thousands of entries named at a hundred paths is a hundred
+    /// reads of it. The walk keeps to its bounds (`tree_walk`) and the
+    /// site is past them, as a site past the cap is, in every case; a
+    /// site within them is walked as before.
+    #[test]
+    fn a_tree_past_the_walk_bounds_is_no_bundle() {
+        fn tree(entries: &[(&str, String, store::Oid)]) -> store::Oid {
+            let mut t = Vec::new();
+            for (mode, name, oid) in entries {
+                t.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+                t.extend_from_slice(oid.as_slice());
+            }
+            store::put_object(ObjectType::Tree, &t)
+        }
+        fn served_at(repo: &str, root: store::Oid) {
+            let c = format!("tree {}\nauthor a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\n\nmsg\n", store::oid_hex(&root));
+            let c = store::put_object(ObjectType::Commit, c.as_bytes());
+            store::create_repo(repo).unwrap();
+            crate::mirror::ungated_for_tests(repo);
+            store::set_ref(repo, &store::head_target(repo).unwrap(), c).unwrap();
+            set_config(repo, String::new()).unwrap();
+        }
+        let page = store::put_object(ObjectType::Blob, b"<h1>hi</h1>");
+
+        // Doubling: 2^18 directories from 19 trees.
+        let mut doubled = store::put_object(ObjectType::Tree, b"");
+        for _ in 0..18 {
+            doubled = tree(&[("40000", "a".into(), doubled), ("40000", "b".into(), doubled)]);
+        }
+        served_at("doubled", tree(&[("100644", "index.html".into(), page), ("40000", "d".into(), doubled)]));
+        assert!(bundle("doubled", 100).is_err());
+
+        // Deep: a page under more directories than a walk descends.
+        let mut deep = tree(&[("100644", "index.html".into(), page)]);
+        for _ in 0..crate::tree_walk::MAX_DEPTH + 1 {
+            deep = tree(&[("40000", "d".into(), deep)]);
+        }
+        served_at("deep", deep);
+        assert!(bundle("deep", 100).is_err());
+
+        // Wide: a tree of submodule entries (no pages, nothing to walk
+        // into) at a hundred paths.
+        let gitlink = store::parse_oid(&"07".repeat(20)).unwrap();
+        let wide: Vec<_> = (0..40_000).map(|i| ("160000", format!("m{i:05}"), gitlink)).collect();
+        let wide = tree(&wide);
+        let named: Vec<_> = (0..100).map(|i| ("40000", format!("w{i:03}"), wide)).collect();
+        served_at("wide", tree(&named));
+        assert!(bundle("wide", 100).is_err());
+
+        // Long: a path past the longest a walk names, from a few long
+        // names (each copied into every path under it).
+        let long_path = |levels: usize| {
+            let mut t = tree(&[("100644", "index.html".into(), page)]);
+            for i in 0..levels {
+                t = tree(&[("40000", format!("{i}").repeat(1000), t)]);
+            }
+            t
+        };
+        served_at("long", long_path(5));
+        assert!(bundle("long", 100).is_err());
+        served_at("longest", long_path(4));
+        assert_eq!(bundle("longest", 100).unwrap().pages.len(), 3);
+
+        // Within the bounds, the same shapes are walked: a page at the
+        // deepest a walk descends to, and the doubling a few times.
+        let mut deepest = tree(&[("100644", "index.html".into(), page)]);
+        for _ in 0..crate::tree_walk::MAX_DEPTH {
+            deepest = tree(&[("40000", "d".into(), deepest)]);
+        }
+        served_at("deepest", deepest);
+        assert_eq!(bundle("deepest", 100).unwrap().pages.len(), 3);
+        let mut few = tree(&[("100644", "x.js".into(), page)]);
+        for _ in 0..4 {
+            few = tree(&[("40000", "a".into(), few), ("40000", "b".into(), few)]);
+        }
+        served_at("few", few);
+        assert_eq!(bundle("few", 100).unwrap().pages.len(), 16);
     }
 
     /// A site's own domains: named as looked up, held by one repo at a

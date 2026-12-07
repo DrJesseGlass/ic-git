@@ -1161,6 +1161,21 @@ config changes, while it waits is certified in that message. The git
 canister's public query `sites_to_certify` says how many wait: 0 once
 the tree is whole, and it is worth reading after an upgrade.
 
+Finding a site's pages is a walk of its tree, and a pushed tree can
+name one directory at many paths: forty small trees, each naming the
+one below twice, are a trillion directories to a walk that follows
+paths, with no file in any of them. So the walk is bounded by what it
+opens, not only by the pages it finds (crates/git/src/tree_walk.rs, the
+same bounds the API's diff keeps to): 4,000 directories opened (one at
+two paths counts twice), 8 MiB of tree read, 128 deep, and paths of
+4,096 bytes. A
+site past any of them is declared uncertified as a whole, as a site
+past the cap of files is; its pages are still served, and checked by
+hash by the verifying clients as ever. Before 2026-12 the walk had no
+such bound, and a site whose tree doubled took every upgrade's rebuild
+past its message's instructions: the upgrade trapped, and so would
+every later one, until a module with the bound.
+
 The domain form was first served by the real gateways on 2026-11-18, at
 `evm-test.jesse.glass` for the `evm-demo` repo (v0.3.15): registered 45
 seconds after the request, and reachable a few minutes later. Each of
