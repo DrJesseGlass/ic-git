@@ -33,7 +33,9 @@ pub mod peer;
 pub mod provenance;
 pub mod records;
 pub mod refill;
-pub mod rpc_common;
+// The wire shapes the EVM and SOL RPC canisters share (sol.rs reads them
+// here), from the EVM signer's crate.
+pub use ic_evm_signer::rpc_common;
 pub mod sol;
 pub mod tenancy;
 pub mod to_git;
@@ -55,6 +57,10 @@ impl ic_custody::Host for Meta {
 
     fn set(&self, key: &str, bytes: Vec<u8>) {
         kv::set_bytes(key, bytes)
+    }
+
+    fn remove(&self, key: &str) {
+        kv::remove(key)
     }
 
     fn keys_with_prefix(&self, prefix: &str) -> Vec<String> {

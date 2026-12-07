@@ -30,16 +30,13 @@ futures = "0.3"
 sha2 = "0.10"
 hex = { version = "0.4", features = ["serde"] }
 base64 = "0.22"
-# Track A (see ROADMAP.md): sign EVM transactions with threshold ECDSA.
-# sha3 for keccak256; k256 (pure Rust, no getrandom without the rand feature)
-# to decompress the SEC1 pubkey into an EOA and to find the recovery id by
-# trial recovery. Both build cleanly to wasm32-unknown-unknown.
-sha3 = "0.10"
-k256 = { version = "0.13", default-features = false, features = ["ecdsa", "alloc"] }
 # Ledger custody: the ICRC, cycles ledger and CMC interfaces, what a
 # ledger reply says moved, and the journal of transfers in flight (gas.rs,
 # icp.rs). Pure: it makes no calls.
 ic-custody = { path = "../custody" }
+# The EVM signer (evm.rs): signing, the nonce, the reads and the broadcast,
+# receipts, the float. Its state is kept in META (crate::Meta).
+ic-evm-signer = { path = "../evm-signer" }
 ic-git-common = { path = "../common" }
 ic-git-compiler = { path = "../compiler" }
 ic-git-types = { path = "../types" }

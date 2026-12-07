@@ -67,6 +67,11 @@ crates/custody/         ic-custody: the ICRC, cycles ledger and CMC
                         on them (GasPayer, the seam the EVM signer charges
                         through); no ic-git types, meant to be published on
                         its own
+crates/evm-signer/      ic-evm-signer: the EVM signer -- threshold-ECDSA
+                        signing, the nonce, fee and balance reads, the
+                        broadcast and receipts through the EVM RPC canister,
+                        the float; charges through GasPayer, keeps its state
+                        in the canister's store (ic_custody::Host)
 canisters/governor/     the governor: ic-git's only controller once handed
                         over; changes its code only by K-of-N vote
                         (docs/GOVERNOR.md; tools/governor.sh drives it)

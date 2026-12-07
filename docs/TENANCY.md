@@ -443,7 +443,10 @@ EOA costs is credited back to the balances it came from
 (`gas_credit_surplus`). A deploy's gas limit, which is its owner's to set (`set_evm_deploy`; on a
 governed repo the voters', `EvmDeploy`), is at least 53,000 and at most
 10,000,000: enough for a contract of the largest size the chain takes,
-with room for its constructor. A tighter limit holds less of the balance
+with room for its constructor. At the deploy it must also cover what the
+init code uses before it runs (21,000, 32,000 for the creation, and what
+its bytes cost, by EIP-2028, EIP-3860 and EIP-7623), or the deploy is
+refused before anything is signed. A tighter limit holds less of the balance
 while the transaction is out, and costs no less once it is mined. The
 cycles charge, `evm_action`, pays for the signature and the outcalls
 alone. Until 2026-11 the limit had a floor and no ceiling, and from then
@@ -482,11 +485,14 @@ not use:
   charge stays, and so does the hold on the gas balance, until a receipt
   settles it or the operators release it (`gas_release_hold`) for a
   transaction that never landed, or settle it (`gas_settle_hold`) for
-  one that landed with a receipt too large to read. A hold still open after its receipt
+  one that landed with a receipt too large to read, which since 2026-12
+  also settles itself (below). A hold still open after its receipt
   polls (about 28 minutes) is looked at again when it would refuse the
   owner's next send, or anyone's for the float: a receipt found then
   settles it, and one that can no longer be mined (a finalized
-  transaction has used its nonce) gives it back whole.
+  transaction has used its nonce) gives it back whole. One whose receipt
+  cannot be read, once its nonce is finalized, is settled from its
+  transaction and its block (docs/EVM_GAS.md, section 4).
 
 Rent is charged on the bytes a repo's pushes ingested. Objects are
 content-addressed and shared, so two repos pushing the same blob are both

@@ -748,6 +748,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ic-evm-signer"
+version = "0.1.0"
+dependencies = [
+ "candid",
+ "futures",
+ "hex",
+ "ic-cdk-timers",
+ "ic-custody",
+ "ic-dev-kit-rs",
+ "k256",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sha3",
+]
+
+[[package]]
 name = "ic-git-authority"
 version = "0.1.0"
 dependencies = [
@@ -759,17 +776,16 @@ dependencies = [
  "ic-cdk-timers",
  "ic-custody",
  "ic-dev-kit-rs",
+ "ic-evm-signer",
  "ic-git-common",
  "ic-git-compiler",
  "ic-git-git",
  "ic-git-types",
  "ic-multisig",
  "ic-stable-structures",
- "k256",
  "serde",
  "serde_json",
  "sha2",
- "sha3",
 ]
 
 [[package]]

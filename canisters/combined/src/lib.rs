@@ -1138,13 +1138,13 @@ fn gas_resolve_failed(id: u64, happened: bool) -> Result<gas::GasAccount, String
 /// ic-git's float on the chain (docs/EVM_GAS.md, section 5): the EOA's
 /// balance as last read, against the target, floor and margin in wei.
 #[ic_cdk::query]
-fn get_gas_float() -> Result<gas::GasFloat, String> {
+fn get_gas_float() -> Result<evm::GasFloat, String> {
     evm::gas_float()
 }
 
 /// Read the EOA's balance now. Operators only: it pays for outcalls.
 #[ic_cdk::update(guard = "is_admin")]
-async fn gas_float_refresh() -> Result<gas::GasFloat, String> {
+async fn gas_float_refresh() -> Result<evm::GasFloat, String> {
     evm::gas_float_refresh().await
 }
 
@@ -1921,6 +1921,8 @@ fn evm_next_nonce() -> Option<u64> {
 /// Forget the stored next nonce. Only for a transaction that was accepted
 /// and then dropped from every mempool, which leaves a gap every later send
 /// waits behind; on a merely slow one, the next send would replace it.
+/// A send of the git canister's record never seen to land may then go out
+/// again, as one of its module's sends (own_records).
 #[ic_cdk::update(guard = "is_admin")]
 fn evm_reset_nonce() {
     evm::reset_next_nonce()
