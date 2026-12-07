@@ -377,9 +377,25 @@ const forget = tabId => { given.delete(tabId); shown.drop(tabId); };
 // has given the tab its answer meanwhile, that answer stands.
 const ORIGINS = SITE_DOMAINS.map(d => 'https://' + d);
 const ours = href => { try { return ORIGINS.includes(new URL(href).origin); } catch (_) { return false; } };
+// The tab's "open anyway" exceptions but the one for the page at `href`:
+// its rules and its stored entries go.
+const disallow = (tabId, href) => exclusive(async () => {
+  const { allowed = {} } = await chrome.storage.session.get('allowed');
+  const at = siteOf(href);
+  const here = at && !at.domain ? allowedKey(tabId, keyOf(at.host, at.repo)) : null;
+  const gone = Object.keys(allowed).filter(k => k.startsWith(tabId + ':') && k !== here);
+  if (!gone.length) return;
+  await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: gone.flatMap(k => [allowed[k], allowed[k] - ALLOW_BASE + TAB_CALLS_BASE]) });
+  for (const k of gone) delete allowed[k];
+  await chrome.storage.session.set({ allowed });
+});
+
 async function moved(tabId, info, tab) {
   if (!('url' in info) && info.status !== 'loading') return;
   const href = info.url || (tab && tab.url) || '';
+  // "Open anyway" was for the page it was given on, and goes when the tab
+  // leaves it, wherever it goes.
+  await disallow(tabId, href);
   // Leaving for another origin: the tab's call rules go with its site,
   // whatever it showed, so the next page's calls are not judged by them.
   if (!ours(href)) await tabRules(tabId, null, []);
@@ -546,9 +562,11 @@ const allow = (tabId, host, repo) => exclusive(async () => {
   const id = allowed[key] || Math.max(ALLOW_BASE, ...Object.values(allowed)) + 1;
   allowed[key] = id;
   await chrome.storage.session.set({ allowed });
-  // Its calls too: a page run unverified is run as it is, backends included
-  // -- from its own host only, so the tab moving on to a site on the other
-  // host, or to a pinned domain, does not take this exception with it.
+  // Its calls too: a page run unverified is run as it is, backends
+  // included. The rule names the tab alone (a sandboxed page names no
+  // initiator), so it lasts only while the tab shows this page: the tab
+  // moving anywhere else takes it away (moved, disallow), and a site the
+  // tab goes on to is judged as its own.
   const calls = id - ALLOW_BASE + TAB_CALLS_BASE;
   await chrome.declarativeNetRequest.updateSessionRules({
     removeRuleIds: [id, calls],
