@@ -28,6 +28,11 @@ const sync = (...args) => {
 const read = f => readFileSync(join(dir, f), 'utf8');
 const write = (f, t) => writeFileSync(join(dir, f), t);
 const setVersion = v => write('core/verifier.js', read('core/verifier.js').replace(/^  const VERSION = '[^']*';$/m, `  const VERSION = '${v}';`));
+// The versions in play, from the core as copied, so the test holds after
+// any release: the current one, the next, and one older than both.
+const [, MAJ, MIN, PAT] = /^  const VERSION = '(\d+)\.(\d+)\.(\d+)';$/m.exec(read('core/verifier.js'));
+const CUR = `${MAJ}.${MIN}.${PAT}`, NEXT = `${MAJ}.${+MIN + 1}.0`, OLDER = '0.0.0';
+const re = v => v.replace(/\./g, '\\.');
 const change = () => write('core/verifier.js', read('core/verifier.js').replace('// === end core ===', '// one more line\n// === end core ==='));
 
 let failed = 0;
@@ -52,36 +57,36 @@ step('...and so does rewriting that listed version\'s hashes, against the base t
   assert.equal(sync('--check').code, 0, 'the list names the files again');
   const r = sync('--check', '--base', 'main');
   assert.equal(r.code, 1, r.out);
-  assert.match(r.out, /1\.0\.0, listed at main, was changed or dropped/);
+  assert.match(r.out, new RegExp(`${re(CUR)}, listed at main, was changed or dropped`));
 });
 
 step('a new version is listed, and says nothing until its notes are written', () => {
   git('checkout', '-q', '--', 'core/RELEASES');
-  setVersion('1.1.0'); sync();
+  setVersion(NEXT); sync();
   assert.equal(sync('--release').code, 0);
   const r = sync('--check', '--base', 'main');
   assert.equal(r.code, 1, r.out);
-  assert.match(r.out, /1\.1\.0 says nothing of what changed/);
+  assert.match(r.out, new RegExp(`${re(NEXT)} says nothing of what changed`));
   write('core/RELEASES', read('core/RELEASES').replace('  (what changed: say it here)', '  A line more.'));
   const ok = sync('--check', '--base', 'main');
   assert.equal(ok.code, 0, ok.out);
 });
 
 step('a version not newer than the last is refused', () => {
-  setVersion('0.9.0'); sync();
+  setVersion(OLDER); sync();
   const r = sync('--release');
   assert.equal(r.code, 2, r.out);
-  assert.match(r.out, /not newer than 1\.1\.0/);
+  assert.match(r.out, new RegExp(`not newer than ${re(NEXT)}`));
   assert.match(sync('--check').out, /not the newest in core\/RELEASES/);
-  setVersion('1.1.0'); sync();
+  setVersion(NEXT); sync();
 });
 
 step('a version listed at the base cannot be dropped', () => {
   const t = read('core/RELEASES');
-  write('core/RELEASES', t.replace(/^1\.0\.0 .*\n(  .*\n)*/m, ''));
+  write('core/RELEASES', t.replace(new RegExp(`^${re(CUR)} .*\\n(  .*\\n)*`, 'm'), ''));
   const r = sync('--check', '--base', 'main');
   assert.equal(r.code, 1, r.out);
-  assert.match(r.out, /1\.0\.0, listed at main, was changed or dropped/);
+  assert.match(r.out, new RegExp(`${re(CUR)}, listed at main, was changed or dropped`));
   write('core/RELEASES', t);
 });
 
