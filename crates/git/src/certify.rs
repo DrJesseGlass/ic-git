@@ -1266,7 +1266,7 @@ mod tests {
             assert!(served_as_certified(url), "{url}");
         }
         site::set_config("box", String::new()).unwrap();
-        site::set_domains("box", vec!["box.example".into()]).unwrap();
+        site::set_domains("box", vec!["box.example".into()], vec!["box.example".into()]).unwrap();
         // Pages, the bare redirect, and misses.
         for url in ["/site/box", "/site/box/", "/site/box/index.html", "/site/box/app/main.js", "/site/box/docs/", "/site/box/docs/a.txt", "/site/box/nope", "/site/box/app/"] {
             let res = site::serve_url(url).unwrap();
@@ -1295,7 +1295,7 @@ mod tests {
         // shadow) is the sandboxed one too.
         let shadow = canister_host_answer("/site/box/docs/a.txt").unwrap();
         assert_eq!(csp(&shadow), [site::SITE_SANDBOX]);
-        site::set_domains("box", vec![]).unwrap();
+        site::set_domains("box", vec![], vec![]).unwrap();
     }
 
     #[test]
