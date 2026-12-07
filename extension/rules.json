@@ -54,7 +54,7 @@
       ]
     },
     "condition": {
-      "urlFilter": "|https://umobs-yiaaa-aaaab-agyrq-cai.raw.icp0.io/site/",
+      "regexFilter": "^https://([^/?#@]*@)?umobs-yiaaa-aaaab-agyrq-cai\\.raw\\.icp0\\.io/site/",
       "resourceTypes": [
         "main_frame"
       ]
@@ -66,11 +66,11 @@
     "action": {
       "type": "redirect",
       "redirect": {
-        "regexSubstitution": "https://umobs-yiaaa-aaaab-agyrq-cai.raw.icp0.io/site/\\1/\\2\\3"
+        "regexSubstitution": "https://umobs-yiaaa-aaaab-agyrq-cai.raw.icp0.io/site/\\2/\\3\\4"
       }
     },
     "condition": {
-      "regexFilter": "^https://umobs-yiaaa-aaaab-agyrq-cai\\.raw\\.icp0\\.io/site/([^/?#]+)(\\?[^#]*)?(#.*)?$",
+      "regexFilter": "^https://([^/?#@]*@)?umobs-yiaaa-aaaab-agyrq-cai\\.raw\\.icp0\\.io/site/([^/?#]+)(\\?[^#]*)?(#.*)?$",
       "resourceTypes": [
         "main_frame"
       ]
@@ -90,7 +90,21 @@
         "ic-git.com"
       ],
       "resourceTypes": [
-        "xmlhttprequest"
+        "main_frame",
+        "sub_frame",
+        "stylesheet",
+        "script",
+        "image",
+        "font",
+        "object",
+        "xmlhttprequest",
+        "ping",
+        "csp_report",
+        "media",
+        "websocket",
+        "webtransport",
+        "webbundle",
+        "other"
       ]
     }
   },
@@ -149,7 +163,7 @@
       ]
     },
     "condition": {
-      "urlFilter": "|https://34koz-jyaaa-aaaab-ahejq-cai.raw.icp0.io/site/",
+      "regexFilter": "^https://([^/?#@]*@)?34koz-jyaaa-aaaab-ahejq-cai\\.raw\\.icp0\\.io/site/",
       "resourceTypes": [
         "main_frame"
       ]
@@ -161,11 +175,11 @@
     "action": {
       "type": "redirect",
       "redirect": {
-        "regexSubstitution": "https://34koz-jyaaa-aaaab-ahejq-cai.raw.icp0.io/site/\\1/\\2\\3"
+        "regexSubstitution": "https://34koz-jyaaa-aaaab-ahejq-cai.raw.icp0.io/site/\\2/\\3\\4"
       }
     },
     "condition": {
-      "regexFilter": "^https://34koz-jyaaa-aaaab-ahejq-cai\\.raw\\.icp0\\.io/site/([^/?#]+)(\\?[^#]*)?(#.*)?$",
+      "regexFilter": "^https://([^/?#@]*@)?34koz-jyaaa-aaaab-ahejq-cai\\.raw\\.icp0\\.io/site/([^/?#]+)(\\?[^#]*)?(#.*)?$",
       "resourceTypes": [
         "main_frame"
       ]
@@ -400,6 +414,48 @@
       "regexFilter": "^https://([^/?#@]*@)?ic-git\\.com/",
       "excludedResourceTypes": [
         "main_frame"
+      ]
+    }
+  },
+  {
+    "id": 16,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "responseHeaders": [
+        {
+          "header": "Content-Security-Policy",
+          "operation": "set",
+          "value": "script-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'"
+        }
+      ]
+    },
+    "condition": {
+      "regexFilter": "^https://([^/?#@]*@)?umobs-yiaaa-aaaab-agyrq-cai\\.raw\\.icp0\\.io/",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame"
+      ]
+    }
+  },
+  {
+    "id": 17,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "responseHeaders": [
+        {
+          "header": "Content-Security-Policy",
+          "operation": "set",
+          "value": "script-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'"
+        }
+      ]
+    },
+    "condition": {
+      "regexFilter": "^https://([^/?#@]*@)?34koz-jyaaa-aaaab-ahejq-cai\\.raw\\.icp0\\.io/",
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame"
       ]
     }
   }

@@ -17,8 +17,12 @@
 // Nothing of a held response reaches the parser before that decision, so
 // a tampered page is neither shown nor run, and makes no requests.
 //
+// Every other document of the two hosts runs no script at all (HOST_DOCS):
+// script at any address of a host is on the checked page's origin.
+//
 // And what a verified page talks to (docs/GOVERNANCE.md, section 4): every
-// call a /site/ page makes to the IC's API is held in onBeforeRequest until
+// call a /site/ page makes to the IC's API, of whatever kind (API_FILTER),
+// is held in onBeforeRequest until
 // the canister it names has been judged from a certified read -- a governed
 // backend running its approved build, a system canister of the NNS, or,
 // with a warning, an ungoverned one -- and cancelled otherwise. The judging
@@ -68,11 +72,22 @@ const FILTER = { urls: [...HOSTS.map(h => originOf(h) + '/site/*'), ...DOMAINS.m
 // Every response from a pinned domain: the page's own requests there are
 // answered by the domain too, and lose the same headers (STRIP).
 const DOMAIN_FILTER = { urls: DOMAINS.map(d => domainOrigin(d) + '/*') };
+// Every document of the two hosts but a page under /site/ (FILTER's): no
+// script either. Script at any address of a host is on the checked page's
+// origin, and could reach into a checked tab it opens (a gateway lying
+// about a path no record covers is enough); the hosts serve no page that
+// needs any outside /site/.
+const HOST_DOCS = { urls: HOSTS.map(h => originOf(h) + '/*'), types: ['main_frame', 'sub_frame'] };
 // The IC's API, on every host that serves it; pages use icp-api.io. The
 // others need host permissions MV3 Firefox grants on install but not on
 // an update, so whether a call through them can be cancelled is checked
 // at start and said on the badge.
-const API_FILTER = { urls: ['https://icp-api.io/*', 'https://icp0.io/*', 'https://*.icp0.io/*', 'https://ic0.app/*', 'https://*.ic0.app/*'], types: ['xmlhttprequest'] };
+// Every kind of request that can carry a call: fetch and XHR, a beacon or
+// a ping (navigator.sendBeacon, <a ping>), a form's navigation, a frame,
+// a socket -- not only XHR, which a page wanting past the judging would
+// simply not use.
+const API_FILTER = { urls: ['https://icp-api.io/*', 'https://icp0.io/*', 'https://*.icp0.io/*', 'https://ic0.app/*', 'https://*.ic0.app/*'],
+  types: ['xmlhttprequest', 'beacon', 'ping', 'websocket', 'other', 'object', 'sub_frame', 'main_frame', 'csp_report'] };
 // Canister calls, subnet reads and the status endpoint, under /api/vN/:
 // not a canister's own /api/ routes on the gateway (ic-git's JSON API,
 // whatever a repo is named).
@@ -279,6 +294,7 @@ function badge(tabId, state, site) {
     uncovered: ['', '#6b6b6b', 'this page is covered by no record; its scripts are blocked'],
     unreachable: ['!', '#b3261e', 'moved to a site this extension has no permission for -- grant it in the extension\'s permissions; the page was not loaded'],
     movedAway: ['!', '#b3261e', 'its domain answered with a move to another site, which was stopped: the site there never sends one'],
+    moved: ['!', '#b35c00', 'the checked page moved the tab to an address it was not checked for: what the tab shows there is not verified'],
   }[state];
   // A tab's own values override the defaults checkHosts sets, so a missing
   // site host is said here too. Firefox resets them when the tab navigates,
@@ -304,9 +320,19 @@ const summary = (site, domain) => ({
   backends: site.backends || [], warning: site.warning || '',
   openAnyway: !domain && site.openAnyway !== false,
 });
+// Where a tab's OK was reached, while the badge says it: kept in
+// storage.session as well, because Firefox ends an idle background page
+// and keeps the tab's badge, and one started again has an empty `results`.
+// moved() reads it there when `results` has nothing for the tab.
+const shown = {
+  get: async tabId => { const k = 'shown:' + tabId; return (await browser.storage.session.get(k))[k]; },
+  set: (tabId, url) => browser.storage.session.set({ ['shown:' + tabId]: url }).catch(() => {}),
+  drop: tabId => browser.storage.session.remove('shown:' + tabId).catch(() => {}),
+};
 function settle(d, status, site) {
   if (latest.get(d.tabId) !== d.requestId) return;
   results.set(d.tabId, { url: d.url, status, site: site ? summary(site, Boolean(domainAt(d.url))) : undefined });
+  if (status === 'verified') shown.set(d.tabId, d.url); else shown.drop(d.tabId);
   badge(d.tabId, status, site);
 }
 
@@ -365,6 +391,15 @@ browser.webRequest.onHeadersReceived.addListener(d => {
   return { responseHeaders: keep(d.responseHeaders) };
 }, DOMAIN_FILTER, ['blocking', 'responseHeaders']);
 
+// The hosts' other documents (HOST_DOCS): the no-script policy, whatever
+// the response said. A page under /site/ is the page listener's above.
+browser.webRequest.onHeadersReceived.addListener(d => {
+  if (d.type === 'main_frame' && new URL(d.url).pathname.startsWith('/site/')) return {};
+  const headers = d.responseHeaders.filter(h => h.name.toLowerCase() !== 'content-security-policy');
+  headers.push({ name: 'Content-Security-Policy', value: BLOCK });
+  return { responseHeaders: headers };
+}, HOST_DOCS, ['blocking', 'responseHeaders']);
+
 // --- the body: held until it is known to be the recorded page ---
 browser.webRequest.onBeforeRequest.addListener(d => {
   // /site/<repo> without the slash, on a canister's host: relative URLs
@@ -422,13 +457,15 @@ async function decide(d, bytes) {
 browser.webRequest.onBeforeRequest.addListener(async d => {
   const page = d.documentUrl || d.originUrl || '';
   if (!onSiteHost(page)) return {};
+  const u = new URL(d.url);
+  // The gateway hosts serve other things too (a canister's own
+  // /api/<repo>/... routes, say, or a site's page a link leads to), which
+  // are not ours. First, so that a navigation or a reload from a page no
+  // record covers is not taken for a call.
+  if (!API_PATH.test(u.pathname)) return {};
   const at = siteOf(page);
   if (at === null) return { cancel: true }; // no record covers the page: it may call nothing
   const { host, repo } = at, key = keyOf(host, repo);
-  const u = new URL(d.url);
-  // The gateway hosts serve other things too (a canister's own
-  // /api/<repo>/... routes, say), which are not ours.
-  if (!API_PATH.test(u.pathname)) return {};
   if (!at.domain && await allowed(d.tabId, key)) return {};
   const m = CANISTER_PATH.exec(u.pathname);
   // Only the one host pages are expected to use, and only canister calls:
@@ -504,9 +541,37 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
   return { error: 'unknown message' };
 });
 
+// A page moving its own address (history.pushState) loads nothing, so no
+// listener above hears of it, and Firefox keeps a tab's badge over such a
+// move. A verdict holds only at the address it was reached for: still at
+// the same site's entrypoint (another query or fragment) it stands; at any
+// other address -- another site's above all -- the page still running is
+// not the one checked for it. (A real navigation is held and settled
+// anew; Firefox resets the badge for it.) A background page started again
+// knows the tab's OK from `shown`; if a navigation has settled meanwhile,
+// its answer stands.
+async function moved(tabId, info) {
+  const r = results.get(tabId);
+  const url = r ? (r.status === 'verified' ? r.url : null) : await shown.get(tabId);
+  if (!url || (!r && results.has(tabId))) return;
+  // At another origin it was a load, which a page cannot do by moving its
+  // own address: Firefox has reset the badge for it, and only the verdict
+  // goes.
+  let same = false;
+  try { same = new URL(info.url).origin === new URL(url).origin; } catch (_) {}
+  if (!same) { results.delete(tabId); shown.drop(tabId); return; }
+  const was = siteOf(url), now = siteOf(info.url);
+  if (was && now && keyOf(was.host, was.repo) === keyOf(now.host, now.repo)) return;
+  results.delete(tabId);
+  shown.drop(tabId);
+  badge(tabId, 'moved', { repo: was ? was.repo : '' });
+}
+browser.tabs.onUpdated.addListener(moved, { properties: ['url'] });
+
 browser.tabs.onRemoved.addListener(tabId => {
   latest.delete(tabId);
   results.delete(tabId);
+  shown.drop(tabId);
   return exclusive(async () => {
     const { allowed = {} } = await browser.storage.session.get('allowed');
     const gone = Object.keys(allowed).filter(k => k.startsWith(tabId + ':'));

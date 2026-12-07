@@ -10,8 +10,10 @@
 //   aborted so, and rules.json types every page under /site/ as one,
 //   whatever the response said. The badge says OK only once the content
 //   script reports the checked bytes written.
-// - Every page under /site/ on an ic-git host is covered by the static
-//   rule in rules.json: a Content-Security-Policy that runs no script. Once
+// - Every document on an ic-git host is covered by the static rules in
+//   rules.json: a Content-Security-Policy that runs no script (script at
+//   any address of a host is on the checked page's origin, and could reach
+//   into a checked tab). Once
 //   a site's entrypoint verifies, this worker installs a higher-priority
 //   session rule that replaces it with the policy derivePolicy pins for the
 //   verified page: its own scripts and styles, nothing else. The written
@@ -22,7 +24,9 @@
 // IC's API, and session allow rules scoped to the tab, installed before
 // the page runs, open exactly the canisters checkBackends judged for that
 // tab's site -- governed ones running their approved build, and the NNS's
-// system canisters -- plus, with a warning, ungoverned ones. Per tab,
+// system canisters -- plus, with a warning, ungoverned ones. The block
+// takes every kind of request (a beacon, a ping, a form's navigation as
+// much as fetch); the allow rules, fetch and XHR only. Per tab,
 // because the verdict is per site and every site on a host shares its
 // origin. A
 // canister controlled by ic-git that runs no approved build fails the
@@ -292,6 +296,8 @@ function badge(tabId, state, site) {
     unpinnable: ['!', '#b3261e', 'verified, but its scripts cannot be pinned -- they are blocked'],
     allowed: ['!', '#b35c00', 'NOT verified -- running anyway, as you chose'],
     uncovered: ['', '#6b6b6b', 'this page is covered by no record; its scripts are blocked'],
+    moved: ['!', '#b35c00', 'the checked page moved the tab to an address it was not checked for: what the tab shows there is not verified'],
+    none: ['', '#6b6b6b', 'no verdict on this page'],
   }[state];
   chrome.action.setBadgeText({ tabId, text: look[0] }).catch(() => {});
   chrome.action.setBadgeBackgroundColor({ tabId, color: look[1] }).catch(() => {});
@@ -308,11 +314,59 @@ const tell = (tabId, msg) => chrome.tabs.sendMessage(tabId, msg).catch(() => {})
 // that comes later cannot put OK on a stop page or on another page.
 const given = new Map();
 
+// Which site a tab's OK is about, once the badge says it: kept in
+// storage.session as well, because Chrome ends an idle worker (after 30
+// seconds) and keeps the tab's badge, and a worker started again has an
+// empty `given`. moved() reads it there when `given` has nothing for the
+// tab; whatever takes a tab's verdict back takes this too (`forget`).
+const shown = {
+  get: async tabId => { const k = 'shown:' + tabId; return (await chrome.storage.session.get(k))[k]; },
+  set: (tabId, key) => chrome.storage.session.set({ ['shown:' + tabId]: key }).catch(() => {}),
+  drop: tabId => chrome.storage.session.remove('shown:' + tabId).catch(() => {}),
+};
+const forget = tabId => { given.delete(tabId); shown.drop(tabId); };
+
+// The badge is a verdict on the page at the address the tab shows, and
+// Chrome keeps a tab's badge until it is set again. Nothing of this
+// package runs on a page it does not cover, nor when a page moves its own
+// address (history.pushState loads nothing), so the tab's address is
+// watched and a verdict no longer about it is taken back:
+// - at an origin of ours, a page that loads reports itself (content.js) and
+//   visit() answers it; what is left is a page moving its own address,
+//   which keeps OK only at the same site's entrypoint (another query or
+//   fragment) -- elsewhere, at another site's address above all, the page
+//   still running is not the one that was checked for it;
+// - anywhere else (an address this package may not even see) the verdict
+//   of the page before says nothing, and is cleared.
+// The page keeps its backend rules: it is still the page they were judged
+// for. A worker started again knows the tab's OK from `shown`; if a load
+// has given the tab its answer meanwhile, that answer stands.
+const ORIGINS = SITE_DOMAINS.map(d => 'https://' + d);
+const ours = href => { try { return ORIGINS.includes(new URL(href).origin); } catch (_) { return false; } };
+async function moved(tabId, info, tab) {
+  if (!('url' in info) && info.status !== 'loading') return;
+  const href = info.url || (tab && tab.url) || '';
+  const g = given.get(tabId);
+  const key = g ? g.key : await shown.get(tabId);
+  if (!g && given.has(tabId)) return;
+  if (ours(href)) {
+    const at = siteOf(href);
+    if (key && !(at && keyOf(at.host, at.repo) === key)) {
+      forget(tabId);
+      badge(tabId, 'moved', { repo: key.slice(key.indexOf('/') + 1) });
+    }
+    return;
+  }
+  forget(tabId);
+  badge(tabId, 'none');
+}
+chrome.tabs.onUpdated.addListener(moved);
+
 // A page under /site/ has started loading in `tabId` (its delivered bytes
 // already dropped by main.js). Answer at once with what the tab should show,
 // then check and tell the tab to reload if anything changes.
 async function visit(tabId, href, navStart, contentType, controlled) {
-  given.delete(tabId);
+  forget(tabId);
   const at = siteOf(href);
   // A page a service worker answered for (content.js has emptied it): at
   // a pinned domain the domain's workers are removed and the tab loads
@@ -363,7 +417,7 @@ async function visit(tabId, href, navStart, contentType, controlled) {
 
   const failSoft = e => {
     const site = { repo, status: 'failed', checks: [{ id: 'X', ok: false, label: 'check the site', detail: e.message || String(e) }] };
-    given.delete(tabId);
+    forget(tabId);
     badge(tabId, 'failed', site);
     tell(tabId, { type: 'result', status: 'failed', reload: false, site: sum(site) });
   };
@@ -381,7 +435,7 @@ async function visit(tabId, href, navStart, contentType, controlled) {
     (fresh ? recheck(known) : verifySite(host, repo)).then(async site => {
       const g = given.get(tabId);
       if (site.status !== 'verified' || site.policy !== known.policy || site.bundleHash !== known.bundleHash) {
-        given.delete(tabId);
+        forget(tabId);
         tell(tabId, { type: 'result', status: site.status, reload: true, site: sum(site) });
       } else {
         if (site.warning !== known.warning && g && g.key === key && g.written) badge(tabId, 'verified', site);
@@ -416,7 +470,7 @@ async function written(tabId, host, repo, ok, navStart, domain) {
   const key = keyOf(host, repo);
   if (!ok) {
     // The tab shows the stop page: it may call nothing.
-    given.delete(tabId);
+    forget(tabId);
     badge(tabId, 'failed', { repo });
     await tabRules(tabId, null, []);
     return { ok: true };
@@ -428,6 +482,7 @@ async function written(tabId, host, repo, ok, navStart, domain) {
   // Read after an await: the tab may have been told otherwise meanwhile.
   if (given.get(tabId) === g && site && site.status === 'verified' && site.pinnedAt <= navStart) {
     g.written = true;
+    shown.set(tabId, key);
     badge(tabId, 'verified', site);
   }
   return { ok: true };
@@ -473,7 +528,7 @@ const allow = (tabId, host, repo) => exclusive(async () => {
 });
 
 chrome.tabs.onRemoved.addListener(tabId => {
-  given.delete(tabId);
+  forget(tabId);
   tabRules(tabId, null, []);
   return exclusive(async () => {
     const { allowed = {} } = await chrome.storage.session.get('allowed');

@@ -327,6 +327,32 @@ decoded as other text.
   that is to be is pinned itself. A user name in the URL
   (`https://u@ic-git.com/`) is no part of the origin, and the page is the
   entrypoint all the same.
+- Every other document of the two hosts -- the canister's index, its API
+  opened as a page, anything a gateway answers at a path no record covers
+  -- runs no script, in a tab or in a frame (Chrome's static rules,
+  Firefox's `HOST_DOCS` listener), with or without a user name in the
+  URL. Script at any address of a host is on the origin every checked
+  page there shares, and from there it could open a checked tab and
+  rewrite it under OK; the hosts serve no page that needs script outside
+  `/site/`. Under `/site/` the pages are typed HTML as well; elsewhere
+  their type is left alone (a blob read as `text/plain` stays text).
+- The badge is a verdict on the page at the address the tab shows. When
+  that address changes without a new load -- the page's own
+  `history.pushState`, which loads nothing -- the verdict stands only at
+  the same site's entrypoint (another query or fragment); anywhere else,
+  another site's address above all, the badge says the page moved and is
+  not verified there. Chrome keeps a tab's badge until it is set again,
+  so a tab that leaves for an address the extension does not cover has
+  it cleared; Firefox resets it on such a load itself. Which site a tab's
+  OK is about is kept in `storage.session` as well as in the worker: the
+  browser ends an idle worker (Chrome after 30 seconds, Firefox its
+  background page too) and keeps the badge, and a worker started again
+  still takes back an OK that is no longer about the address.
+- A page's calls to the IC's API are judged whatever kind of request
+  carries them: fetch and XHR, `navigator.sendBeacon`, `<a ping>`, a
+  form's navigation, a frame, a socket. Chrome's static block takes every
+  kind; its allow rules open fetch and XHR only, so a beacon to even an
+  allowed canister is blocked. Firefox holds every kind in its listener.
 - Check E refuses what the pinned policy would refuse or could not pin:
   inline event handlers (any `on...` attribute), `style=` attributes,
   `javascript:` URLs, external stylesheets, `@import` in an inline
@@ -408,6 +434,14 @@ decoded as other text.
   pages and on every other response at each domain; each
   worker's own `siteOf`, run against Chrome's entrypoint rule; and the
   console's home to the domain pinned to `ic-git`.
+- `node tools/extension-hosts-test.mjs` holds both packages to the two
+  hosts, offline: the no-script policy on every page and frame of each,
+  at every path, with or without a user name in the URL, and HTML typing
+  only under `/site/`; Chrome's slash redirect with a user name; the IC
+  API block over every request type (Chrome) and every kind of call held
+  (Firefox); and each worker's own address-change handler, run over
+  stubbed browser APIs: OK kept at the site's entrypoint, taken back
+  anywhere else, by a worker started again too.
 - `node tools/loader-test.mjs` covers the core, check E and `derivePolicy`
   on fixed pages (the canister's test cases, mirrored), that the two agree
   on every one, and that every copy of the core is in step with
@@ -642,6 +676,13 @@ accepts it ("The git canister's host, on an update").
 - A successor governor (a Handover vote, docs/GOVERNOR.md) needs a new
   pin in the core and a package release; until then the old pin judges
   ic-git "ungoverned", which is the safe direction.
+- One site's verified page against another's: every site on a host
+  shares its origin, so a verified page whose code reaches into another
+  tab of the host (`window.open`, its opener) can rewrite a checked page
+  under that page's OK. Closing it needs each site at an origin of its
+  own -- a pinned domain per site, or a sandboxed (opaque) origin on the
+  shared host, which a wallet cannot sign at -- a design decision still
+  open (review of 2026-12-05, H3, second half).
 - The K-of-N attestations (docs/ATTESTATION.md) behind the same stop page.
 - Safari (no `filterResponseData`; CSP injection unexamined), other
   hosting, and pages outside `/site/`.
