@@ -36,10 +36,10 @@ Five checks, in order; the first to fail ends the read, and the result is
 | Check | Claim | What fails it |
 |---|---|---|
 | C1 | the reply is a certificate | HTTP error, no `certificate`, malformed CBOR, a bad canister id |
-| C2 | the signing key is delegated by the NNS root key | a delegation certificate not signed by the root key, carrying a delegation of its own (the spec forbids nesting), missing the subnet's public key or canister ranges, or whose ranges do not cover the canister |
-| C3 | the certificate is signed by that key | a BLS12-381 signature over `"ic-state-root" ++ root hash` that does not verify, or does not decode as a curve point |
+| C2 | the signing key is delegated by the NNS root key | a delegation certificate not signed by the root key, carrying a delegation of its own (the spec forbids nesting), missing the subnet's public key or canister ranges, whose ranges are not pairs of byte strings or do not cover the canister, or whose tree is not of the spec's shape (below) |
+| C3 | the certificate is signed by that key | a BLS12-381 signature over `"ic-state-root" ++ root hash` that does not verify, or does not decode as a curve point; a tree not of the spec's shape (below) |
 | C4 | the certificate is dated | no `/time` in the tree |
-| C5 | the tree shows the module hash and controllers | either path pruned (the certificate hides it), controllers absent or not a list |
+| C5 | the tree shows the module hash and controllers | either path pruned (the certificate hides it), controllers absent or not a list of byte strings |
 
 A canister on an application subnet comes with a delegation (C2 reports
 the subnet). An NNS canister -- the ICP ledger, the cycles minting
@@ -55,6 +55,19 @@ certificate whose `module_hash` is pruned shows nothing, and the reader
 fails C5 rather than report a value it was not shown. The tamper suite
 builds exactly that certificate -- pruning keeps the root hash, so the
 signature still holds -- and checks it is refused.
+
+A tree is taken only in the spec's shape: `[0]`, `[1, l, r]`,
+`[2, label, t]`, `[3, leaf]`, `[4, hash]`, with labels and leaves byte
+strings and a pruned hash exactly 32 bytes, and nothing else anywhere in
+it. The check is part of hashing the tree, which is the only way into
+one, so a tree of any other shape fails its certificate (C3, or C2 for
+the delegation's) before a label is compared. CBOR can carry other
+things in those places, and they must not be read: an array hashes as
+its elements taken mod 256, so a forged tree can hash to the genuine
+root while its comparisons say something else -- a label given as an
+array of text strings matched any canister id, and range bounds moved
+by 256 covered every canister (found by the review of 2026-12-05).
+Comparisons themselves take byte strings only.
 
 ## Freshness: stale is a warning
 
@@ -130,6 +143,14 @@ changes; the extensions' SHA256SUMS likewise.
   (C2), hidden canister ranges (C2), an altered delegation signature
   (C2), a pruned `/time` (C4); a reply with no certificate, an HTTP
   error and a bad id (C1);
+- forged shapes: the root-signed certificate with its canister label
+  as an array of text strings, offered for three other canisters (C3,
+  and checkBackends judges it unreadable); the delegated one offered
+  for a canister on another subnet with that label and its range leaf
+  as an array of integers shifted by 256 (C2); a pruned hash of 31 or
+  33 bytes, a label or leaf as an array of byte values or as text, a
+  node with an extra element, an unknown tag, a node that is not an
+  array (C3);
 - `--live`: both canisters certify against mainnet now, and the pinned
   root key equals the one `/api/v2/status` reports.
 

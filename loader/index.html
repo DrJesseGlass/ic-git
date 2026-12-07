@@ -4868,17 +4868,30 @@ function unverifiableSubresource(servedPath, body) {
   const unleb = b => { let r = 0n, s = 0n; for (const x of b) { r |= BigInt(x & 0x7f) << s; s += 7n; if (!(x & 0x80)) break; } return r; };
   // A hash tree as CBOR gives it: [0] empty, [1,l,r] fork, [2,label,sub]
   // labeled, [3,leaf], [4,hash] pruned. Its root hash is what is signed.
+  // Only that shape is taken: labels and leaves are byte strings, a pruned
+  // hash is 32 bytes, and no node has an element more or less. Anything
+  // else could hash as one thing and be read as another (an array hashes
+  // as its elements taken mod 256, and compares element by element), so a
+  // tree is refused whole, before any of it is read, unless every node is
+  // the spec's. Hashing it is the only way into a tree: lookup reads one
+  // only after the signature over this hash has held.
+  const isBytes = x => x instanceof Uint8Array;
   async function treeHash(t) {
-    switch (t[0]) {
-      case 0: return sha256(sep('ic-hashtree-empty'));
-      case 1: return sha256(concat(sep('ic-hashtree-fork'), await treeHash(t[1]), await treeHash(t[2])));
-      case 2: return sha256(concat(sep('ic-hashtree-labeled'), t[1], await treeHash(t[2])));
-      case 3: return sha256(concat(sep('ic-hashtree-leaf'), t[1]));
-      case 4: return t[1];
-      default: throw new Error('certificate: malformed hash tree');
-    }
+    const malformed = () => { throw new Error('certificate: malformed hash tree'); };
+    if (!Array.isArray(t)) malformed();
+    const [tag, a, b] = t;
+    if (tag === 0 && t.length === 1) return sha256(sep('ic-hashtree-empty'));
+    if (tag === 1 && t.length === 3) return sha256(concat(sep('ic-hashtree-fork'), await treeHash(a), await treeHash(b)));
+    if (tag === 2 && t.length === 3 && isBytes(a)) return sha256(concat(sep('ic-hashtree-labeled'), a, await treeHash(b)));
+    if (tag === 3 && t.length === 2 && isBytes(a)) return sha256(concat(sep('ic-hashtree-leaf'), a));
+    if (tag === 4 && t.length === 2 && isBytes(a) && a.length === 32) return a;
+    malformed();
   }
-  const cmpBytes = (a, b) => { const n = Math.min(a.length, b.length); for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] - b[i]; return a.length - b.length; };
+  // Byte strings only: a label, a path segment, a range bound.
+  const cmpBytes = (a, b) => {
+    if (!isBytes(a) || !isBytes(b)) throw new Error('certificate: compared something that is not a byte string');
+    const n = Math.min(a.length, b.length); for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] - b[i]; return a.length - b.length;
+  };
   // Lookup as the interface spec defines it: `found` with the leaf, `absent`
   // when the labels at some level show the path is not in the state, or
   // `unknown` when a pruned subtree hides whether it is. The three are not
@@ -4921,6 +4934,7 @@ function unverifiableSubresource(servedPath, body) {
   // curve point) is a failed verification, not an error.
   async function signedRoot(tree, sig, key) {
     if (typeof NobleBls === 'undefined') throw new Error('BLS verifier not loaded (core/bls12-381.js)');
+    if (!isBytes(sig)) throw new Error('certificate signature is not a byte string');
     const msg = concat(sep('ic-state-root'), await treeHash(tree));
     try { return NobleBls.shortSignatures.verify(sig, NobleBls.shortSignatures.hash(msg), key); } catch { return false; }
   }
@@ -4969,7 +4983,9 @@ function unverifiableSubresource(servedPath, body) {
         if (pk.status !== 'found') throw new Error('delegation certificate shows no public key for the subnet');
         const ranges = lookup(dc.tree, ['subnet', d.subnet_id, 'canister_ranges']);
         if (ranges.status !== 'found') throw new Error('delegation certificate shows no canister ranges for the subnet');
-        const inRange = cbor(ranges.value).some(([lo, hi]) => cmpBytes(lo, cid) <= 0 && cmpBytes(cid, hi) <= 0);
+        const list = cbor(ranges.value);
+        if (!Array.isArray(list) || !list.every(r => Array.isArray(r) && r.length === 2 && isBytes(r[0]) && isBytes(r[1]))) throw new Error('delegation certificate\'s canister ranges are not pairs of byte strings');
+        const inRange = list.some(([lo, hi]) => cmpBytes(lo, cid) <= 0 && cmpBytes(cid, hi) <= 0);
         if (!inRange) throw new Error('the canister is outside the ranges the subnet is delegated');
         key = blsKey(pk.value);
         out.subnet = principalText(d.subnet_id);
@@ -5000,7 +5016,7 @@ function unverifiableSubresource(servedPath, body) {
     if (ctl.status !== 'found') return fail('C5', SHOWS, ctl.status === 'unknown' ? 'the controllers path is pruned from the certificate' : 'no controllers in the certificate');
     try {
       const list = cbor(ctl.value);
-      if (!Array.isArray(list)) throw new Error('controllers are not a list');
+      if (!Array.isArray(list) || !list.every(isBytes)) throw new Error('controllers are not a list of principals');
       out.controllers = list.map(principalText).sort();
     } catch (e) {
       return fail('C5', SHOWS, e.message);
