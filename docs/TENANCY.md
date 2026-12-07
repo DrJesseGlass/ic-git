@@ -157,17 +157,21 @@ that does not pay for the job refuses the push, with the reason, and it
 is charged as an unreadable pack is. An artifact that, with its proof,
 would take the job past 32 MiB (what the governor takes for a module)
 is not read, proved or sent: its leg carries the reason, and the deploy
-fails with it. Until 2026-12 the job was built and sent uncharged, on
-every push to the deploy branch, a votes-gated repo's unapproved tips
-included, so a commit of a few bytes over a large artifact cost the git
-canister tens of billions of cycles for a base fee; and one over 32 MiB
-was built and kept whole before the authority refused it (an audit
-high). The authority queues at most 24 jobs a day for a repo
-(`SUBMITTED_JOBS_PER_DAY`, a UTC day): each is a deploy charged to its
-owner, and nothing else bounds what a git canister that submitted jobs
-for commits nobody pushed could charge for a repo that requires no
-votes. One past it is refused, its status says why, and `deploy_now`
-still deploys.
+fails with it. A leg's reason crosses with the job, and counts toward
+the 32 MiB as an artifact would. The job is measured as part of the
+push's read: the commit and the trees on each leg's path are inflated
+under the read's meter, held to its instruction limit and to the
+balance, and charged with it. Until 2026-12 the job was built and sent
+uncharged, on every push to the deploy branch, a votes-gated repo's
+unapproved tips included, so a commit of a few bytes over a large
+artifact cost the git canister tens of billions of cycles for a base
+fee; and one over 32 MiB was built and kept whole before the authority
+refused it (an audit high). The authority queues at most 24 jobs a day
+for a repo (`SUBMITTED_JOBS_PER_DAY`, a UTC day): each is a deploy
+charged to its owner, and nothing else bounds what a git canister that
+submitted jobs for commits nobody pushed could charge for a repo that
+requires no votes. One past it is refused, its status says why, and
+`deploy_now` still deploys.
 
 A push is charged for the bytes it stores, and never less than the bytes
 of the request. The pack is read first: every object is inflated and

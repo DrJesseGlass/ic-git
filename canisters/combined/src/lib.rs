@@ -472,13 +472,13 @@ async fn http_request_update(req: HttpRequest) -> HttpResponse {
             // (Cover::charge_job): built from what the push brings, now,
             // or with votes required once the tip is approved, and read,
             // proved and sent from here. Until 2026-12 nobody paid for
-            // that (an audit high). A cover that does not pay for it
-            // refuses the push, charged as an unreadable pack is.
-            let job = receive::deploy_tip(&repo, parsed, &checked).map_or(0, |tip| jobs::carried_bytes(&repo, &tip, |oid| checked.objects().get(oid)));
+            // that (an audit high). The job was measured in the read, and
+            // its measurement is in `read`. A cover that does not pay for
+            // it refuses the push, charged as an unreadable pack is.
             let charged = Charged {
                 bytes: receive::billed_bytes(&req.body, &checked),
                 read,
-                job,
+                job: checked.job(),
             };
             if let Err(e) = hold.covers(charged) {
                 charge_request(&repo, Charged { bytes: body_len, read, job: 0 }, hold).await;

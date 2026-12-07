@@ -302,6 +302,14 @@ pub fn refuse(request: &Result<Request, String>, reason: &str) -> Vec<u8> {
 /// deflate blocks made every later push cost the canister billions of
 /// instructions, or trap.
 ///
+/// A push that moves the deploy branch of a repo with a deploy config has
+/// its deploy job measured here too (`Checked::job`): the commit and the
+/// trees on each leg's path are read and inflated, work the push is
+/// charged for as it is for the rest. Until 2026-12 the measurement ran
+/// after this, unmetered, and a commit of a megabyte of message or a deep
+/// path of large trees could take the message to its limit, rolling the
+/// push back uncharged.
+///
 /// `check` is asked before each step of the work whether it may go on
 /// (pack::Meter); a refusal, like a pack that cannot be read, is the
 /// report git shows, with the instructions the work took.
@@ -324,36 +332,45 @@ fn read_and_check(repo: &str, request: &Request, body: &[u8], meter: &mut pack::
         false => Some(pack::read(pack_bytes, meter)?),
     };
     let stored_bytes = pack.as_ref().map_or(0, pack::Prepared::stored_bytes);
+    let objects = pack::Objects(pack.as_ref());
+    let mut work = |n: usize| meter.work(n, stored_bytes);
     let verdicts = {
-        let mut work = |n: usize| meter.work(n, stored_bytes);
-        let mut walk = Walk::new(repo, pack::Objects(pack.as_ref()));
+        let mut walk = Walk::new(repo, objects);
         request
             .commands
             .iter()
             .map(|cmd| check_command(&mut walk, cmd, &mut work))
             .collect::<Result<Vec<_>, String>>()?
     };
-    Ok(Checked { pack, verdicts, instructions: meter.instructions() })
+    let job = match deploy_tip(repo, request, &verdicts) {
+        Some(tip) => jobs::carried_bytes(repo, &tip, |oid| objects.get(oid), &mut work)?,
+        None => 0,
+    };
+    Ok(Checked { pack, verdicts, job, instructions: meter.instructions() })
 }
 
 /// A push read and checked (`prepare`), to be charged and then applied
-/// (`handle`): its pack's objects, each command's verdict, and the
-/// instructions the two took.
+/// (`handle`): its pack's objects, each command's verdict, the bytes of
+/// the deploy job it pays to carry, and the instructions the three took.
 pub struct Checked {
     pack: Option<pack::Prepared>,
     verdicts: Vec<Result<(), String>>,
+    job: u64,
     instructions: u64,
 }
 
 impl Checked {
-    /// What reading and checking the push took, in instructions.
+    /// What reading and checking the push took, in instructions, its
+    /// deploy job's measurement with them.
     pub fn instructions(&self) -> u64 {
         self.instructions
     }
 
-    /// The objects the push brings, then the store's.
-    pub fn objects(&self) -> pack::Objects<'_> {
-        pack::Objects(self.pack.as_ref())
+    /// The most bytes of the deploy job the push pays to carry to the
+    /// authority (`Cover::charge_job`): its deploy tip's
+    /// (`jobs::carried_bytes`), or none.
+    pub fn job(&self) -> u64 {
+        self.job
     }
 }
 
@@ -363,7 +380,7 @@ impl Checked {
 /// back, or with votes required once it is approved. A command `handle`
 /// then finds out of date (`still_applies`) moves nothing, and is charged
 /// all the same, as the rest of a push is.
-pub fn deploy_tip(repo: &str, request: &Request, checked: &Checked) -> Option<Oid> {
+fn deploy_tip(repo: &str, request: &Request, verdicts: &[Result<(), String>]) -> Option<Oid> {
     if !jobs::any_config(repo) {
         return None;
     }
@@ -371,7 +388,7 @@ pub fn deploy_tip(repo: &str, request: &Request, checked: &Checked) -> Option<Oi
     request
         .commands
         .iter()
-        .zip(&checked.verdicts)
+        .zip(verdicts)
         .find(|(cmd, verdict)| cmd.refname == branch && verdict.is_ok())
         .and_then(|(cmd, _)| cmd.new)
 }
@@ -601,6 +618,47 @@ mod tests {
         assert!(crate::mirror::set_approved(repo, 1, Some(Vec::new())));
         assert_eq!(push(c2, c3), None, "votes required: nothing until it is approved");
         assert_eq!(store::get_ref(repo, &branch), Some(c3));
+    }
+
+    /// A push that moves the deploy branch has its deploy job measured as
+    /// part of its read (`prepare`): the commit and the trees the
+    /// measurement inflates are work its meter counts, and its check may
+    /// refuse, as the rest of the read is, so the push is charged for
+    /// them or refused before them. Until 2026-12 the measurement ran
+    /// after the read, unmetered: a commit of a megabyte of message, or a
+    /// deep path of large trees, was inflated again for each leg with
+    /// nothing to stop it short of the message's limit, which rolled the
+    /// push back uncharged.
+    #[test]
+    fn a_push_s_deploy_job_is_measured_under_its_meter() {
+        use ic_git_types::deploy::DeployConfig;
+        use ic_git_types::git_side::DeployConfigs;
+        const MESSAGE: usize = 1 << 20;
+        let read = |repo: &str, configured: bool, check: &mut dyn FnMut(pack::Progress) -> Result<(), String>| {
+            store::create_repo(repo).unwrap();
+            if configured {
+                let wasm = DeployConfig { target: "aaaaa-aa".into(), source_path: "app.wasm".into(), mode: Default::default() };
+                assert!(crate::mirror::set_deploy_configs(repo, 1, DeployConfigs { wasm: Some(wasm), evm: None }));
+            }
+            let branch = store::head_target(repo).unwrap();
+            let c1 = store::commit_file_for_tests(repo, "app.wasm", b"1", None);
+            let tree = String::from_utf8(store::get_object_stored(&c1).unwrap().content()[5..45].to_vec()).unwrap();
+            let body = format!("tree {tree}\nparent {}\n\n{}\n", store::oid_hex(&c1), "m".repeat(MESSAGE));
+            let c2 = store::put_object(ObjectType::Commit, body.as_bytes());
+            let commands = vec![Command { old: Some(c1), new: Some(c2), refname: branch }];
+            prepare(repo, &Request { commands, cert: None, pack_start: 0 }, &[], check)
+                .map(|checked| checked.instructions())
+                .map_err(|(report, _)| String::from_utf8_lossy(&report).into_owned())
+        };
+        let plain = read("unmeasured-push", false, &mut |_| Ok(())).unwrap();
+        let measured = read("measured-push", true, &mut |_| Ok(())).unwrap();
+        assert!(measured >= plain + MESSAGE as u64, "{measured} instructions measured, {plain} without");
+        let mut short = |p: pack::Progress| match p.instructions > plain + 4096 {
+            true => Err("the balance covers no more".to_string()),
+            false => Ok(()),
+        };
+        let report = read("refused-measure", true, &mut short).unwrap_err();
+        assert!(report.contains("unpack the balance covers no more"), "{report}");
     }
 
     /// The deploy branch moves forward only, by any push: a delete of it
