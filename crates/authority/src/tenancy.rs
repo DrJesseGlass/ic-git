@@ -1673,15 +1673,17 @@ pub async fn propose_policy_change(
         if matches!(change, PolicyChange::WasmDeploy { .. } | PolicyChange::DeployMode { .. } | PolicyChange::EvmDeploy { .. }) {
             apply = Some(change.clone());
         }
-        if matches!(change, PolicyChange::SiteRoot { .. }) {
+        if let PolicyChange::SiteRoot { root } = &change {
             // The git side keeps the site config, and may not take it (it
             // is away, or frozen for the move): the change stays pending,
             // ballots and all, until it has (`apply_site_root`), so the
             // next approval applies one it did not take rather than its
-            // votes going with it.
+            // votes going with it. The round that reached it is numbered,
+            // so that only an application of this round clears it.
             if !pending {
                 list.push(change.clone());
             }
+            site_round_reached(repo, root);
             apply = Some(change);
         } else {
             VoteStore { repo }.save(&subj, Vec::new());
@@ -1706,8 +1708,23 @@ pub async fn propose_policy_change(
 /// serve from it, and clear the change once it has. If it has not, the
 /// change stays pending with its ballots, and the next approval of it
 /// applies it.
+///
+/// What it applies and clears is the round of the change that has reached
+/// its votes, as numbered when it reached them (`site_round_reached`) and
+/// read before the git side is asked. Two approvals of a reached root can
+/// each be applying it at once; once one has cleared it, a voter may
+/// propose the same root again, a new round short of its votes. The other
+/// application, answered later, finds a round of another number, or none,
+/// and leaves it and its ballots be; one that starts only once its round
+/// is gone (its ballot's flush awaited first) finds no round that has
+/// reached, and asks nothing.
 pub async fn apply_site_root(repo: &str, change: &PolicyChange) -> Result<(), String> {
     let PolicyChange::SiteRoot { root } = change else {
+        return Ok(());
+    };
+    let Some(round) = site_rounds(repo).get(root).copied() else {
+        // Applied (or withdrawn) by another ballot since this one reached
+        // it: a later round of the same root is not this ballot's.
         return Ok(());
     };
     let failed = match crate::to_git::set_site(repo, root.clone()).await {
@@ -1722,17 +1739,59 @@ pub async fn apply_site_root(repo: &str, change: &PolicyChange) -> Result<(), St
         ));
     }
     // Read again: other ballots may have landed while the git side
-    // answered, and one of them may have applied it already.
+    // answered. Cleared only if the round this applied is still the one
+    // pending: another application may have cleared it, and a new round of
+    // the same root begun.
+    if site_rounds(repo).get(root) != Some(&round) {
+        return Ok(());
+    }
     if let Some(mut m) = meta(repo) {
         let mut list = pending_changes(repo, &m);
-        if list.contains(change) {
-            VoteStore { repo }.save(&change.subject(), Vec::new());
-            list.retain(|p| p != change);
-            save_pending(repo, &mut m, &list);
-            save_meta(repo, &m);
-        }
+        VoteStore { repo }.save(&change.subject(), Vec::new());
+        list.retain(|p| p != change);
+        save_pending(repo, &mut m, &list);
+        save_meta(repo, &m);
     }
     Ok(())
+}
+
+/// The rounds of a repo's pending site roots that have reached their
+/// votes: root -> the round's number. A round is numbered when its votes
+/// first reach it and keeps the number until it leaves the pending list
+/// (`save_pending`), applied, withdrawn or dropped; the same root proposed
+/// again is a new round, numbered anew if it reaches. Numbers come from
+/// one counter and are never reused.
+const SITE_ROUNDS: &str = "tenancy:site-rounds:";
+const SITE_ROUND_NEXT: &str = "tenancy:site-round-next";
+
+fn site_rounds_key(repo: &str) -> String {
+    format!("{SITE_ROUNDS}{repo}")
+}
+
+fn site_rounds(repo: &str) -> BTreeMap<String, u64> {
+    crate::kv::get_json(&site_rounds_key(repo)).unwrap_or_default()
+}
+
+fn save_site_rounds(repo: &str, rounds: &BTreeMap<String, u64>) {
+    if rounds.is_empty() {
+        crate::kv::remove(&site_rounds_key(repo));
+    } else {
+        crate::kv::set_json(&site_rounds_key(repo), rounds);
+    }
+}
+
+/// The pending site root `root` has reached its votes: its round's number,
+/// given now if this is the ballot that first reached it.
+fn site_round_reached(repo: &str, root: &str) -> u64 {
+    let mut rounds = site_rounds(repo);
+    if let Some(n) = rounds.get(root) {
+        return *n;
+    }
+    let n: u64 = crate::kv::get_json(SITE_ROUND_NEXT).unwrap_or(1);
+    crate::kv::set_json(SITE_ROUND_NEXT, &(n + 1));
+    rounds.insert(root.to_string(), n);
+    save_site_rounds(repo, &rounds);
+    n
 }
 
 /// Where a repo's pending policy changes are kept: apart from its record
@@ -1768,6 +1827,13 @@ fn save_pending(repo: &str, m: &mut RepoMeta, list: &[PolicyChange]) {
         crate::kv::remove(&pending_key(repo));
     } else {
         crate::kv::set_json(&pending_key(repo), &list);
+    }
+    // A site root's round ends as it leaves the list, however it leaves.
+    let mut rounds = site_rounds(repo);
+    let before = rounds.len();
+    rounds.retain(|root, _| list.iter().any(|c| matches!(c, PolicyChange::SiteRoot { root: r } if r == root)));
+    if rounds.len() != before {
+        save_site_rounds(repo, &rounds);
     }
 }
 
@@ -3945,6 +4011,68 @@ mod tests {
         assert!(propose_site("t-site-gov", &alice, "app").unwrap().reached);
         assert_eq!(site_root("t-site-gov").as_deref(), Some("app"));
         assert!(proposals("t-site-gov").is_empty());
+        crate::to_git::set_test_side(None);
+    }
+
+    /// An application of a site root clears the round whose votes it
+    /// applied and no other. Two approvals of a reached root can each be
+    /// applying it, the change pending while the git side answers; once one
+    /// has cleared it, a voter may propose the same root again, a new round
+    /// short of its votes, and the other application, landing later, must
+    /// leave that round and its ballots be. So must one that starts only
+    /// after its round was applied: its ballot's other work (the mirrors'
+    /// flush) awaits first.
+    #[test]
+    fn a_site_roots_application_clears_only_the_round_it_applied() {
+        let git = Rc::new(Flaky::new());
+        crate::to_git::set_test_side(Some(git.clone()));
+        let repo = "t-site-round";
+        let (alice, v1, v2, app) = (p(177), p(178), p(179), p(180));
+        credit(&alice, 10_000_000_000);
+        create_repo(repo, &alice, false).unwrap();
+        add_member(repo, &alice, false, v1, Role::Voter).unwrap();
+        add_member(repo, &alice, false, v2, Role::Voter).unwrap();
+        set_app_canister(repo, app).unwrap();
+        set_required_votes(repo, &alice, false, 2).unwrap();
+        mark_governed(repo, &alice).unwrap();
+        let web = || PolicyChange::SiteRoot { root: "web".into() };
+
+        // Reached, and the git side did not take it: pending, reached.
+        assert!(!propose_site(repo, &v1, "web").unwrap().reached);
+        git.inject("set_site", Inject::NotDelivered);
+        assert!(propose_site(repo, &v2, "web").unwrap_err().contains("stays pending"));
+        assert!(proposals(repo)[0].reached);
+
+        // Alice's approval applies it; while its call to the git side is on
+        // its way, v1's approval applies it too, and v2 proposes it again.
+        git.meanwhile("set_site", move || {
+            use futures::FutureExt;
+            let (t, apply) = super::propose_policy_change(repo, &v1, web(), Vote::Approve, None).now_or_never().expect("ready").unwrap();
+            assert!(t.reached);
+            super::apply_site_root(repo, &apply.unwrap()).now_or_never().expect("ready").unwrap();
+            assert!(proposals(repo).is_empty(), "applied, by the approval that landed first");
+            let (t, _) = super::propose_policy_change(repo, &v2, web(), Vote::Approve, None).now_or_never().expect("ready").unwrap();
+            assert!(!t.reached, "a new round, one approval of two");
+        });
+        assert!(propose_site(repo, &alice, "web").unwrap().reached);
+        assert_eq!(site_root(repo).as_deref(), Some("web"));
+        let pending = proposals(repo);
+        assert_eq!(pending.len(), 1, "the new round stands");
+        assert_eq!((pending[0].approvals, pending[0].reached), (1, false));
+        assert_eq!(pending[0].ballots.len(), 1);
+
+        // An application that starts after its round was applied and a new
+        // one begun does nothing.
+        let (t, late) = propose_policy_change(repo, &v1, web(), Vote::Approve, None).unwrap();
+        assert!(t.reached);
+        assert!(propose_site(repo, &alice, "web").unwrap().reached);
+        assert!(proposals(repo).is_empty());
+        assert!(!propose_site(repo, &v2, "web").unwrap().reached);
+        let asked = git.count("set_site");
+        run(super::apply_site_root(repo, &late.unwrap())).unwrap();
+        assert_eq!(git.count("set_site"), asked, "nothing to apply: its round was");
+        assert_eq!(proposals(repo).len(), 1, "a later round is not the late application's to clear");
+        assert_eq!(proposals(repo)[0].approvals, 1);
         crate::to_git::set_test_side(None);
     }
 

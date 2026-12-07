@@ -909,7 +909,10 @@ themselves sole approver, and push anything:
   nothing. A `SiteRoot` is applied by the git side, which keeps the site
   config: one it did not take (it was away, or frozen for the move)
   stays pending, reported as reached, and the next approval of it
-  applies it. A change nobody could
+  applies it. Applying clears only the round that reached its votes:
+  two approvals may be applying it at once, and once one has cleared
+  it the same root proposed again is a new round, which the other,
+  answered later, leaves with its ballots. A change nobody could
   apply (`k` of 0 or above the approvers, an unknown mode, an install
   mode with no deploy config, a source that is not `.wasm`, removing a
   non-voter) is refused before any
