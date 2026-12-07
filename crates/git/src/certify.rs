@@ -1239,6 +1239,33 @@ mod tests {
         assert!(STATE.with(|s| s.borrow().exact.keys().all(|k| !k.starts_with("/site/web"))));
     }
 
+    /// A pushed tree that names a directory at paths that double is past
+    /// the walk's bounds: the push that serves it, and the rebuild after an
+    /// upgrade, end with the site declared uncertified, as past the cap,
+    /// rather than walking it in their message (which trapped every
+    /// upgrade); the other sites are certified as ever.
+    #[test]
+    fn a_site_past_the_walk_bounds_is_declared_and_the_rebuild_ends() {
+        for repo in ["web", "bomb"] {
+            store::create_repo(repo).unwrap();
+            crate::mirror::ungated_for_tests(repo);
+            site::set_config(repo, String::new()).unwrap();
+        }
+        site("web", b"<h1>web</h1>");
+        let index = store::put_object(ObjectType::Blob, b"<h1>bomb</h1>");
+        let mut doubled = store::put_object(ObjectType::Tree, b"");
+        for _ in 0..40 {
+            doubled = tree(&[("40000", "a", &doubled), ("40000", "b", &doubled)]);
+        }
+        commit("bomb", &tree(&[("100644", "index.html", &index), ("40000", "d", &doubled)]));
+        site_changed("bomb");
+        assert_eq!(kind_at("/site/bomb/index.html", None, "GET"), Kind::Skip);
+        rebuild();
+        assert_eq!(kind_at("/site/bomb/index.html", None, "GET"), Kind::Skip);
+        assert!(proves("/site/bomb/index.html", &["http_expr", "site", "bomb", "<*>"]));
+        assert!(served_as_certified("/site/web/index.html"));
+    }
+
     #[test]
     fn a_site_whose_name_sorts_between_another_and_its_pages_leaves_that_site_whole() {
         for repo in ["web", "web-2"] {

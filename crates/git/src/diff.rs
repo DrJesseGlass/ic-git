@@ -21,15 +21,14 @@
 //! it opens, since a pushed tree can name one small directory at many
 //! paths and be vast with no file in it. Past either bound the answer is
 //! the first of the changes, marked truncated, with no renames paired:
-//! the other path of one may lie in what was not walked.
+//! the other path of one may lie in what was not walked. The directories
+//! are counted, and the bytes of tree read, by the walker every walk of
+//! a pushed tree keeps to (`tree_walk`), as deep as it descends.
 
-use crate::object::{self, is_tree_mode, TreeEntry};
-use crate::store::{self, ObjectType, Oid};
+use crate::object::{is_tree_mode, TreeEntry};
+use crate::store::{self, Oid, StoredObject};
+use crate::tree_walk::{self, Opened, Stop, Walker};
 use std::collections::BTreeMap;
-
-/// How deep a tree may nest and be compared: git's own path limit allows
-/// far less, and the walk is a recursion.
-const MAX_DEPTH: usize = 128;
 
 /// One side of a change: the entry as the tree holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,13 +88,8 @@ pub struct Limits {
 /// A directory's entries by the name git orders them by: a directory's
 /// with a slash after it. So a file and a directory of one name are two
 /// entries, and the order of the walk is the order of the paths.
-fn entries(tree: Option<&Oid>) -> Result<BTreeMap<Vec<u8>, TreeEntry>, String> {
-    let Some(oid) = tree else { return Ok(BTreeMap::new()) };
-    let (ty, content) = store::get_object_parsed(oid).ok_or("tree object missing")?;
-    if ty != ObjectType::Tree {
-        return Err(format!("{} is not a tree", store::oid_hex(oid)));
-    }
-    Ok(object::tree_entries(&content)?
+fn keyed(entries: Vec<TreeEntry>) -> BTreeMap<Vec<u8>, TreeEntry> {
+    entries
         .into_iter()
         .map(|e| {
             let mut key = e.name.clone();
@@ -104,7 +98,7 @@ fn entries(tree: Option<&Oid>) -> Result<BTreeMap<Vec<u8>, TreeEntry>, String> {
             }
             (key, e)
         })
-        .collect())
+        .collect()
 }
 
 /// What an entry that is not a directory is: a file (whatever its
@@ -121,14 +115,14 @@ fn side(e: &TreeEntry) -> Side {
     Side { mode: e.mode.clone(), oid: e.oid }
 }
 
-struct Walk {
+struct Walk<L> {
     changes: Vec<Change>,
     limits: Limits,
-    dirs: usize,
+    walker: Walker<L>,
     truncated: bool,
 }
 
-impl Walk {
+impl<L: Fn(&Oid) -> Option<StoredObject>> Walk<L> {
     fn push(&mut self, path: Vec<u8>, status: Status, old: Option<&TreeEntry>, new: Option<&TreeEntry>) {
         if self.changes.len() >= self.limits.changes {
             self.truncated = true;
@@ -137,19 +131,29 @@ impl Walk {
         self.changes.push(Change { path, status, old_path: None, old: old.map(side), new: new.map(side) });
     }
 
+    /// One side's entries (none: the side is absent, and empty), or
+    /// `None` where the walk's bounds end it.
+    fn entries(&mut self, tree: Option<&Oid>, depth: usize) -> Result<Option<BTreeMap<Vec<u8>, TreeEntry>>, String> {
+        let Some(oid) = tree else { return Ok(Some(BTreeMap::new())) };
+        match self.walker.open(oid, depth) {
+            Ok(Opened::Tree(entries)) => Ok(Some(keyed(entries))),
+            Ok(Opened::Not(e)) => Err(e),
+            Err(Stop::Deep) => Err("tree nests too deep to compare".into()),
+            Err(Stop::Spent) => Ok(None),
+        }
+    }
+
     /// Compare two directories at `prefix` (either may be absent: the
     /// other is then added or deleted whole).
     fn dir(&mut self, prefix: &[u8], old: Option<&Oid>, new: Option<&Oid>, depth: usize) -> Result<(), String> {
-        if depth > MAX_DEPTH {
-            return Err("tree nests too deep to compare".into());
-        }
-        self.dirs += old.is_some() as usize + new.is_some() as usize;
-        if self.dirs > self.limits.dirs {
+        let Some(olds) = self.entries(old, depth)? else {
             self.truncated = true;
             return Ok(());
-        }
-        let olds = entries(old)?;
-        let news = entries(new)?;
+        };
+        let Some(news) = self.entries(new, depth)? else {
+            self.truncated = true;
+            return Ok(());
+        };
         let keys: std::collections::BTreeSet<&Vec<u8>> = olds.keys().chain(news.keys()).collect();
         for key in keys {
             if self.truncated {
@@ -160,6 +164,9 @@ impl Walk {
                 if o.oid == n.oid && o.mode == n.mode {
                     continue;
                 }
+            }
+            if prefix.len() + key.len() > tree_walk::MAX_PATH {
+                return Err("a path is too long to compare".into());
             }
             let mut path = prefix.to_vec();
             path.extend_from_slice(key);
@@ -181,7 +188,8 @@ impl Walk {
 /// The changes from tree `old` (none: the empty tree, as before a root
 /// commit) to tree `new`, within `limits`.
 pub fn tree_diff(old: Option<&Oid>, new: &Oid, limits: Limits) -> Result<TreeDiff, String> {
-    let mut walk = Walk { changes: Vec::new(), limits, dirs: 0, truncated: false };
+    let bounds = tree_walk::Bounds { dirs: limits.dirs, bytes: tree_walk::TREE_BYTES };
+    let mut walk = Walk { changes: Vec::new(), limits, walker: Walker::new(store::get_object_stored, bounds), truncated: false };
     if old != Some(new) {
         walk.dir(b"", old, Some(new), 0)?;
     }
@@ -230,6 +238,8 @@ fn renames(changes: Vec<Change>) -> Vec<Change> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::ObjectType;
+    use crate::tree_walk::MAX_DEPTH;
 
     const WIDE: Limits = Limits { changes: 100, dirs: 100 };
 
@@ -416,5 +426,16 @@ mod tests {
             t = tree(&[("40000", "d", &t)]);
         }
         assert!(tree_diff(None, &t, Limits { changes: 100, dirs: 1000 }).is_err());
+        // And a path longer than a walk names (`tree_walk::MAX_PATH`).
+        let long = |levels: usize| {
+            let mut t = tree(&[("100644", "f", &a)]);
+            for i in 0..levels {
+                let name = format!("{i}").repeat(1000);
+                t = tree(&[("40000", name.as_str(), &t)]);
+            }
+            t
+        };
+        assert!(tree_diff(None, &long(5), WIDE).err().is_some_and(|e| e.contains("too long")));
+        assert_eq!(tree_diff(None, &long(4), WIDE).unwrap().changes.len(), 1);
     }
 }

@@ -475,6 +475,29 @@ OUT=$(GIT_TERMINAL_PROMPT=0 git -C "$SW" push "http://ic:$ST@$HOST/e2e-super.git
 expect "a commit with a parent line after its author is refused" "$OUT" 'parent out of its place'
 expect "  ...and the branch stays" "$(git ls-remote "http://$HOST/e2e-super.git" refs/heads/main | cut -f1)" "^$SUPER_TIP\$"
 
+section "a site whose tree doubles"
+# Forty trees, each naming the one below at two paths, are 2^40
+# directories to a walk that follows paths (crates/git/src/tree_walk.rs).
+# The site is past the walk's bounds and declared uncertified, as a site
+# past its cap is; it stays in the store for every upgrade below, whose
+# rebuild walked it until it trapped.
+ic "$TEN" create_repo '("e2e-doubled")' >/dev/null
+DT=$(ic "$TEN" create_push_token '("e2e-doubled", null, null)' | ok_text)
+DW=$WORK/doubled
+git init -q -b main "$DW"
+DTREE=$(git -C "$DW" mktree </dev/null)
+for _ in $(seq 40); do
+  DTREE=$(printf '040000 tree %s\ta\n040000 tree %s\tb\n' "$DTREE" "$DTREE" | git -C "$DW" mktree)
+done
+DIDX=$(printf '<h1>doubled</h1>\n' | git -C "$DW" hash-object -w --stdin)
+DROOT=$(printf '100644 blob %s\tindex.html\n040000 tree %s\td\n' "$DIDX" "$DTREE" | git -C "$DW" mktree)
+git -C "$DW" update-ref refs/heads/main "$(git -C "$DW" -c user.name=E2E -c user.email=e2e@local commit-tree "$DROOT" -m doubled)"
+OUT=$(GIT_TERMINAL_PROMPT=0 git -C "$DW" push "http://ic:$DT@$HOST/e2e-doubled.git" main 2>&1 || true)
+expect "pushed" "$OUT" 'new branch'
+expect "  ...served as a site" "$(ic "$TEN" set_site '("e2e-doubled", "")')" 'Ok'
+expect "  ...at the raw host" "$(curl -s "http://$HOST/site/e2e-doubled/")" '<h1>doubled</h1>'
+expect "  ...and at the verifying gateway, declared uncertified" "$(curl -s "http://$G.localhost:$PORT/site/e2e-doubled/")" '<h1>doubled</h1>'
+
 section "operator guard"
 expect "tenant: evm_set_config refused" "$(ic "$TEN" evm_set_config '("x", "dfx_test_key", 11155111 : nat64, vec {})')" 'is not an operator'
 expect "tenant: evm_set_fee_fallback refused" "$(ic "$TEN" evm_set_fee_fallback '(opt record { max_fee_gwei = 50 : nat64; tip_gwei = 2 : nat64 })')" 'is not an operator'
