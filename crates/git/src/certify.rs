@@ -53,7 +53,18 @@
 //! browser sends: a request whose Host spells it otherwise (a port,
 //! capitals, a trailing dot) is routed to the site and given no entry
 //! made for another spelling, so it passes where the root wildcard
-//! answers and fails at a page.
+//! answers and fails at a page. A domain no site holds is answered 404
+//! (site.rs `host_of`), witnessed as the canister host's answers are:
+//! where an entry for the canister host is at its path, the gateway
+//! refuses it.
+//!
+//! Open (audit 2026-12-05; docs/TENANCY.md, "Custom domains"): the
+//! canister host's entries cover the response and not the Host, and the
+//! root wildcard declares no certification for any Host, so a replica
+//! that lies can pass at a domain what is certified for the canister host
+//! at the same path, or anything where only the root wildcard answers.
+//! Closing it is entries for each of the canister's own hosts with the
+//! Host covered, and the declaration moved to the paths that need it.
 //!
 //! The tree is heap state: rebuilt from stable memory at install and
 //! upgrade (`rebuild`) and recomputed for a site whenever what it serves
@@ -74,7 +85,9 @@
 //! at such a path would be one for every host, the certified ones too.
 //! So the sites with domains are first, within the upgrade's own message
 //! while they fit. A site that changes while it waits is certified then
-//! and there. `sites_to_certify` says how many wait. Each URL is certified with the answer `serve` builds for it,
+//! and there, as far as that message's budget goes (`IN_UPDATE`), as any
+//! change of a site is; what is left of it goes on in the steps.
+//! `sites_to_certify` says how many wait. Each URL is certified with the answer `serve` builds for it,
 //! from the blob one walk of the bundle found there (site.rs
 //! `Bundle::answer`), so the certified bytes and the served bytes are
 //! one function's answer. Body hashes are kept by blob, so a push that
@@ -292,6 +305,7 @@ struct Meter {
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     static STEP_PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    static CHANGE_PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
 impl Meter {
@@ -303,9 +317,15 @@ impl Meter {
         }
     }
 
-    /// No limit: a change of one site is one message.
-    fn unbounded() -> Meter {
-        Meter::new(u64::MAX)
+    /// A change of one site: as far as `IN_UPDATE` of the message it is
+    /// made in, the rest in a rebuild's steps (`site_entries`). Off the IC
+    /// a test sets a number of pages for it, apart from a step's.
+    fn change() -> Meter {
+        Meter {
+            limit: IN_UPDATE,
+            #[cfg(not(target_arch = "wasm32"))]
+            pages: std::cell::Cell::new(CHANGE_PAGES.with(|p| p.get())),
+        }
     }
 
     /// A page was certified.
@@ -339,7 +359,9 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::new(State { cap: SITE_FILE_CAP, cross_cap: CROSS_CAP, ..State::default() });
 }
 
-/// How many body hashes are kept before the cache starts over.
+/// How many body hashes are kept before the cache starts over. A site
+/// changed after that hashes every page again, which a change's budget
+/// holds to its message (`site_entries`).
 const BODY_CACHE: usize = 20_000;
 
 fn cert_response(res: &HttpResponse) -> CertResponse<'_> {
@@ -524,7 +546,8 @@ fn next_step(_chain: u64) {}
 
 /// What a site serves may have changed: its config, its domains, its
 /// served commit, a push, a ref an operator wrote. A site a rebuild has
-/// not reached is certified here, whole, and waits no longer.
+/// not reached is certified here, as far as the message's budget goes,
+/// and waits no longer than that (`site_entries`).
 pub fn site_changed(repo: &str) {
     // A repo with no site, before and after, has nothing here: a push to
     // it recomputes nothing.
@@ -580,18 +603,40 @@ fn domain_url(sub: &str) -> String {
     format!("/{sub}")
 }
 
-/// Whether the site had entries or has them now.
+/// Whether the site had entries or has them now. Its pages are certified
+/// as far as the message's budget goes (`Meter::change`), and the rest in
+/// the steps a rebuild takes (`step`), declared uncertified at the site's
+/// wildcard until then (`begin`): as the site in hand, or, when another
+/// site is, among those that wait. Until 2026-12 a change took what it
+/// took, in the message of the push or the call that made it: a site of
+/// large pages, each hashed again once the body cache had started over
+/// (`BODY_CACHE`), took that message past its instructions, and the trap
+/// undid the push's ref with it, every time (an audit low).
 fn site_entries(repo: &str) -> bool {
-    STATE.with(|s| {
+    let (entries, more) = STATE.with(|s| {
         let s = &mut *s.borrow_mut();
         let had = clear(s, repo);
         let (has, work) = begin(s, repo);
+        let mut more = false;
         if let Some(mut work) = work {
-            advance(s, &mut work, &Meter::unbounded());
-            finish(s, work);
+            if advance(s, &mut work, &Meter::change()) {
+                finish(s, work);
+            } else {
+                more = true;
+                if s.work.is_none() {
+                    s.work = Some(work);
+                } else {
+                    let undomained = site::get_config(repo).is_none_or(|c| c.domains.is_empty());
+                    s.pending.insert((undomained, work.repo));
+                }
+            }
         }
-        had || has
-    })
+        (had || has, more)
+    });
+    if more {
+        arm();
+    }
+    entries
 }
 
 /// Out with the old: every exact URL of the site, its wildcard, and its
@@ -1062,6 +1107,10 @@ mod tests {
 
     fn pages_a_step(n: usize) {
         STEP_PAGES.with(|p| p.set(n));
+    }
+
+    fn pages_a_change(n: usize) {
+        CHANGE_PAGES.with(|p| p.set(n));
     }
 
     /// Everything the tree holds: its leaves, each by the labels down to
@@ -1699,6 +1748,64 @@ mod tests {
         site_changed("b");
         assert_eq!(held(), whole);
         pages_a_step(usize::MAX);
+    }
+
+    /// A change of a site is held to its message's budget (`IN_UPDATE`):
+    /// a site too large to certify in one goes on in the rebuild's steps,
+    /// declared uncertified at its wildcard meanwhile, and ends where one
+    /// message's certification does. Until 2026-12 the change took what
+    /// it took, in the message of the push: a site of large pages, each
+    /// to be hashed again once the body cache was cleared at 20,000
+    /// hashes, took the push past its instructions, and the trap undid
+    /// the push's ref with it, every time (an audit low).
+    #[test]
+    fn a_change_of_a_site_goes_on_in_steps_past_its_budget() {
+        store::create_repo("big").unwrap();
+        crate::mirror::ungated_for_tests("big");
+        site("big", b"<h1>big</h1>");
+        site::set_config("big", String::new()).unwrap();
+        site::set_domains("big", vec!["big.example".into()]).unwrap();
+        rebuild();
+        site("big", b"<h1>big, again</h1>");
+        pages_a_change(3);
+        site::advance("big");
+        // Three pages in: the root, app/main.js, docs.
+        assert_eq!(sites_to_certify(), 1);
+        assert_eq!(kind_at("/site/big/app/main.js", None, "GET"), Kind::Response);
+        assert_eq!(kind_at("/site/big/index.html", None, "GET"), Kind::Skip);
+        assert!(most_specific("/site/big/index.html", None, "GET"));
+        while step(IN_UPDATE) {}
+        assert_eq!(sites_to_certify(), 0);
+        for sub in SITE_URLS {
+            assert!(served_as_certified(&format!("/site/big{sub}")), "{sub}");
+        }
+        assert!(served_at_domain_as_certified("big", "big.example", "GET", "index.html"));
+        let stepped = held();
+        pages_a_change(usize::MAX);
+        rebuild();
+        assert_eq!(held(), stepped);
+        // A change while a rebuild has another site in hand waits among
+        // the sites that wait, and the rebuild reaches it.
+        store::create_repo("other").unwrap();
+        crate::mirror::ungated_for_tests("other");
+        site("other", b"<h1>other</h1>");
+        site::set_config("other", String::new()).unwrap();
+        pages_a_step(3);
+        super::rebuild(IN_UPDATE);
+        assert_eq!(sites_to_certify(), 2);
+        let in_hand = STATE.with(|s| s.borrow().work.as_ref().map(|w| w.repo.clone()));
+        let changed = if in_hand.as_deref() == Some("big") { "other" } else { "big" };
+        pages_a_change(2);
+        site(changed, b"<h1>changed</h1>");
+        site::advance(changed);
+        assert!(STATE.with(|s| s.borrow().pending.iter().any(|(_, r)| r == changed)));
+        while step(IN_UPDATE) {}
+        assert_eq!(sites_to_certify(), 0);
+        for sub in SITE_URLS {
+            assert!(served_as_certified(&format!("/site/{changed}{sub}")), "{sub}");
+        }
+        pages_a_step(usize::MAX);
+        pages_a_change(usize::MAX);
     }
 
     /// A site that changes while a rebuild has not reached it, or is

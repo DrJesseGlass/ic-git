@@ -746,6 +746,14 @@ expect "  ...a name the site holds is not looked up again" "$(wc -l <"$DNS_ASKED
 BAL1=$(ten_balance)
 expect "  ...and the owner paid for the change" "$([ "$BAL1" -lt "$BAL0" ] && echo paid)" 'paid'
 refuse "  ...the other is gone" "$(curl -s "http://$HOST/.well-known/ic-domains")" 'www'
+# A domain no site holds -- given up, as www.app.example was just now,
+# while the boundary nodes may still route it here -- is served nothing
+# of the canister but the domains file (site.rs host_of). Until 2026-12
+# it was the canister's own host there: its sites, index and API.
+expect "a domain given up is served nothing: not a site under /site/" "$(at_host www.app.example /site/e2e-app/)" 'status_code = 404'
+refuse "  ...nor the index" "$(at_host www.app.example /)" 'repos:'
+expect "  ...nor the API" "$(at_host www.app.example /api/e2e-app/info)" 'status_code = 404'
+expect "  ...but the domains file" "$(at_host www.app.example /.well-known/ic-domains)" 'status_code = 200'
 
 ic "$TEN" set_required_votes '("e2e-app", 1 : nat32)' >/dev/null
 expect "votes required, nothing approved: 404" "$(served)" '^404'

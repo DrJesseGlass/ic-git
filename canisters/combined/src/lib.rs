@@ -127,15 +127,20 @@ fn route(req: &HttpRequest) -> Route {
         return if read { Route::Domains } else { Route::NotFound };
     }
     // A site at its own domain: the whole origin is the site, from its
-    // root, and nothing else of this canister is reached there.
-    if let Some(repo) = site::repo_for_host(http::get_header(&req.headers, "host")) {
-        if !read {
-            return Route::NotFound;
+    // root, and nothing else of this canister is reached there. At a
+    // domain no site holds, nothing at all (site::HostOf::Unheld).
+    match site::host_of(http::get_header(&req.headers, "host")) {
+        site::HostOf::Site(repo) => {
+            if !read {
+                return Route::NotFound;
+            }
+            return Route::Site {
+                repo,
+                path: site::domain_path(path).to_string(),
+            };
         }
-        return Route::Site {
-            repo,
-            path: site::domain_path(path).to_string(),
-        };
+        site::HostOf::Unheld => return Route::NotFound,
+        site::HostOf::Canister => {}
     }
     if path == "/" {
         return Route::Index;

@@ -832,7 +832,11 @@ fn a_push_is_taken_at_ingress_with_its_token_only() {
         };
         crate::push_at_ingress(&candid::encode_one(&req).unwrap())
     };
-    assert_eq!(at("www.example.com"), Ok(()));
+    assert_eq!(at("34koz-jyaaa-aaaab-ahejq-cai.icp0.io"), Ok(()), "at the canister's own host");
+    // At a domain no site holds nothing of the canister is served, a push
+    // included (site::HostOf::Unheld). Until 2026-12 it was taken in there
+    // as at the canister's own host.
+    assert!(at("www.example.com").unwrap_err().contains("only a push comes here"));
     // At a site's domain, where http_request_update refuses every push
     // before it is charged: not taken in. Until 2026-11 it was, and its
     // token's holder could send 2 MiB of it for nothing.
