@@ -841,7 +841,7 @@ fn a_push_is_taken_at_ingress_with_its_token_only() {
     // before it is charged: not taken in. Until 2026-11 it was, and its
     // token's holder could send 2 MiB of it for nothing.
     crate::site::set_config("ingress-b", "index.html".into()).unwrap();
-    crate::site::set_domains("ingress-b", vec!["www.example.com".into()]).unwrap();
+    crate::site::set_domains("ingress-b", vec!["www.example.com".into()], vec!["www.example.com".into()]).unwrap();
     let e = at("www.example.com").unwrap_err();
     assert!(e.contains("only a push comes here"), "{e}");
     assert_eq!(at("WWW.Example.com:443"), at("www.example.com"), "as the update reads the Host");
