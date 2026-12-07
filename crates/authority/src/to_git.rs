@@ -101,8 +101,8 @@ pub async fn set_site(repo: &str, root: String) -> Reply<Result<(), String>> {
 
 /// The site's own domains, the whole list. The caller has checked the
 /// right to name them; the git side checks the names and keeps them.
-pub async fn set_site_domains(repo: &str, domains: Vec<String>) -> Reply<Result<(), String>> {
-    via!(set_site_domains(repo, domains))
+pub async fn set_site_domains(repo: &str, domains: Vec<String>, proven: Vec<String>) -> Reply<Result<(), String>> {
+    via!(set_site_domains(repo, domains, proven))
 }
 
 /// The site's domains as the git side holds them (`None`: no site). Read
@@ -248,8 +248,8 @@ pub(crate) mod flaky {
             self.go("set_site", move || self.real.set_site(repo, root), Some(Err("refused by the git side".into())))
         }
 
-        fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>) -> Fut<'a, Reply<Result<(), String>>> {
-            self.go("set_site_domains", move || self.real.set_site_domains(repo, domains), Some(Err("refused by the git side".into())))
+        fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>) -> Fut<'a, Reply<Result<(), String>>> {
+            self.go("set_site_domains", move || self.real.set_site_domains(repo, domains, proven), Some(Err("refused by the git side".into())))
         }
 
         fn site_domains<'a>(&'a self, repo: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>> {

@@ -265,12 +265,15 @@ pub trait GitSide {
 
     /// Name the site's own domains (docs/TENANCY.md, "Custom domains"),
     /// replacing what it had: the whole list, so a lost answer is settled
-    /// by asking again. The authority decides who may and charges for it;
-    /// the git side refuses a list of more than `MAX_SITE_DOMAINS`
-    /// before it reads anything, checks each name, refuses one another
-    /// repo holds, and serves a request whose Host is one of them as the
-    /// site.
-    fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>) -> Fut<'a, Reply<Result<(), String>>>;
+    /// by asking again. The authority decides who may, charges for it, and
+    /// proves each name the list adds (its TXT record at
+    /// `_ic-git.<domain>` reads the repo's name): `proven` is those names.
+    /// The git side refuses a list of more than `MAX_SITE_DOMAINS`, or a
+    /// longer `proven`, before it reads anything, checks each name, moves
+    /// to this site a name another repo holds when it is proven (from one
+    /// other repo at a time) and refuses one that is not, and serves a
+    /// request whose Host is one of them as the site.
+    fn set_site_domains<'a>(&'a self, repo: &'a str, domains: Vec<String>, proven: Vec<String>) -> Fut<'a, Reply<Result<(), String>>>;
 
     /// The site's domains as the git side holds them, or `None` for a repo
     /// with no site. Read-only. The authority asks before it looks up the

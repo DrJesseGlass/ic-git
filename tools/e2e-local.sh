@@ -789,6 +789,27 @@ expect "a domain given up is served nothing: not a site under /site/" "$(at_host
 refuse "  ...nor the index" "$(at_host www.app.example /)" 'repos:'
 expect "  ...nor the API" "$(at_host www.app.example /api/e2e-app/info)" 'status_code = 404'
 expect "  ...but the domains file" "$(at_host www.app.example /.well-known/ic-domains)" 'status_code = 200'
+# A domain moves from one site to another in one call, with its proof
+# (docs/TENANCY.md, "Custom domains"): the holder loses that name and
+# nothing else, and the domain is served as the one site or the other,
+# each certified there as itself. Until 2026-12 a move was two calls, and
+# the domain answered the 404 above between them.
+expect "the site names the domain it gave up again" "$(ic "$TEN" set_site_domains '("e2e-app", vec { "app.example"; "www.app.example" })')" 'Ok'
+expect "another site is refused a held domain without its proof" "$(ic "$TEN" set_site_domains '("e2e-doubled", vec { "www.app.example" })')" 'www.app.example is not shown to be this site..?s: .*reads .{1,2}e2e-doubled'
+expect "  ...which stays the holder's" "$(at_host www.app.example /index.html)" 'X-Ic-Git-Repo"; "e2e-app".*status_code = 200'
+dns '{"a": {"_ic-git.app.example": ["e2e-app"], "_ic-git.www.app.example": ["e2e-doubled"]}, "b": {"_ic-git.app.example": ["other", "e2e-app"], "_ic-git.www.app.example": ["e2e-doubled"]}}'
+expect "with its proof the other site takes it, in one call" "$(ic "$TEN" set_site_domains '("e2e-doubled", vec { "www.app.example" })')" 'Ok'
+expect "  ...served there as that site" "$(at_host www.app.example /)" 'X-Ic-Git-Repo"; "e2e-doubled".*status_code = 200'
+expect "  ...the holder keeps its other domain" "$(flat "$(ic "$TEN" get_site '("e2e-app")' --query)")" 'domains = vec \{ "app.example" \}'
+expect "  ...served there as before" "$(at_host app.example /)" "X-Ic-Git-Commit\"; \"$TIP\".*status_code = 200"
+expect "  ...and certified by its Host" "$(at_host app.example /)" 'certified_request_headers:\[\\"host\\"\].*"IC-Certificate"'
+expect "  ...and the domains file lists each once" "$(curl -s "http://$HOST/.well-known/ic-domains" | tr '\n' ' ')" '^app.example www.app.example $'
+dns '{"a": {"_ic-git.app.example": ["e2e-app"], "_ic-git.www.app.example": ["e2e-app"]}, "b": {"_ic-git.app.example": ["other", "e2e-app"], "_ic-git.www.app.example": ["e2e-app"]}}'
+expect "the first site takes it back with its own proof" "$(ic "$TEN" set_site_domains '("e2e-app", vec { "app.example"; "www.app.example" })')" 'Ok'
+expect "  ...served there as that site" "$(at_host www.app.example /index.html)" "X-Ic-Git-Commit\"; \"$TIP\".*status_code = 200"
+expect "  ...certified for its Host in the call that moved it" "$(at_host www.app.example /index.html)" 'certified_request_headers:\[\\"host\\"\].*"IC-Certificate"'
+expect "  ...and the other site holds no domain" "$(flat "$(ic "$TEN" get_site '("e2e-doubled")' --query)")" 'domains = vec \{\}'
+expect "one domain is kept for the cut, again" "$(ic "$TEN" set_site_domains '("e2e-app", vec { "app.example" })')" 'Ok'
 
 ic "$TEN" set_required_votes '("e2e-app", 1 : nat32)' >/dev/null
 expect "votes required, nothing approved: 404" "$(served)" '^404'

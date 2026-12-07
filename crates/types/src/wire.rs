@@ -105,8 +105,11 @@ messages! {
     SetApproved = "set_approved" -> () { repo: String, seq: u64, approved: Option<Vec<String>>, retry: Option<Retry> }
     /// `GitSide::set_site`.
     SetSite = "set_site" -> Result<(), String> { repo: String, root: String }
-    /// `GitSide::set_site_domains`.
-    SetSiteDomains = "set_site_domains" -> Result<(), String> { repo: String, domains: Vec<String> }
+    /// `GitSide::set_site_domains`. `proven` came in 2026-12: an
+    /// authority from before it sends none, and a git side from before it
+    /// ignores it; either way a domain another site holds is refused, as
+    /// it was before.
+    SetSiteDomains = "set_site_domains" -> Result<(), String> { repo: String, domains: Vec<String>, proven: Option<Vec<String>> }
     /// `GitSide::check_new_repo`.
     CheckNewRepo = "check_new_repo" -> Result<String, String> { name: String }
     /// `GitSide::create_repo`.
@@ -209,5 +212,23 @@ mod tests {
             Err(Failure::Lost(e)) => assert!(e.contains("undecodable"), "{e}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// `SetSiteDomains` before `proven` (2026-12): what an authority from
+    /// before it sends reads as no name proven, and what one from after
+    /// sends reads, at a git side from before, as the list alone.
+    #[test]
+    fn set_site_domains_reads_across_proven() {
+        #[derive(CandidType, Deserialize)]
+        struct Before {
+            repo: String,
+            domains: Vec<String>,
+        }
+        let old = candid::encode_one(Before { repo: "r".into(), domains: vec!["a.example".into()] }).unwrap();
+        let m: SetSiteDomains = candid::decode_one(&old).unwrap();
+        assert_eq!((m.repo.as_str(), m.domains.as_slice(), m.proven), ("r", &["a.example".to_string()][..], None));
+        let new = candid::encode_one(SetSiteDomains { repo: "r".into(), domains: vec!["a.example".into()], proven: Some(vec!["a.example".into()]) }).unwrap();
+        let m: Before = candid::decode_one(&new).unwrap();
+        assert_eq!((m.repo.as_str(), m.domains.as_slice()), ("r", &["a.example".to_string()][..]));
     }
 }

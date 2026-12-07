@@ -56,7 +56,10 @@
 //! answers and fails at a page. A domain no site holds is answered 404
 //! (site.rs `host_of`), witnessed as the canister host's answers are:
 //! where an entry for the canister host is at its path, the gateway
-//! refuses it.
+//! refuses it. A domain that moves from one site to another (site.rs
+//! `set_domains`, with its proof) moves in one message: the holder's
+//! entries at it go and the taker's are made (`domains_taken`), so no
+//! certified state has it no site's, or still the holder's.
 //!
 //! Open (audit 2026-12-05; docs/TENANCY.md, "Custom domains"): the
 //! canister host's entries cover the response and not the Host, and the
@@ -554,6 +557,57 @@ pub fn site_changed(repo: &str) {
     if site_entries(repo) {
         STATE.with(|s| between(&mut s.borrow_mut()));
         publish();
+    }
+}
+
+/// Domains moved from `holder`'s site to `repo`'s, in one change of the
+/// configs (site.rs `set_domains`): the holder's entries at `lost` go,
+/// and nothing else of it is touched, its other domains and its pages at
+/// the canister host keeping their entries as they are; `repo`'s site is
+/// certified as any change of a site is. Both in this message, so no
+/// certified state has the domain with neither site's entries, or with
+/// the holder's still in the tree, where a replica that lies could pass
+/// the holder's page at it.
+///
+/// The holder's entries come out without a walk of its bundle: at most
+/// one site's domain entries (`DOMAIN_ENTRY_CAP`), each about 1.1 million
+/// instructions, before the taker's change starts on its budget, which
+/// is the message's instruction count (`Meter::change`): what they take
+/// is taken from that budget, not added to the message.
+pub fn domains_taken(repo: &str, holder: &str, lost: &[String]) {
+    STATE.with(|s| drop_hosts(&mut s.borrow_mut(), holder, lost));
+    site_entries(repo);
+    STATE.with(|s| between(&mut s.borrow_mut()));
+    publish();
+}
+
+/// Out with a site's entries at some of its domains, and their place in
+/// its turn of a rebuild: the pages it made there so far (in hand, or
+/// waiting after a change of its own was cut short), and the ones it
+/// would make. A site left with no entries at any domain, and none to
+/// make, has none here, as one that never had a domain.
+fn drop_hosts(s: &mut State, repo: &str, lost: &[String]) {
+    if let Some(w) = s.work.as_mut().filter(|w| w.repo == repo) {
+        w.hosts.retain(|h| !lost.contains(h));
+    }
+    let Some(d) = s.domains.get_mut(repo) else { return };
+    d.exact.retain(|(host, _, path), c| {
+        let keep = !lost.contains(host);
+        if !keep {
+            delete(&HttpCertificationPath::exact(path.clone()), c);
+        }
+        keep
+    });
+    d.miss.retain(|(host, _), c| {
+        let keep = !lost.contains(host);
+        if !keep {
+            delete(&HttpCertificationPath::wildcard(""), c);
+        }
+        keep
+    });
+    let making = s.work.as_ref().is_some_and(|w| w.repo == repo && !w.hosts.is_empty());
+    if d.exact.is_empty() && d.miss.is_empty() && !making {
+        s.domains.remove(repo);
     }
 }
 
@@ -1302,8 +1356,8 @@ mod tests {
         rebuild();
         // Before any domain: the index at / is declared, like the rest.
         assert_eq!(kind_at("/", None, "GET"), Kind::Skip);
-        site::set_domains("web", vec!["app.example".into(), "www.app.example".into()]).unwrap();
-        site::set_domains("other", vec!["other.example".into()]).unwrap();
+        site::set_domains("web", vec!["app.example".into(), "www.app.example".into()], vec![]).unwrap();
+        site::set_domains("other", vec!["other.example".into()], vec![]).unwrap();
         // Each URL of each site, for each of its hosts and both methods,
         // as the gateway would recompute it from the forwarded request.
         for (repo, host) in [("web", "app.example"), ("web", "www.app.example"), ("other", "other.example")] {
@@ -1389,8 +1443,8 @@ mod tests {
         assert!(STATE.with(|s| s.borrow().cross.keys().all(|(h, _, p)| h == "other.example" || p.starts_with("/site/"))));
         // Domains off: the entries, the shadows and the crosses go, the
         // index is declared again.
-        site::set_domains("web", vec![]).unwrap();
-        site::set_domains("other", vec![]).unwrap();
+        site::set_domains("web", vec![], vec![]).unwrap();
+        site::set_domains("other", vec![], vec![]).unwrap();
         assert_eq!(kind_at("/", None, "GET"), Kind::Skip);
         assert!(proves("/index.html", &["http_expr", "<*>"]));
         assert!(STATE.with(|s| s.borrow().domains.is_empty() && s.borrow().shadow.is_empty() && s.borrow().cross.is_empty()));
@@ -1442,7 +1496,7 @@ mod tests {
             site::set_config(repo, String::new()).unwrap();
         }
         rebuild();
-        site::set_domains("web", vec!["app.example".into()]).unwrap();
+        site::set_domains("web", vec!["app.example".into()], vec![]).unwrap();
         let host = Some("app.example");
         // The rule itself: the root wildcard's 404 is the most specific
         // entry at a path nobody has, and is not under /site, whatever
@@ -1541,7 +1595,7 @@ mod tests {
         site_changed("bare");
         assert_eq!(root(), before);
         // Domains off: nothing of the domain is left under /site.
-        site::set_domains("web", vec![]).unwrap();
+        site::set_domains("web", vec![], vec![]).unwrap();
         assert!(STATE.with(|s| s.borrow().cross.is_empty() && s.borrow().cross_wild.is_empty()));
         assert!(served_as_certified("/site/web/index.html"));
     }
@@ -1560,8 +1614,8 @@ mod tests {
         let only = store::put_object(ObjectType::Blob, b"only");
         commit("other", &tree(&[("100644", "index.html", &index), ("100644", "only.txt", &only)]));
         rebuild();
-        site::set_domains("web", vec!["app.example".into()]).unwrap();
-        site::set_domains("other", vec!["other.example".into()]).unwrap();
+        site::set_domains("web", vec!["app.example".into()], vec![]).unwrap();
+        site::set_domains("other", vec!["other.example".into()], vec![]).unwrap();
         let (app, other) = (Some("app.example"), Some("other.example"));
         let counts = || STATE.with(|s| (s.borrow().cross_wild.len(), s.borrow().cross.len()));
         let at = |cap: usize| {
@@ -1631,7 +1685,7 @@ mod tests {
             site(repo, format!("<h1>{repo}</h1>").as_bytes());
             site::set_config(repo, String::new()).unwrap();
         }
-        site::set_domains("b", vec!["b.example".into()]).unwrap();
+        site::set_domains("b", vec!["b.example".into()], vec![]).unwrap();
         rebuild();
         let whole = held();
 
@@ -1700,8 +1754,8 @@ mod tests {
         let page = |b: &[u8]| store::put_object(ObjectType::Blob, b);
         commit("b", &tree(&[("100644", "index.html", &page(b"b"))]));
         commit("c", &tree(&[("100644", "index.html", &page(b"c")), ("100644", "own.txt", &page(b"own"))]));
-        site::set_domains("b", vec!["b.example".into()]).unwrap();
-        site::set_domains("c", vec!["c.example".into()]).unwrap();
+        site::set_domains("b", vec!["b.example".into()], vec![]).unwrap();
+        site::set_domains("c", vec!["c.example".into()], vec![]).unwrap();
         // b is two pages: the root and index.html.
         pages_a_step(2);
         super::rebuild(IN_UPDATE);
@@ -1740,7 +1794,7 @@ mod tests {
         let b = tree(&[("100644", "index.html", &other)]);
         let site_dir = tree(&[("40000", "b", &b)]);
         commit("a", &tree(&[("100644", "index.html", &other), ("40000", "site", &site_dir)]));
-        site::set_domains("a", vec!["a.example".into()]).unwrap();
+        site::set_domains("a", vec!["a.example".into()], vec![]).unwrap();
         rebuild();
         let whole = held();
         // a is five pages: the root, index.html, site/b, site/b/ and
@@ -1777,6 +1831,89 @@ mod tests {
         pages_a_step(usize::MAX);
     }
 
+    /// A domain one site takes from another with its proof (site.rs
+    /// `set_domains`) moves in the message that takes it: the taker's
+    /// pages are certified there for the domain, the holder's entries at
+    /// it go, and nothing else of the holder, or of any other site, is
+    /// touched. The tree is then the one a rebuild of the sites as they
+    /// are makes, with no entry left that passes the old site's page at
+    /// the domain. The same while a rebuild has the holder in hand, and
+    /// while the holder waits with pages a change of its own made there.
+    #[test]
+    fn a_domain_taken_moves_its_entries_in_the_message_that_takes_it() {
+        for repo in ["a", "b", "c"] {
+            store::create_repo(repo).unwrap();
+            crate::mirror::ungated_for_tests(repo);
+            site(repo, format!("<h1>{repo}</h1>").as_bytes());
+            site::set_config(repo, String::new()).unwrap();
+        }
+        let names = |l: &[&str]| l.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+        site::set_domains("a", names(&["app.example", "www.app.example"]), vec![]).unwrap();
+        site::set_domains("c", names(&["c.example"]), vec![]).unwrap();
+        rebuild();
+        // Everything but b's entries and a's at app.example.
+        let kept = || {
+            STATE.with(|s| {
+                let s = s.borrow();
+                let a = s.domains.get("a").map(|d| {
+                    let exact: Vec<_> = d.exact.iter().filter(|((h, _, _), _)| h != "app.example").collect();
+                    let miss: Vec<_> = d.miss.iter().filter(|((h, _), _)| h != "app.example").collect();
+                    format!("{exact:?} {miss:?}")
+                });
+                let c = s.domains.get("c").map(|d| format!("{:?} {:?}", d.exact, d.miss));
+                let exact: Vec<_> = s.exact.iter().filter(|(url, _)| !url.starts_with("/site/b")).collect();
+                let sites: Vec<_> = s.sites.iter().filter(|(repo, _)| *repo != "b").collect();
+                format!("{a:?} {c:?} {exact:?} {sites:?}")
+            })
+        };
+        let before = kept();
+        site::set_domains("b", names(&["app.example"]), names(&["app.example"])).unwrap();
+        assert_eq!(kept(), before, "the holder's other domain and its pages, and c, as they were");
+        for sub in ["", "index.html", "docs/", "docs/a.txt"] {
+            for method in METHODS {
+                assert!(served_at_domain_as_certified("b", "app.example", method, sub), "{method} {sub:?}");
+            }
+            assert!(most_specific(&domain_url(sub), Some("app.example"), "GET"), "{sub:?}");
+            assert!(served_at_domain_as_certified("a", "www.app.example", "GET", sub), "{sub:?}");
+        }
+        assert!(STATE.with(|s| s.borrow().domains["a"].exact.keys().all(|(h, _, _)| h == "www.app.example")));
+        let moved = held();
+        rebuild();
+        assert_eq!(held(), moved, "nothing of a's is left at app.example");
+
+        // A rebuild has a in hand, three pages in, its entries at
+        // www.app.example among them; b takes the domain.
+        pages_a_step(3);
+        super::rebuild(IN_UPDATE);
+        assert_eq!(STATE.with(|s| s.borrow().work.as_ref().map(|w| w.repo.clone())).as_deref(), Some("a"));
+        assert!(STATE.with(|s| s.borrow().domains["a"].exact.keys().any(|(h, _, _)| h == "www.app.example")));
+        site::set_domains("b", names(&["app.example", "www.app.example"]), names(&["www.app.example"])).unwrap();
+        assert!(STATE.with(|s| !s.borrow().domains.contains_key("a")), "what a had made there is gone");
+        assert!(STATE.with(|s| s.borrow().work.as_ref().is_some_and(|w| w.repo == "a" && w.hosts.is_empty())), "and its turn makes no more");
+        for method in METHODS {
+            assert!(served_at_domain_as_certified("b", "www.app.example", method, "index.html"), "{method}");
+        }
+        // c waits, with two pages a push of its own made at c.example; b
+        // takes that domain too.
+        pages_a_change(2);
+        site("c", b"<h1>c, again</h1>");
+        site::advance("c");
+        assert!(STATE.with(|s| s.borrow().pending.iter().any(|(_, r)| r == "c")));
+        assert!(STATE.with(|s| s.borrow().domains.get("c").is_some_and(|d| !d.exact.is_empty())));
+        pages_a_change(usize::MAX);
+        site::set_domains("b", names(&["app.example", "www.app.example", "c.example"]), names(&["c.example"])).unwrap();
+        assert!(STATE.with(|s| !s.borrow().domains.contains_key("c")));
+        while step(IN_UPDATE) {}
+        assert_eq!(sites_to_certify(), 0);
+        for host in ["app.example", "www.app.example", "c.example"] {
+            assert!(served_at_domain_as_certified("b", host, "GET", "docs/a.txt"), "{host}");
+        }
+        let stepped = held();
+        pages_a_step(usize::MAX);
+        rebuild();
+        assert_eq!(held(), stepped);
+    }
+
     /// A change of a site is held to its message's budget (`IN_UPDATE`):
     /// a site too large to certify in one goes on in the rebuild's steps,
     /// declared uncertified at its wildcard meanwhile, and ends where one
@@ -1791,7 +1928,7 @@ mod tests {
         crate::mirror::ungated_for_tests("big");
         site("big", b"<h1>big</h1>");
         site::set_config("big", String::new()).unwrap();
-        site::set_domains("big", vec!["big.example".into()]).unwrap();
+        site::set_domains("big", vec!["big.example".into()], vec![]).unwrap();
         rebuild();
         site("big", b"<h1>big, again</h1>");
         pages_a_change(3);
@@ -1884,7 +2021,7 @@ mod tests {
             site::set_config(repo, String::new()).unwrap();
         }
         rebuild();
-        site::set_domains("web", vec!["app.example".into()]).unwrap();
+        site::set_domains("web", vec!["app.example".into()], vec![]).unwrap();
         let shadows = || STATE.with(|s| s.borrow().shadow.clone());
         let (before, root_before) = (shadows(), root());
         assert!(before.contains_key("/docs/a.txt") && before.contains_key("/"));
@@ -1902,7 +2039,7 @@ mod tests {
         assert_eq!(certify(&site::index_response(), None), Some(after["/"]));
         assert!(most_specific("/", None, "GET") && most_specific("/docs/a.txt", None, "GET"));
         // Domains off: every shadow leaves the tree.
-        site::set_domains("web", vec![]).unwrap();
+        site::set_domains("web", vec![], vec![]).unwrap();
         assert!(shadows().is_empty());
         assert_eq!(kind_at("/", None, "GET"), Kind::Skip);
     }
@@ -1921,7 +2058,7 @@ mod tests {
         commit("web", &root_tree);
         site::set_config("web", String::new()).unwrap();
         rebuild();
-        site::set_domains("web", vec!["app.example".into()]).unwrap();
+        site::set_domains("web", vec!["app.example".into()], vec![]).unwrap();
         for (path, sub) in [("/api/repos", "api/repos"), ("/feed", "feed"), ("/web.git/info/refs", "web.git/info/refs")] {
             // The domain's page is an exact leaf at the path.
             assert!(served_at_domain_as_certified("web", "app.example", "GET", sub), "{path}");
@@ -1936,7 +2073,7 @@ mod tests {
         // A route the site has no page at is under the root wildcard still.
         assert!(proves("/api/other", &["http_expr", "<*>"]));
         // Domains off: the declarations at the leaves go with the pages.
-        site::set_domains("web", vec![]).unwrap();
+        site::set_domains("web", vec![], vec![]).unwrap();
         assert!(proves("/api/repos", &["http_expr", "<*>"]));
         assert!(STATE.with(|s| s.borrow().shadow.is_empty()));
     }

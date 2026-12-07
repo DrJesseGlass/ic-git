@@ -875,6 +875,12 @@ The two canisters:
           side keeps the config and serves by it, as before. It is a
           direct call, not a mirror: there is no state on the authority
           for a timer to resend, and the caller is told to try again.
+          `set_site_domains` crosses the same way, with the names the
+          authority proved in the call (`proven`, 2026-12; docs/
+          TENANCY.md, "Custom domains"): the git side moves a domain
+          another site holds to this one only when it is among them. A
+          side from before the field refuses every held name, as both
+          did before, whichever of the two it is.
         - HTTP: the git canister serves git, `/site/` and the git half of
           `/api`; the authority its half of `/api` and `/feed`. Each
           answers 404 for the other's routes; clients learn both hosts in

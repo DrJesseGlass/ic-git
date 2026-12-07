@@ -193,7 +193,7 @@ async fn set_site(m: wire::SetSite) -> Result<(), String> {
 /// decided who may.
 #[ic_cdk::update(guard = "from_authority")]
 async fn set_site_domains(m: wire::SetSiteDomains) -> Result<(), String> {
-    answered(GIT.set_site_domains(&m.repo, m.domains).await)
+    answered(GIT.set_site_domains(&m.repo, m.domains, m.proven.unwrap_or_default()).await)
 }
 
 /// `GitSide::check_new_repo`: would the repo be created? Its label.
@@ -1111,10 +1111,10 @@ mod tests {
     /// answered 404, at every path but the domains file: the canister's
     /// own routes, its sites under `/site/` among them, answer at its own
     /// hosts only. Until 2026-12 such a Host -- a domain its site gave up
-    /// and the boundary nodes still route here, or one being moved from
-    /// one site to another -- fell through to them, and any site here,
-    /// the index and the API were served on that domain's origin (an
-    /// audit medium).
+    /// and the boundary nodes still route here, or, while a move was two
+    /// changes, one being moved from one site to another -- fell through
+    /// to them, and any site here, the index and the API were served on
+    /// that domain's origin (an audit medium).
     #[test]
     fn a_domain_nobody_holds_is_served_nothing() {
         use ic_dev_kit_rs::http::HttpRequest;
@@ -1129,7 +1129,7 @@ mod tests {
         let commit = store::put_object(ObjectType::Commit, format!("tree {}\n\nweb\n", store::oid_hex(&tree)).as_bytes());
         store::set_ref("web", &store::head_target("web").unwrap(), commit).unwrap();
         site::set_config("web", String::new()).unwrap();
-        site::set_domains("web", vec!["held.example".into()]).unwrap();
+        site::set_domains("web", vec!["held.example".into()], vec![]).unwrap();
         let get = |host: Option<&str>, url: &str| {
             let headers = host.map(|h| vec![("host".to_string(), h.to_string())]).unwrap_or_default();
             let res = super::routed(&HttpRequest { method: "GET".into(), url: url.into(), headers, body: vec![] });
