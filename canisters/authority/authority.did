@@ -80,6 +80,7 @@ type PolicyChange = variant {
   WasmDeploy : record { target : text; source_path : text };
   DeployMode : record { mode : text };
   EvmDeploy : record { source_path : text; gas_limit : nat64 };
+  SiteRoot : record { root : text };
 };
 type Proposal = record {
   change : PolicyChange;

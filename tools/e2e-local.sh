@@ -1024,6 +1024,9 @@ expect "owner: transfer locked" "$(ic "$TEN" transfer_repo "(\"e2e-app\", princi
 expect "owner: deploy config locked" "$(ic "$TEN" set_wasm_deploy '("e2e-app", "app", "other.wat")')" 'propose_policy_change'
 expect "owner: EVM deploy config locked" "$(ic "$TEN" set_evm_deploy '("e2e-app", "token.hex", 3000000 : nat64)')" 'propose_policy_change \(EvmDeploy\)'
 expect "owner: install mode locked" "$(ic "$TEN" set_deploy_mode '("e2e-app", "reinstall")')" 'propose_policy_change'
+expect "owner: site root locked" "$(ic "$TEN" set_site '("e2e-app", "site")')" 'propose_policy_change \(SiteRoot\)'
+expect "the site root by vote: applied under K = 1" "$(flat "$(ic "$V1" propose_policy_change '("e2e-app", variant { SiteRoot = record { root = "site" } }, variant { Approve }, null)')")" 'reached = true'
+refuse "  ...and not left pending" "$(curl -s "http://$AHOST/api/e2e-app/proposals")" '"SiteRoot"'
 OPP=$(dfx identity get-principal --identity "$OP")
 expect "writers are still the owner's to manage" "$(ic "$TEN" add_member "(\"e2e-app\", principal \"$OPP\", \"writer\")")" 'Ok'
 ic "$TEN" remove_member "(\"e2e-app\", principal \"$OPP\")" >/dev/null
@@ -1219,7 +1222,7 @@ expect "a push is refused, naming the cut" "$(signed "$URL")" 'remote: the git s
 git -C "$W" reset -q --hard HEAD~1
 expect "a token cannot be minted" "$(ic "$TEN" create_push_token '("e2e-app", null, null)')" 'frozen'
 expect "a repo cannot be created" "$(ic "$TEN" create_repo '("while-frozen")')" 'frozen'
-expect "a site config cannot change" "$(ic "$TEN" set_site '("e2e-app", "site")')" 'frozen'
+expect "a site config cannot change" "$(ic "$TEN" set_site '("e2e-super", "")')" 'frozen'
 expect "  ...nor its domains" "$(ic "$TEN" set_site_domains '("e2e-app", vec { "app.example" })')" 'frozen'
 expect "an operator cannot repair stored streams" "$(ic "$OP" restream_objects '(null)')" 'frozen'
 expect "nothing was charged" "$(ic "$TEN" get_account "(principal \"$T\")")" "spent = $SPENT0 "
