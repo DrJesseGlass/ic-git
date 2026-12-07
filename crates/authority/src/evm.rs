@@ -58,8 +58,13 @@ pub fn next_nonce() -> Option<u64> {
     SIGNER.next_nonce()
 }
 
+/// The operators' recovery for a transaction accepted and then dropped
+/// from every mempool: the next send uses the confirmed count, and a send
+/// of the git canister's record never seen to land may go out again
+/// (own_records).
 pub fn reset_next_nonce() {
-    SIGNER.reset_next_nonce()
+    SIGNER.reset_next_nonce();
+    crate::own_records::nonce_reset();
 }
 
 pub async fn send_value(to: String, value_wei: String) -> Result<TxOutcome, String> {

@@ -37,11 +37,19 @@
 //! git canister runs, which only its governor's install changes, so its
 //! sends are counted per module and held to `GIT_SENDS_PER_MODULE`, each
 //! whose broadcast was accepted or may have been (`GitSends`, in META, so
-//! an upgrade of this canister keeps it). The record the registry already
-//! names, asked again, is answered with the transaction that recorded it
-//! and sends nothing, as the governor's trial upgrade of the module the
-//! git canister already runs asks. Every try is held to it, a waiting one
-//! when its turn comes, and one held back is not kept.
+//! an upgrade of this canister keeps it). The sends are counted for the
+//! registry they go to, its chain and address, which only an operator
+//! changes: a record sent to the registry before is sent to the one named
+//! now, counted afresh. The record the registry already names, asked
+//! again, is answered with the transaction that recorded it and sends
+//! nothing, as the governor's trial upgrade of the module the git canister
+//! already runs asks; the registry names it once that transaction's
+//! receipt says it succeeded, read at most once an hour
+//! (`RECEIPT_READ_SECS`). Until then the record is kept and tried, and
+//! nothing is sent: a reverted transaction lets it go out again, and so
+//! does the operators' `evm_reset_nonce`, the recovery for one dropped
+//! from every mempool. Every try is held to it, a waiting one when its
+//! turn comes, and one held back is not kept.
 
 use crate::evm::{SendError, TxOutcome};
 use crate::peer::CanisterInfo;
@@ -64,18 +72,48 @@ pub const MAX_TRIES: u32 = 30;
 /// and two corrections of the commit stated with it.
 pub const GIT_SENDS_PER_MODULE: u32 = 3;
 
+/// The least time between two reads of the receipt of a send of the git
+/// canister's record: each is an outcall this canister pays for, and the
+/// git canister may ask as often as it likes.
+pub const RECEIPT_READ_SECS: u64 = 3_600;
+
 /// META key of `GitSends`.
 const GIT_SENDS_KEY: &str = "own_records:git_sends";
 
-/// The sends of the git canister's record for the module it last named.
+/// The sends of the git canister's record for the module it last named,
+/// to the registry they went to.
 #[derive(Serialize, Deserialize)]
 struct GitSends {
     module_sha256: String,
+    /// Where they went: the chain id and the registry's address, lowercase.
+    to: (u64, String),
     sends: u32,
-    /// The commit the last send named, and its outcome, when its broadcast
-    /// was accepted: the record the registry names, as far as this canister
-    /// wrote it. None after a send of unknown outcome.
-    landed: Option<(String, TxOutcome)>,
+    /// The last send, when its broadcast was accepted. None after a send of
+    /// unknown outcome.
+    landed: Option<Landed>,
+}
+
+/// A send of the git canister's record whose broadcast was accepted: the
+/// record the registry names once its receipt says it succeeded.
+#[derive(Serialize, Deserialize)]
+struct Landed {
+    commit: String,
+    out: TxOutcome,
+    /// Its receipt was read, and the transaction succeeded.
+    mined: bool,
+    /// When its receipt was last read, in ns; 0 before the first read.
+    read_ns: u64,
+}
+
+/// Where a registry write goes now: the chain id and the registry's
+/// address, lowercase. None without a chain config or a registry.
+fn destination() -> Option<(u64, String)> {
+    Some((crate::evm::get_config()?.chain_id, crate::evm::get_registry()?.to_ascii_lowercase()))
+}
+
+/// The sends of `module`'s record to `to`.
+fn sends_of(module: &str, to: &(u64, String)) -> Option<GitSends> {
+    crate::kv::get_json::<GitSends>(GIT_SENDS_KEY).filter(|s| s.module_sha256 == module && s.to == *to)
 }
 
 /// What the bound says of a try of the git canister's record.
@@ -83,36 +121,83 @@ enum Bound {
     Open,
     /// The registry names it already, written by this transaction.
     Recorded(TxOutcome),
+    /// This transaction sent it, and its receipt is to be read before it is
+    /// taken for the record.
+    Unread(TxOutcome),
+    /// This transaction sent it, and its receipt was not found when last
+    /// read, less than `RECEIPT_READ_SECS` ago.
+    Unseen(String),
     Spent(String),
 }
 
 fn git_bound(record: &Record) -> Bound {
     let module = hex::encode(record.bundle);
-    let Some(s) = crate::kv::get_json::<GitSends>(GIT_SENDS_KEY).filter(|s| s.module_sha256 == module) else {
+    let Some(s) = destination().and_then(|to| sends_of(&module, &to)) else {
         return Bound::Open;
     };
-    match &s.landed {
-        Some((commit, out)) if *commit == hex::encode(record.commit) => Bound::Recorded(out.clone()),
-        _ if s.sends >= GIT_SENDS_PER_MODULE => Bound::Spent(format!(
+    if let Some(l) = s.landed.as_ref().filter(|l| l.commit == hex::encode(record.commit)) {
+        if l.mined {
+            return Bound::Recorded(l.out.clone());
+        }
+        let since = crate::clock::now_ns().saturating_sub(l.read_ns) / 1_000_000_000;
+        if l.read_ns == 0 || since >= RECEIPT_READ_SECS {
+            return Bound::Unread(l.out.clone());
+        }
+        return Bound::Unseen(format!(
+            "the git canister's record went out in transaction {}, whose receipt was not found {since} s ago: it may still \
+             be pending, and nothing is sent again until it is known not to land. Its receipt is read at most once an hour; \
+             if the transaction was dropped, the operators' evm_reset_nonce lets the record go out again",
+            l.out.tx_hash
+        ));
+    }
+    if s.sends >= GIT_SENDS_PER_MODULE {
+        return Bound::Spent(format!(
             "the git canister's record has gone out {} times for module {module}, the most one module may send: \
              nothing sent. The registry names {}; the git canister's next install records it again",
             s.sends,
-            s.landed.as_ref().map_or("what the last of them wrote, if it landed".to_string(), |(c, o)| format!("commit {c} (tx {})", o.tx_hash)),
-        )),
-        _ => Bound::Open,
+            match &s.landed {
+                Some(l) if l.mined => format!("commit {} (tx {})", l.commit, l.out.tx_hash),
+                Some(l) => format!("commit {} (tx {}) if that landed", l.commit, l.out.tx_hash),
+                None => "what the last of them wrote, if it landed".to_string(),
+            },
+        ));
+    }
+    Bound::Open
+}
+
+/// Count a send of the git canister's record to `to` that went out or may
+/// have: `landed` is its outcome when its broadcast was accepted.
+fn note_git_send(record: &Record, to: (u64, String), landed: Option<&TxOutcome>) {
+    let module = hex::encode(record.bundle);
+    let mut s = sends_of(&module, &to).unwrap_or(GitSends { module_sha256: module, to, sends: 0, landed: None });
+    s.sends = s.sends.saturating_add(1);
+    s.landed = landed.map(|o| Landed { commit: hex::encode(record.commit), out: o.clone(), mined: false, read_ns: 0 });
+    crate::kv::set_json(GIT_SENDS_KEY, &s);
+}
+
+/// Change the last send of the git canister's record, if it is still
+/// `tx_hash`.
+fn with_landed(tx_hash: &str, f: impl FnOnce(&mut Option<Landed>)) {
+    if let Some(mut s) = crate::kv::get_json::<GitSends>(GIT_SENDS_KEY) {
+        if s.landed.as_ref().is_some_and(|l| l.out.tx_hash == tx_hash) {
+            f(&mut s.landed);
+            crate::kv::set_json(GIT_SENDS_KEY, &s);
+        }
     }
 }
 
-/// Count a send of the git canister's record that went out or may have:
-/// `landed` is its outcome when its broadcast was accepted.
-fn note_git_send(record: &Record, landed: Option<&TxOutcome>) {
-    let module = hex::encode(record.bundle);
-    let mut s = crate::kv::get_json::<GitSends>(GIT_SENDS_KEY)
-        .filter(|s| s.module_sha256 == module)
-        .unwrap_or(GitSends { module_sha256: module, sends: 0, landed: None });
-    s.sends = s.sends.saturating_add(1);
-    s.landed = landed.map(|o| (hex::encode(record.commit), o.clone()));
-    crate::kv::set_json(GIT_SENDS_KEY, &s);
+/// The operators reset the nonce (`evm_reset_nonce`): a transaction was
+/// accepted and then dropped from every mempool. A send of the git
+/// canister's record whose receipt was never found is no longer taken for
+/// one that may land: the next try sends the record again, as one of the
+/// module's sends.
+pub fn nonce_reset() {
+    if let Some(mut s) = crate::kv::get_json::<GitSends>(GIT_SENDS_KEY) {
+        if s.landed.as_ref().is_some_and(|l| !l.mined) {
+            s.landed = None;
+            crate::kv::set_json(GIT_SENDS_KEY, &s);
+        }
+    }
 }
 
 /// Where an answer points for what is kept.
@@ -234,13 +319,44 @@ async fn attempt(
         if !current(key, ask) {
             return Tried::Dropped("replaced while the git canister's module was read".into());
         }
-        match git_bound(&record) {
+        // A send not yet known to have landed has its receipt read first:
+        // landed, it is the record; reverted, the record may go out again.
+        let bound = loop {
+            match git_bound(&record) {
+                Bound::Unread(out) => {
+                    // Before the read: a try meanwhile does not read again.
+                    with_landed(&out.tx_hash, |l| {
+                        if let Some(l) = l {
+                            l.read_ns = crate::clock::now_ns().max(1);
+                        }
+                    });
+                    let read = receipt_status(out.tx_hash.clone()).await;
+                    if !current(key, ask) {
+                        return Tried::Dropped("replaced while a receipt was read".into());
+                    }
+                    match read {
+                        Ok(Some(status)) if status == crate::evm::RECEIPT_REVERTED => with_landed(&out.tx_hash, |l| *l = None),
+                        Ok(Some(_)) => with_landed(&out.tx_hash, |l| {
+                            if let Some(l) = l {
+                                l.mined = true;
+                            }
+                        }),
+                        Ok(None) => {}
+                        Err(e) => return failed(key, ask, format!("the receipt of transaction {} could not be read: {e}", out.tx_hash)),
+                    }
+                }
+                b => break b,
+            }
+        };
+        match bound {
             Bound::Open => {}
             Bound::Recorded(out) => {
                 PENDING.with(|p| p.borrow_mut().remove(key));
                 return Tried::Published(out);
             }
+            Bound::Unseen(e) => return failed(key, ask, e),
             Bound::Spent(e) => return dropped(key, ask, e),
+            Bound::Unread(_) => unreachable!("read above"),
         }
     }
     if let Err(e) = crate::evm::require_publish_target() {
@@ -256,11 +372,13 @@ async fn attempt(
         return Tried::Waiting;
     }
     with(key, ask, |p| p.waiting = false);
-    let git = key == GIT_CANISTER_KEY;
+    // Where the send goes, as it starts: the git canister's record is
+    // counted for that registry.
+    let git = if key == GIT_CANISTER_KEY { destination() } else { None };
     match publish(record.clone()).await {
         Ok(out) => {
-            if git {
-                note_git_send(&record, Some(&out));
+            if let Some(to) = git {
+                note_git_send(&record, to, Some(&out));
             }
             if current(key, ask) {
                 PENDING.with(|p| p.borrow_mut().remove(key));
@@ -268,8 +386,8 @@ async fn attempt(
             Tried::Published(out)
         }
         Err(e) if e.maybe_sent => {
-            if git {
-                note_git_send(&record, None);
+            if let Some(to) = git {
+                note_git_send(&record, to, None);
             }
             dropped(key, ask, e.message)
         }
@@ -382,6 +500,28 @@ fn arm(key: &str, ask: u64, secs: u64) {
     ARMED.with(|a| a.borrow_mut().push((key.to_string(), ask, secs)));
 }
 
+/// The status of a transaction's receipt (`evm::RECEIPT_SUCCESS`,
+/// `RECEIPT_REVERTED` or `RECEIPT_UNKNOWN`), or None while none is found:
+/// one read under consensus, paid by this canister.
+#[cfg(not(test))]
+async fn receipt_status(tx_hash: String) -> Result<Option<String>, String> {
+    crate::evm::receipt(tx_hash).await.map(|r| r.map(|s| s.status))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The receipts tests give, by transaction hash; a hash not given has
+    /// none yet. And how many reads were made.
+    static RECEIPTS: RefCell<BTreeMap<String, Result<Option<String>, String>>> = const { RefCell::new(BTreeMap::new()) };
+    static RECEIPT_READS: Cell<u32> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+async fn receipt_status(tx_hash: String) -> Result<Option<String>, String> {
+    RECEIPT_READS.with(|r| r.set(r.get() + 1));
+    RECEIPTS.with(|r| r.borrow().get(&tx_hash).cloned()).unwrap_or(Ok(None))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,6 +556,14 @@ mod tests {
 
     fn ask_of() -> u64 {
         ASKS.with(|a| a.get())
+    }
+
+    fn receipt(tx: &str, status: &str) {
+        RECEIPTS.with(|r| r.borrow_mut().insert(tx.to_string(), Ok(Some(status.to_string()))));
+    }
+
+    fn receipt_reads() -> u32 {
+        RECEIPT_READS.with(|r| r.get())
     }
 
     /// A try that fails before any provider holds the transaction keeps
@@ -629,6 +777,9 @@ mod tests {
             let hash = hex::encode(&*module.borrow());
             block_on(ask_with(git_record(commit, &hash).unwrap(), &land, &runs))
         };
+        for tx in ["0x1", "0x2", "0x3", "0x4"] {
+            receipt(tx, crate::evm::RECEIPT_SUCCESS);
+        }
         assert_eq!(ask(COMMIT).unwrap().tx_hash, "0x1");
         assert_eq!(ask(COMMIT).unwrap().tx_hash, "0x1", "answered with the transaction that recorded it");
         assert_eq!(sent.borrow().len(), 1, "and nothing sent");
@@ -669,6 +820,91 @@ mod tests {
         let e = block_on(ask_with(git_record(COMMIT, HASH).unwrap(), &unknown, &runs)).unwrap_err();
         assert!(e.contains("3 times"), "{e}");
         assert_eq!(sent.get(), GIT_SENDS_PER_MODULE);
+    }
+
+    /// A send is the record the registry names only once its receipt says
+    /// it succeeded. A broadcast accepted may never land: it can be
+    /// dropped from every mempool, or revert. Until its receipt is found
+    /// the same record asked again is kept and tried, its receipt read at
+    /// most once an hour, and nothing sent; a reverted one goes out again,
+    /// as one of the module's sends; and the operators' evm_reset_nonce,
+    /// the recovery for a dropped transaction, lets it go out again.
+    #[test]
+    fn a_git_record_is_taken_as_recorded_only_once_its_receipt_says_so() {
+        configured();
+        crate::peer::GIT.set(Principal::from_slice(&[6; 8]));
+        crate::clock::set_test_now(1_000_000_000_000);
+        let runs = async |_: Principal| -> Result<CanisterInfo, String> {
+            Ok(CanisterInfo { controllers: vec![], module_hash: Some(hex::decode(HASH).unwrap()) })
+        };
+        let sent = Cell::new(0u32);
+        let land = async |_: Record| -> Result<TxOutcome, SendError> {
+            sent.set(sent.get() + 1);
+            Ok(TxOutcome { tx_hash: format!("0xr{}", sent.get()), nonce: 7, from: "0x02".into(), contract_address: None })
+        };
+        let ask = || block_on(ask_with(git_record(COMMIT, HASH).unwrap(), &land, &runs));
+        let reads = receipt_reads();
+        assert_eq!(ask().unwrap().tx_hash, "0xr1");
+        // No receipt yet: kept and tried, and nothing sent.
+        let e = ask().unwrap_err();
+        assert!(e.contains("0xr1") && e.contains("evm_reset_nonce") && e.contains("tried again"), "{e}");
+        assert_eq!((sent.get(), receipt_reads() - reads), (1, 1));
+        assert_eq!(pending().len(), 1, "kept, to be tried again");
+        // Asked again within the hour: no second read; after it, one.
+        ask().unwrap_err();
+        assert_eq!((sent.get(), receipt_reads() - reads), (1, 1));
+        crate::clock::set_test_now(1_000_000_000_000 + RECEIPT_READ_SECS * 1_000_000_000);
+        ask().unwrap_err();
+        assert_eq!((sent.get(), receipt_reads() - reads), (1, 2));
+        // The operators reset the nonce: the transaction was dropped, and
+        // the record goes out again.
+        crate::evm::reset_next_nonce();
+        assert_eq!(ask().unwrap().tx_hash, "0xr2");
+        // That one reverted: it goes out again.
+        receipt("0xr2", crate::evm::RECEIPT_REVERTED);
+        assert_eq!(ask().unwrap().tx_hash, "0xr3");
+        assert_eq!(sent.get(), GIT_SENDS_PER_MODULE, "each counted");
+        // That one landed: the record, answered with it, read no more.
+        receipt("0xr3", crate::evm::RECEIPT_SUCCESS);
+        assert_eq!(ask().unwrap().tx_hash, "0xr3");
+        let before = receipt_reads();
+        assert_eq!(ask().unwrap().tx_hash, "0xr3");
+        assert_eq!(receipt_reads(), before, "a landed record is not read again");
+        assert!(pending().is_empty());
+    }
+
+    /// A send is counted, and answered, for the registry it went to: the
+    /// chain and the registry's address. After the operators point this
+    /// canister at another registry or chain, the record goes out there,
+    /// counted afresh; only an operator can change where it goes.
+    #[test]
+    fn a_git_record_goes_out_again_to_another_registry_or_chain() {
+        configured();
+        crate::peer::GIT.set(Principal::from_slice(&[6; 8]));
+        let runs = async |_: Principal| -> Result<CanisterInfo, String> {
+            Ok(CanisterInfo { controllers: vec![], module_hash: Some(hex::decode(HASH).unwrap()) })
+        };
+        let sent = Cell::new(0u32);
+        let land = async |_: Record| -> Result<TxOutcome, SendError> {
+            sent.set(sent.get() + 1);
+            let tx = format!("0xd{}", sent.get());
+            receipt(&tx, crate::evm::RECEIPT_SUCCESS);
+            Ok(TxOutcome { tx_hash: tx, nonce: 7, from: "0x02".into(), contract_address: None })
+        };
+        let ask = || block_on(ask_with(git_record(COMMIT, HASH).unwrap(), &land, &runs));
+        assert_eq!(ask().unwrap().tx_hash, "0xd1");
+        assert_eq!(ask().unwrap().tx_hash, "0xd1");
+        crate::evm::set_registry("0x00000000000000000000000000000000000000bb".into()).unwrap();
+        assert_eq!(ask().unwrap().tx_hash, "0xd2", "written to the registry now named");
+        assert_eq!(ask().unwrap().tx_hash, "0xd2");
+        crate::evm::set_config("aaaaa-aa".into(), "key".into(), 84532, vec!["https://rpc.example".into()]).unwrap();
+        assert_eq!(ask().unwrap().tx_hash, "0xd3", "and on the chain now named");
+        // Counted afresh there: the module's three sends to it are its own.
+        let other = "c".repeat(40);
+        block_on(ask_with(git_record(&other, HASH).unwrap(), &land, &runs)).unwrap();
+        block_on(ask_with(git_record(COMMIT, HASH).unwrap(), &land, &runs)).unwrap();
+        assert_eq!(sent.get(), 5);
+        assert!(block_on(ask_with(git_record(&other, HASH).unwrap(), &land, &runs)).unwrap_err().contains("3 times"));
     }
 
     /// The bound is the git canister's: this canister's own record is

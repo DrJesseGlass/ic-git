@@ -1300,6 +1300,8 @@ fn evm_next_nonce() -> Option<u64> {
 /// Forget the stored next nonce. Only for a transaction that was accepted
 /// and then dropped from every mempool, which leaves a gap every later send
 /// waits behind; on a merely slow one, the next send would replace it.
+/// A send of the git canister's record never seen to land may then go out
+/// again, as one of its module's sends (own_records).
 #[ic_cdk::update(guard = "is_admin")]
 fn evm_reset_nonce() {
     evm::reset_next_nonce()
