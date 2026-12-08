@@ -3,7 +3,7 @@
 //! here is refused, and the canister's tests hold the list to its `.did`.
 
 use candid::Principal;
-use ic_git_common::ingress::Rule::{self, *};
+use ic_git_common::ingress::{Rule::{self, *}, CONSENT, PUSH, READ, TENANT};
 
 /// The authority is a canister: its messages never come signed by a key.
 const AUTHORITY: Rule = NotIngress("only the authority may call this");
@@ -24,7 +24,7 @@ pub const RULES: &[(&str, Rule)] = &[
     ("release_job", AUTHORITY),
     ("reply_chunk", AUTHORITY),
     // A push, through the gateway: taken with a push token only.
-    ("http_request_update", Push),
+    ("http_request_update", PUSH),
     // Operators. A controller is one, so the record a controller alone
     // publishes is here; so is the export, which the importer, a
     // canister, reads besides them.
@@ -42,28 +42,28 @@ pub const RULES: &[(&str, Rule)] = &[
     ("dead_push_tokens", Operator),
     ("purge_dead_push_token", Operator),
     // A repo's writers, and taken from no one else (`standing`).
-    ("create_push_token", SignedIn),
-    ("revoke_push_token", SignedIn),
-    ("revoke_push_token_id", SignedIn),
+    ("create_push_token", TENANT),
+    ("revoke_push_token", TENANT),
+    ("revoke_push_token_id", TENANT),
     // What a wallet asks before it signs.
-    ("icrc21_canister_call_consent_message", Consent),
+    ("icrc21_canister_call_consent_message", CONSENT),
     // The queries.
-    ("http_request", Anyone),
-    ("http_request_streaming_callback", Anyone),
-    ("get_authority", Anyone),
-    ("cycle_balance", Anyone),
-    ("sites_to_certify", Anyone),
-    ("get_object", Anyone),
-    ("frozen", Anyone),
-    ("get_importer", Anyone),
-    ("get_digest", Anyone),
-    ("import_status", Anyone),
-    ("list_authorized", Anyone),
-    ("list_push_tokens", Anyone),
-    ("list_refs", Anyone),
-    ("list_repos", Anyone),
-    ("get_site", Anyone),
-    ("icrc10_supported_standards", Anyone),
+    ("http_request", READ),
+    ("http_request_streaming_callback", READ),
+    ("get_authority", READ),
+    ("cycle_balance", READ),
+    ("sites_to_certify", READ),
+    ("get_object", READ),
+    ("frozen", READ),
+    ("get_importer", READ),
+    ("get_digest", READ),
+    ("import_status", READ),
+    ("list_authorized", READ),
+    ("list_push_tokens", READ),
+    ("list_refs", READ),
+    ("list_repos", READ),
+    ("get_site", READ),
+    ("icrc10_supported_standards", READ),
 ];
 
 pub fn rule(method: &str) -> Option<Rule> {
@@ -71,14 +71,11 @@ pub fn rule(method: &str) -> Option<Rule> {
 }
 
 /// Could this call be for `who`, who is signed in and no operator? Asked
-/// of the `SignedIn` methods once the message is otherwise taken
-/// (ic_git_common::ingress::asks_standing). Each is a writer's on one
-/// repo -- the one it names, or the one its token is for -- and the
-/// answer is the method's own (`mirror::may_write`).
-pub fn standing(method: &str, rule: Rule, who: &Principal, arg: &[u8]) -> Result<(), String> {
-    if rule != SignedIn {
-        return Ok(());
-    }
+/// of the `TENANT` methods once the message is otherwise taken (the kit's
+/// `Filter::signed_in`). Each is a writer's on one repo -- the one it
+/// names, or the one its token is for -- and the answer is the method's
+/// own (`mirror::may_write`).
+pub fn signed_in(method: &str, who: &Principal, arg: &[u8]) -> Result<(), String> {
     let named = ic_git_common::ingress::first_text(arg).ok_or_else(|| format!("{method}: the argument is not this call's"))?;
     let repo = match method {
         "create_push_token" => named,
@@ -95,16 +92,33 @@ pub fn standing(method: &str, rule: Rule, who: &Principal, arg: &[u8]) -> Result
 mod tests {
     use super::*;
     use candid::encode_args;
+    use ic_git_common::ingress::{take, Filter};
+
+    /// This side's filter, with no operators: the canister's own adds
+    /// them and the push's reading.
+    struct Side;
+
+    impl Filter for Side {
+        fn rule(&self, method: &str) -> Option<Rule> {
+            rule(method)
+        }
+        fn is_operator(&self, _who: &Principal) -> bool {
+            false
+        }
+        fn signed_in(&self, method: &str, who: &Principal, arg: &[u8]) -> Result<(), String> {
+            signed_in(method, who, arg)
+        }
+    }
 
     /// Every tenant method has its answer, and it is no to a stranger.
     #[test]
     fn a_stranger_has_standing_for_nothing() {
         let stranger = Principal::from_slice(&[211; 8]);
-        for (method, rule) in RULES.iter().filter(|(_, r)| *r == SignedIn) {
-            let e = standing(method, *rule, &stranger, &encode_args(("no-such",)).unwrap()).unwrap_err();
+        for (method, _) in RULES.iter().filter(|(_, r)| *r == TENANT) {
+            let e = take(&Side, method, &stranger, &encode_args(("no-such",)).unwrap()).unwrap_err();
             assert!(!e.contains("no one has standing"), "{method} has no answer: {e}");
-            assert!(standing(method, *rule, &stranger, b"junk").is_err(), "{method}");
+            assert!(take(&Side, method, &stranger, b"junk").is_err(), "{method}");
         }
-        assert_eq!(standing("list_repos", Anyone, &stranger, b""), Ok(()));
+        assert_eq!(take(&Side, "list_repos", &stranger, b""), Ok(()));
     }
 }

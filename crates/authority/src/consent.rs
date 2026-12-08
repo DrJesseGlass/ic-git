@@ -129,13 +129,20 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
                 ),
             }
         }),
-        "add_member" => args::<(String, Principal, String)>(arg, m).map(|(repo, who, role)| {
-            let power = match role.as_str() {
-                "writer" => "push, mint push tokens, and configure what the repository deploys and serves",
-                "voter" => "approve, reject or object to commits before the repository deploys them",
-                _ => "hold that role",
-            };
-            format!("Add {who} to \"{repo}\" as a {role}: they will be able to {power}.")
+        "add_member" => args::<(String, Principal, String)>(arg, m).map(|(repo, who, role)| match role.as_str() {
+            "writer" => format!(
+                "Add {who} to \"{repo}\" as a writer: they will be able to push, mint push tokens, and \
+                 configure what the repository deploys and serves."
+            ),
+            // A voter's ballots are on the policy too, its owner among it,
+            // not only on commits (until 2026-12 this named commits alone).
+            "voter" => format!(
+                "Add {who} to \"{repo}\" as a voter. While it requires votes, their ballots count toward \
+                 which of its commits it deploys and serves as its site, and toward changes of its \
+                 policy: the votes required, who votes, who owns it, and what it deploys and serves. \
+                 A change applies once approvals minus objections reach the required votes."
+            ),
+            _ => format!("Add {who} to \"{repo}\" as a {role}: they will be able to hold that role."),
         }),
         "transfer_repo" => args::<(String, Principal)>(arg, m).map(|(repo, who)| {
             format!(
@@ -373,7 +380,7 @@ mod tests {
             ("top_up_app_canister", encode_args(("ic-vote", 500_000_000_000u64)).unwrap(), &["0.500 T cycles", "app canister"]),
             ("set_require_signed_push", encode_args(("ic-vote", true)).unwrap(), &["Require every push", "refused"]),
             ("set_require_signed_push", encode_args(("ic-vote", false)).unwrap(), &["Stop requiring"]),
-            ("add_member", encode_args(("ic-vote", p, "voter")).unwrap(), &["Add 3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe to", "voter", "approve, reject or object"]),
+            ("add_member", encode_args(("ic-vote", p, "voter")).unwrap(), &["Add 3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe to", "as a voter", "which of its commits it deploys and serves", "who votes, who owns it", "approvals minus objections"]),
             ("remove_member", encode_args(("ic-vote", p)).unwrap(), &["Remove 3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe from", "every role"]),
             ("transfer_repo", encode_args(("ic-vote", p)).unwrap(), &["Offer \"ic-vote\" to 3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe.", "control of its app canister", "Nothing changes until"]),
             ("accept_transfer", encode_args(("ic-vote",)).unwrap(), &["Become the owner", "your ic-git balance", "your gas balance", "canisters you control", "controller of its app canister"]),

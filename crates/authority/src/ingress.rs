@@ -3,7 +3,7 @@
 //! canister's tests hold the list to its `.did`.
 
 use candid::Principal;
-use ic_git_common::ingress::Rule::{self, *};
+use ic_git_common::ingress::{Rule::{self, *}, CONSENT, MEMBER, READ, TENANT};
 
 /// The git canister is a canister: its messages never come signed by a key.
 const GIT: Rule = NotIngress("only the git canister may call this");
@@ -79,102 +79,105 @@ pub const RULES: &[(&str, Rule)] = &[
     // offered to. The rest by the method: an account that covers the new
     // repo, a deposit of the caller's to finish, and a first deposit,
     // which is anyone's and one number.
-    ("create_repo", SignedIn),
-    ("set_require_signed_push", Member),
-    ("deposit_from_cycles_ledger", SignedIn),
-    ("deposit_from_icp", SignedIn),
-    ("finish_icp_deposit", SignedIn),
-    ("deposit_gas", SignedIn),
-    ("withdraw_gas", SignedIn),
-    ("finish_gas_transfer", SignedIn),
-    ("add_member", Member),
-    ("remove_member", Member),
-    ("transfer_repo", Member),
-    ("accept_transfer", Member),
-    ("cancel_transfer", Member),
-    ("set_required_votes", Member),
-    ("cast_ballot", Member),
-    ("vote", Member),
-    ("propose_policy_change", Member),
-    ("create_app_canister", Member),
-    ("top_up_app_canister", Member),
-    ("govern_app_canister", Member),
-    ("set_wasm_deploy", Member),
-    ("set_deploy_mode", Member),
-    ("deploy_now", Member),
-    ("set_evm_deploy", Member),
-    ("set_site", Member),
-    ("set_site_domains", Member),
-    ("evm_registry_publish", Member),
-    ("evm_registry_publish_site", Member),
+    ("create_repo", TENANT),
+    ("set_require_signed_push", MEMBER),
+    ("deposit_from_cycles_ledger", TENANT),
+    ("deposit_from_icp", TENANT),
+    ("finish_icp_deposit", TENANT),
+    ("deposit_gas", TENANT),
+    ("withdraw_gas", TENANT),
+    ("finish_gas_transfer", TENANT),
+    ("add_member", MEMBER),
+    ("remove_member", MEMBER),
+    ("transfer_repo", MEMBER),
+    ("accept_transfer", MEMBER),
+    ("cancel_transfer", MEMBER),
+    ("set_required_votes", MEMBER),
+    ("cast_ballot", MEMBER),
+    ("vote", MEMBER),
+    ("propose_policy_change", MEMBER),
+    ("create_app_canister", MEMBER),
+    ("top_up_app_canister", MEMBER),
+    ("govern_app_canister", MEMBER),
+    ("set_wasm_deploy", MEMBER),
+    ("set_deploy_mode", MEMBER),
+    ("deploy_now", MEMBER),
+    ("set_evm_deploy", MEMBER),
+    ("set_site", MEMBER),
+    ("set_site_domains", MEMBER),
+    ("evm_registry_publish", MEMBER),
+    ("evm_registry_publish_site", MEMBER),
     // What a wallet asks before it signs.
-    ("icrc21_canister_call_consent_message", Consent),
+    ("icrc21_canister_call_consent_message", CONSENT),
     // The queries.
-    ("http_request", Anyone),
-    ("dns_transform", Anyone),
-    ("get_git_canister", Anyone),
-    ("get_mirrors_pending", Anyone),
-    ("get_git_funding", Anyone),
-    ("cycle_balance", Anyone),
-    ("registry_pending_records", Anyone),
-    ("list_authorized", Anyone),
-    ("pending_icp_deposits", Anyone),
-    ("failed_icp_deposits", Anyone),
-    ("get_gas_ledger", Anyone),
-    ("get_gas_account", Anyone),
-    ("get_gas_charges", Anyone),
-    ("gas_holds", Anyone),
-    ("get_gas_totals", Anyone),
-    ("get_gas_float", Anyone),
-    ("get_gas_refills", Anyone),
-    ("pending_gas_transfers", Anyone),
-    ("failed_gas_transfers", Anyone),
-    ("stranded_deposits", Anyone),
-    ("get_account", Anyone),
-    ("my_repos", Anyone),
-    ("get_repo_info", Anyone),
-    ("get_votes", Anyone),
-    ("get_policy_proposals", Anyone),
-    ("get_pricing", Anyone),
-    ("get_compiler_workers", Anyone),
-    ("get_deploy_config", Anyone),
-    ("get_deploy_status", Anyone),
-    ("get_deploy_history", Anyone),
-    ("deploy_queue_len", Anyone),
-    ("get_evm_deploy_config", Anyone),
-    ("get_evm_deploy_status", Anyone),
-    ("evm_get_config", Anyone),
-    ("evm_deploy_history", Anyone),
-    ("evm_next_nonce", Anyone),
-    ("evm_get_registry", Anyone),
-    ("names_get_config", Anyone),
-    ("feed_governor", Anyone),
-    ("sol_get_config", Anyone),
-    ("icrc10_supported_standards", Anyone),
+    ("http_request", READ),
+    ("dns_transform", READ),
+    ("get_git_canister", READ),
+    ("get_mirrors_pending", READ),
+    ("get_git_funding", READ),
+    ("cycle_balance", READ),
+    ("registry_pending_records", READ),
+    ("list_authorized", READ),
+    ("pending_icp_deposits", READ),
+    ("failed_icp_deposits", READ),
+    ("get_gas_ledger", READ),
+    ("get_gas_account", READ),
+    ("get_gas_charges", READ),
+    ("gas_holds", READ),
+    ("get_gas_totals", READ),
+    ("get_gas_float", READ),
+    ("get_gas_refills", READ),
+    ("pending_gas_transfers", READ),
+    ("failed_gas_transfers", READ),
+    ("stranded_deposits", READ),
+    ("get_account", READ),
+    ("my_repos", READ),
+    ("get_repo_info", READ),
+    ("get_votes", READ),
+    ("get_policy_proposals", READ),
+    ("get_pricing", READ),
+    ("get_compiler_workers", READ),
+    ("get_deploy_config", READ),
+    ("get_deploy_status", READ),
+    ("get_deploy_history", READ),
+    ("deploy_queue_len", READ),
+    ("get_evm_deploy_config", READ),
+    ("get_evm_deploy_status", READ),
+    ("evm_get_config", READ),
+    ("evm_deploy_history", READ),
+    ("evm_next_nonce", READ),
+    ("evm_get_registry", READ),
+    ("names_get_config", READ),
+    ("feed_governor", READ),
+    ("sol_get_config", READ),
+    ("icrc10_supported_standards", READ),
 ];
 
 pub fn rule(method: &str) -> Option<Rule> {
     ic_git_common::ingress::find(RULES, method)
 }
 
-/// Could this call be for `who`, who is signed in and no operator? Asked
-/// of the `SignedIn` and `Member` methods once the message is otherwise
-/// taken (ic_git_common::ingress::asks_standing). Each answer is the
-/// method's own first refusal, or wider: what is refused here the method
-/// would refuse.
-pub fn standing(method: &str, rule: Rule, who: &Principal, arg: &[u8]) -> Result<(), String> {
+/// Has `who`, signed in and no operator, a part in `repo`, which a
+/// `MEMBER` call names first? Its owner, a member, or the one it is
+/// offered to (the kit's `Filter::member`). The method's own first
+/// refusal, or wider: what is refused here the method would refuse.
+pub fn member(method: &str, who: &Principal, repo: &str) -> Result<(), String> {
+    if crate::tenancy::has_part(repo, who) {
+        Ok(())
+    } else {
+        Err(format!("{method}: {who} has no part in a repo named {repo}"))
+    }
+}
+
+/// Could this `TENANT` call be for `who`, who is signed in and no
+/// operator? Asked once the message is otherwise taken (the kit's
+/// `Filter::signed_in`). Each answer is the method's own first refusal,
+/// or wider: what is refused here the method would refuse.
+pub fn signed_in(method: &str, who: &Principal, arg: &[u8]) -> Result<(), String> {
     use ic_git_common::ingress::{first_text, MAX_DEPOSIT_ARG};
     let unread = || format!("{method}: the argument is not this call's");
-    match (rule, method) {
-        (Member, _) => {
-            let repo = first_text(arg).ok_or_else(unread)?;
-            if crate::tenancy::has_part(&repo, who) {
-                Ok(())
-            } else {
-                Err(format!("{method}: {who} has no part in a repo named {repo}"))
-            }
-        }
-        (SignedIn, "create_repo") => {
+    match method {
+        "create_repo" => {
             let name = first_text(arg).ok_or_else(unread)?;
             if crate::tenancy::could_create(&name, who) {
                 Ok(())
@@ -182,14 +185,14 @@ pub fn standing(method: &str, rule: Rule, who: &Principal, arg: &[u8]) -> Result
                 Err(format!("create_repo: the balance of {who} does not cover the creation fee; deposit first"))
             }
         }
-        (SignedIn, "deposit_from_cycles_ledger" | "deposit_from_icp" | "deposit_gas") => {
+        "deposit_from_cycles_ledger" | "deposit_from_icp" | "deposit_gas" => {
             if arg.len() <= MAX_DEPOSIT_ARG {
                 Ok(())
             } else {
                 Err(format!("{method}: the argument is {} bytes, and a call of it carries at most {MAX_DEPOSIT_ARG}", arg.len()))
             }
         }
-        (SignedIn, "finish_icp_deposit") => {
+        "finish_icp_deposit" => {
             let (id,) = candid::decode_args::<(u64,)>(arg).map_err(|_| unread())?;
             if crate::icp::is_depositor(id, who) {
                 Ok(())
@@ -197,12 +200,12 @@ pub fn standing(method: &str, rule: Rule, who: &Principal, arg: &[u8]) -> Result
                 Err(format!("finish_icp_deposit: {who} made no ICP deposit {id}"))
             }
         }
-        (SignedIn, "withdraw_gas") => {
+        "withdraw_gas" => {
             let (amount,) = candid::decode_args::<(candid::Nat,)>(arg).map_err(|_| unread())?;
             let amount = u128::try_from(amount.0).map_err(|_| "withdraw_gas: the amount is more than any balance holds".to_string())?;
             crate::gas::ledger().and_then(|ledger| crate::gas::covers(&ledger, who, amount)).map_err(|e| format!("withdraw_gas: {e}"))
         }
-        (SignedIn, "finish_gas_transfer") => {
+        "finish_gas_transfer" => {
             let (id,) = candid::decode_args::<(u64,)>(arg).map_err(|_| unread())?;
             if crate::gas::is_party(id, who) {
                 Ok(())
@@ -212,8 +215,7 @@ pub fn standing(method: &str, rule: Rule, who: &Principal, arg: &[u8]) -> Result
         }
         // A tenant's method with no answer here is taken from no one: the
         // tests hold every one to a line above.
-        (SignedIn, _) => Err(format!("{method}: no one has standing for this call")),
-        _ => Ok(()),
+        _ => Err(format!("{method}: no one has standing for this call")),
     }
 }
 
@@ -222,6 +224,30 @@ mod tests {
     use super::*;
     use crate::tenancy;
     use candid::encode_args;
+    use ic_git_common::ingress::{take, Filter};
+
+    /// This side's filter, with no operators: the canister's own adds
+    /// them.
+    struct Side;
+
+    impl Filter for Side {
+        fn rule(&self, method: &str) -> Option<Rule> {
+            rule(method)
+        }
+        fn is_operator(&self, _who: &Principal) -> bool {
+            false
+        }
+        fn signed_in(&self, method: &str, who: &Principal, arg: &[u8]) -> Result<(), String> {
+            signed_in(method, who, arg)
+        }
+        fn member(&self, method: &str, who: &Principal, repo: &str) -> Result<(), String> {
+            member(method, who, repo)
+        }
+    }
+
+    fn standing(method: &str, who: &Principal, arg: &[u8]) -> Result<(), String> {
+        take(&Side, method, who, arg)
+    }
 
     fn p(n: u8) -> Principal {
         Principal::from_slice(&[n; 8])
@@ -235,7 +261,7 @@ mod tests {
         let mut pricing = tenancy::pricing();
         pricing.create_repo = 1;
         tenancy::set_pricing(pricing);
-        for (method, rule) in RULES.iter().filter(|(_, r)| matches!(r, SignedIn | Member)) {
+        for (method, _) in RULES.iter().filter(|(_, r)| matches!(*r, TENANT | MEMBER)) {
             let deposit = matches!(*method, "deposit_from_cycles_ledger" | "deposit_from_icp" | "deposit_gas");
             let arg = match *method {
                 _ if deposit => encode_args((1u64,)).unwrap(),
@@ -243,14 +269,14 @@ mod tests {
                 "withdraw_gas" => encode_args((candid::Nat::from(1u64),)).unwrap(),
                 _ => encode_args(("no-such-repo",)).unwrap(),
             };
-            assert_eq!(standing(method, *rule, &stranger, &arg).is_ok(), deposit, "{method}");
+            assert_eq!(standing(method, &stranger, &arg).is_ok(), deposit, "{method}");
             // An argument that is not the call's is nobody's.
-            assert!(deposit || standing(method, *rule, &stranger, b"junk").is_err(), "{method}");
+            assert!(deposit || standing(method, &stranger, b"junk").is_err(), "{method}");
         }
         let long = encode_args((1u64, vec![0u8; 100])).unwrap();
-        assert!(standing("deposit_from_icp", SignedIn, &stranger, &long).is_err());
+        assert!(standing("deposit_from_icp", &stranger, &long).is_err());
         // The others are not asked.
-        assert_eq!(standing("get_pricing", Anyone, &stranger, b""), Ok(()));
+        assert_eq!(standing("get_pricing", &stranger, b""), Ok(()));
     }
 
     #[test]
@@ -263,9 +289,9 @@ mod tests {
         block_on(tenancy::transfer_repo("ingress-part", &owner, false, next)).unwrap();
         let arg = encode_args(("ingress-part", "x")).unwrap();
         for who in [owner, voter, next] {
-            assert_eq!(standing("cast_ballot", Member, &who, &arg), Ok(()), "{who}");
+            assert_eq!(standing("cast_ballot", &who, &arg), Ok(()), "{who}");
         }
-        let e = standing("cast_ballot", Member, &other, &arg).unwrap_err();
+        let e = standing("cast_ballot", &other, &arg).unwrap_err();
         assert!(e.contains("has no part in a repo named ingress-part"), "{e}");
     }
 
@@ -278,8 +304,8 @@ mod tests {
         tenancy::credit(&rich, 1_000);
         tenancy::credit(&poor, 999);
         let arg = encode_args(("ingress-new",)).unwrap();
-        assert_eq!(standing("create_repo", SignedIn, &rich, &arg), Ok(()));
-        let e = standing("create_repo", SignedIn, &poor, &arg).unwrap_err();
+        assert_eq!(standing("create_repo", &rich, &arg), Ok(()));
+        let e = standing("create_repo", &poor, &arg).unwrap_err();
         assert!(e.contains("does not cover the creation fee"), "{e}");
     }
 }

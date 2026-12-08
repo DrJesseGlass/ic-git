@@ -10,7 +10,7 @@ crate-type = ["cdylib", "lib"]
 
 [dependencies]
 # From crates.io since 0.4.0 (was a git tag). 0.x: minor bumps are breaking.
-ic-dev-kit-rs = { version = "0.4", features = ["storage"] }
+ic-dev-kit-rs = { version = "0.4.3", features = ["storage"] }
 
 # Keep these pinned to the versions ic-dev-kit-rs uses.
 ic-cdk = "0.20"

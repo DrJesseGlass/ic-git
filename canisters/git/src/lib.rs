@@ -881,22 +881,26 @@ fn operator() -> bool {
 /// caller reads why.
 #[ic_cdk::inspect_message]
 fn inspect_message() {
-    let method = ic_cdk::api::msg_method_name();
-    let who = caller();
-    let arg = ic_cdk::api::msg_arg_data();
-    let rule = ic_git_git::ingress::rule(&method);
-    let operator = is_operator(&who);
-    let mut taken = ingress::decide(&method, rule, &who, operator, arg.len());
-    if taken.is_ok() && rule == Some(ingress::Rule::Push) {
-        taken = push_at_ingress(&arg);
+    ingress::inspect_message(&Ingress);
+}
+
+/// This canister's side of the filter: the git side's rules and answers,
+/// this canister's operators, and a push read as `push_at_ingress` reads
+/// it.
+struct Ingress;
+
+impl ingress::Filter for Ingress {
+    fn rule(&self, method: &str) -> Option<ingress::Rule> {
+        ic_git_git::ingress::rule(method)
     }
-    // A tenant's call, from a caller it could be for.
-    if let (Ok(()), Some(rule), true) = (&taken, rule, ingress::asks_standing(rule, operator)) {
-        taken = ic_git_git::ingress::standing(&method, rule, &who, &arg);
+    fn is_operator(&self, who: &candid::Principal) -> bool {
+        is_operator(who)
     }
-    match taken {
-        Ok(()) => ic_cdk::api::accept_message(),
-        Err(e) => ic_cdk::trap(e),
+    fn signed_in(&self, method: &str, who: &candid::Principal, arg: &[u8]) -> Result<(), String> {
+        ic_git_git::ingress::signed_in(method, who, arg)
+    }
+    fn inspect(&self, _method: &str, _who: &candid::Principal, arg: &[u8]) -> Result<(), String> {
+        push_at_ingress(arg)
     }
 }
 
