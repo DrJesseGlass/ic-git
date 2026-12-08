@@ -11,4 +11,4 @@ codegen-units = 1
 # messages, is not on crates.io yet: it comes from its repository at one
 # commit, which Cargo.lock records. This goes once 0.4.3 is published.
 [patch.crates-io]
-ic-dev-kit-rs = { git = "https://github.com/DrJesseGlass/ic-dev-kit-rs", rev = "4d2c921ca63218878401c74ea0f28e4021a73b30" }
+ic-dev-kit-rs = { git = "https://github.com/DrJesseGlass/ic-dev-kit-rs", rev = "662626281a43af9febac0ccfee4fd4c9e99aaaf0" }
