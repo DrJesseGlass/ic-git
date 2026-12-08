@@ -51,7 +51,7 @@ pub const LIST_PAGE: usize = 50;
 pub const PUSH_WALK: usize = 2_000;
 /// Commits `open` loads at most to see that the head is not in the base
 /// already, and a read to say whether it is.
-pub const READ_WALK: usize = 5_000;
+pub const READ_WALK: usize = 2_000;
 
 #[derive(CandidType, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum PullState {

@@ -856,7 +856,7 @@ or the base of an open one, from each such base's tip, 2000 commits at
 most for the whole push, read by their first lines. A request whose
 merge lies further back than that stays open until a later push to
 either branch; its page says the base already holds the head
-(`head_in_base`, from a walk of the read's own, 5000 commits at most).
+(`head_in_base`, from a walk of the read's own, 2000 commits at most, the compare view's bound).
 
 Reads: `list_pulls(repo, open, from, max)` (the open ones, or with
 `open` false the finished ones kept; newest first, at most 50 a call)
