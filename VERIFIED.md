@@ -91,6 +91,30 @@ proposal), had no mirror write pending and kept no record to try again.
 egbya as umobs' only controller, both canisters and both governors
 above their floors, and the gas float covered.
 
+The console went to its home the same day (docs/TENANCY.md, "Putting
+the console at its domain", steps 2 to 4). `ic-git.com` got its records
+at name.com (an ANAME at the apex to `ic-git.com.icp1.io`, the
+`_canister-id` TXT, the `_acme-challenge` CNAME and the `_ic-git` TXT),
+`validate` found it eligible, the registration read `registered` within
+a minute, and the gateways served it under TLS about two minutes later.
+`main` at `0dda441` was pushed into the canister's `ic-git` repo, a
+fast-forward of 57 commits from `99ed643`, and `ic-git#site`
+republished (Sepolia tx `0x2ce4d0df...5a0d`, block 12297482);
+`tools/verify.mjs ic-git index.html` verifies at `0dda441`, and
+`curl -s https://ic-git.com/ | shasum -a 256` is the record's
+bundleHash, `792edc52...4556`. This console is the first that signs
+only at `ic-git.com` (#207) and the first served with a gas section
+(#201, with #233's pinned ledgers). A wallet deposited gas through it
+and a governed repo's `deploy now` wrote its `#app` record with that
+gas, 56,657 gas at about 1 gwei, charged with the markup.
+
+One operator setting changed: the fee fallback, what a send caps its
+fees at when the fee-history read fails, went from 50 gwei (tip 2) to
+5 gwei (tip 1) by `evm_set_fee_fallback`. A tenant's hold is sized by
+the cap, so a failed read had a 1,000,000-gas record hold 0.0505
+ckSepoliaETH where a read that works holds about 0.001, and refused a
+wallet that had deposited 0.0399 as short of gas.
+
 ## v0.3.24, the authority -- 2026-12-06
 
 Recorded late, on 2026-12-08, from the governor's log and the chain. An
