@@ -82,7 +82,14 @@ signature and the outcalls. `evm_gas` is retired.
    the payer's available balance, and is refused before signing if that
    is more than they have. The refusal names the shortfall. The markup
    is reserved too, so that no settlement can come to more than was
-   reserved.
+   reserved. When the fee read fails and the operator has set a fee
+   fallback (`evm_set_fee_fallback`), the send goes on at the fallback
+   and the reservation is sized from it, usually well above what the
+   chain asks. A send refused at that size, for the payer's balance or
+   for the float, says that the chain's fee could not be read, why, and
+   the fallback in gwei it was sized from; a send a few minutes later is
+   sized from the chain's fee again. What a transaction is charged is
+   what its receipt shows, whichever fee it was signed at.
 2. **Settle on the receipt.** The receipt poll that already runs
    (`schedule_receipt_poll`) debits `gas_used * effective_gas_price` and
    releases the rest of the reservation. A reverted transaction still
