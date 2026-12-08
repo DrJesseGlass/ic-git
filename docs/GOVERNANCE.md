@@ -135,7 +135,7 @@ replica first -- proposal, vote, objection, upgrade, successor handover --
 and the governor's own build is reproducible and recorded before it gets
 control. Afterwards the extensions also check umobs' certified controllers.
 
-Built: `canisters/governor`, with Upgrade, Policy and Handover proposals,
+Built: `canisters/governor` (its rules in `crates/governor`), with Upgrade, Policy and Handover proposals,
 no emergency path, and the operator's key as the first 1 of 1 approver;
 ic-git publishes `ic-git#canister` when the governor asks after an
 upgrade, and tries again until one publish lands. docs/GOVERNOR.md has the rules, the approver's checklist, the

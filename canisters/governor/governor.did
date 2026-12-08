@@ -41,12 +41,19 @@ type Info = record {
   threshold : nat32;
   // Set once a Handover has executed; the governor is inert after it.
   handed_over_to : opt principal;
+  // The target's method called after each upgrade, if any.
+  after_upgrade : opt text;
   version : text;
   target : principal;
   approvers : vec principal;
 };
 type InitArgs = record {
   threshold : nat32;
+  // The target's method to call after each upgrade, with the commit
+  // and the module's sha256 (two texts): where the new code is told
+  // what it is, to publish it. ic-git's is `registry_publish_canister`.
+  // None for a target with no such method.
+  after_upgrade : opt text;
   // The canister this governor controls: ic-git (umobs on mainnet).
   target : principal;
   approvers : vec principal;
@@ -85,9 +92,10 @@ type ProposalView = record {
 };
 type Result = variant { Ok : text; Err : text };
 type Result_1 = variant { Ok : nat64; Err : text };
-type Result_2 = variant { Ok : StageStatus; Err : text };
-type Result_3 = variant { Ok : VoteOutcome; Err : text };
-type Result_4 = variant { Ok; Err : text };
+type Result_2 = variant { Ok : ProposalView; Err : text };
+type Result_3 = variant { Ok : StageStatus; Err : text };
+type Result_4 = variant { Ok : VoteOutcome; Err : text };
+type Result_5 = variant { Ok; Err : text };
 type StageStatus = record {
   staged_bytes : nat64;
   staged_sha256 : text;
@@ -117,16 +125,20 @@ service : (InitArgs) -> {
   // Open a proposal. Approvers only. Ballots are separate (`vote`); an
   // upgrade's module must be staged (`stage`) before it can be approved.
   propose : (Change) -> (Result_1);
+  // An open proposal as the governor holds it, to an approver about to
+  // vote: an update, so the answer is certified, where the `proposals`
+  // query is one replica's word. Approvers only.
+  review : (nat64) -> (Result_2);
   // Write a chunk of an upgrade proposal's module at `offset`, which must be
   // the bytes staged so far (`staged_bytes`). Resending a chunk already
   // held is harmless. Approvers only; nothing extends a module whose staged
   // bytes already hash to the proposal's module_sha256.
-  stage : (nat64, nat64, blob) -> (Result_2);
+  stage : (nat64, nat64, blob) -> (Result_3);
   // Approve, reject or object (with a reason). A later ballot replaces the
   // caller's earlier one. The ballot that brings the proposal to K executes
   // it in the same call.
-  vote : (nat64, Decision, opt text) -> (Result_3);
+  vote : (nat64, Decision, opt text) -> (Result_4);
   // Drop an open proposal: its proposer, or any approver once the approvers
   // have turned it down (more reject or object than N - K).
-  withdraw : (nat64) -> (Result_4);
+  withdraw : (nat64) -> (Result_5);
 }

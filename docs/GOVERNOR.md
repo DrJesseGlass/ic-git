@@ -43,13 +43,16 @@ before it (`registry_pending_records` lists what it keeps). Until
 2026-12 a failed publish waited for the next install (audit, a medium).
 A ballot is bound to the governor, ic-git,
 the proposal's id and everything the change would do, so it cannot be
-replayed onto another change. At most four proposals are open at once;
-the proposer can withdraw one, and so can any approver once the
-approvers have turned it down (more of them reject or object than N - K,
-so the rest cannot reach K alone), so no one approver can hold the
-slots. `info`, `proposals` and `log` (every executed or withdrawn
-proposal with its ballots, 100 at a time from a position) are public
-queries.
+replayed onto another change. Each proposer holds at most two open
+proposals (four in all, whoever proposed them, in the governors
+installed before 2026-12); the proposer can withdraw one, and so can
+any approver once the approvers have turned it down (more of them
+reject or object than N - K, so the rest cannot reach K alone). So no
+one approver can hold the slots: the others always have their own, for
+the policy that drops the one. `info`, `proposals` and `log` (every
+executed or withdrawn proposal with its ballots, 100 at a time from a
+position) are public queries, and `review` gives an approver one open
+proposal by an update, a certified answer.
 
 The governor has no controllers. Its code and rules can never change;
 the way past them is a Handover, voted under them. It holds its own
@@ -73,17 +76,47 @@ installed; putting them under a vote is later work.
 
 A canister pays for every signed message it takes in, by its bytes,
 whether or not the call then does anything, and a governor has no
-controllers to notice it running low. From 2026-11 the governor's code
-has an ingress filter (`canister_inspect_message`, `State::takes`): a
-change (`propose`, `stage`, `vote`, `execute`) is taken from an approver
-alone, a `withdraw` also from the proposer of an open proposal, a read
-sent as an update from anyone, and nothing else. A `withdraw` and a read
-carry at most 64 bytes of argument, since someone other than an approver
-may send them: a proposer the approvers have voted out keeps the
-withdrawal of their own proposal while it is open, and nothing more. A
-governor that has handed its target over takes no change at all, only
-reads. It saves cycles and decides nothing: every method checks its
-caller as before.
+controllers to notice it running low. So the governor's code has an
+ingress filter (`canister_inspect_message`; ic-governor's `Ingress`, on
+ic-dev-kit-rs's filter), and from 2026-12 (`crates/governor`, version
+0.2.0) it takes this and nothing else:
+
+- a change (`propose`, `stage`, `vote`, `execute`, `review`) from an
+  approver, while the governor is live;
+- a `withdraw` from an approver, or from the proposer of the proposal
+  it names, who may have been voted out since;
+- each with an argument its method can read, of the size the method
+  needs: 64 bytes for a call that names a proposal, 4 KiB for a ballot,
+  a chunk of 1 MiB for `stage`, the install argument for `propose`;
+- and only while the sender has room left in the day: 256 calls, and
+  33 MiB of arguments heavier than a ballot (the largest module, staged
+  once), counted by the UTC day.
+
+A read (`info`, `proposals`, `log`, `cycle_balance`) is a query, and as
+an update it is taken from no one; the refusal reads "is not an
+operator", the filter's word for a method only operators send, and the
+governor has none. An approver who wants a certified answer before a
+ballot asks `review`. An approver also starts at most six executions a
+day (the ballot that reaches K, or `execute`): each uploads the module
+to the target again. The filter saves cycles and decides nothing: every
+method checks its caller, the size and the day again, and counts the
+call.
+
+The governor of 2026-11 (`b404b94e...8a7d`, `egbya` and `eba6u`) took a
+read sent as an update from anyone, and an approver's change of any
+size, any number of times. Anyone could empty it at some six million
+cycles a message, and an approver short of K at two billion for each
+1 MiB of anything. Both were findings of the 2026-12-05 review, with a
+third: one approver could keep all four slots filled. A governor is
+immutable, so the fix reaches a governed canister by a handover to a
+successor installed from the new code.
+
+What no filter reaches is a call from another canister. It passes no
+filter; its sender pays to send it, and the governor pays to run it,
+some five million cycles to refuse a change or answer a read. Emptying
+a governor that way costs its sender a few percent of what it burns.
+Nothing in a canister's code prevents that, on this or any canister, so
+the hourly watch below stays.
 
 The first two governors (`7kkwl`, ic-git's from 2026-10-14, and
 `3hps4`, the git canister's from 2026-11-16) ran the module from before
@@ -102,12 +135,12 @@ watch (`tools/check-module-hash.sh`) asks each governor's `info` query,
 and fails, naming the deposit, when a governor is frozen, and it holds
 each governor's `cycle_balance` to the same floor as the canisters.
 
-Six hours is too slow for a drain. A governor still takes its reads
-(`info`, `proposals`, `log`, `cycle_balance`) as updates from anyone,
-and pays some six million cycles for each; a few hundred thousand of
-them empty 1.4 T, about an hour's sending from one client. A governor
-that refuses them is new code, so it needs a successor and a handover
-(the 2026-12-05 review). Until then the hourly cycles watch
+Six hours is too slow for a drain. The governors of 2026-11 take their
+reads (`info`, `proposals`, `log`, `cycle_balance`) as updates from
+anyone, and pay some six million cycles for each; a few hundred
+thousand of them empty 1.4 T, about an hour's sending from one client.
+Their successors refuse those, and a canister can still send them
+(above). So the hourly cycles watch
 (`tools/check-cycles.mjs`, `.github/workflows/cycles-watch.yml`) reads
 both governors and both canisters, keeps what it read in the Actions
 cache, and fails on:
@@ -155,8 +188,11 @@ they would to any feed; an objection shows up there with its reason.
 
 Before approving an Upgrade:
 
-1. `tools/governor.sh status` -- the proposal's `commit`, `module_sha256`,
-   `ready = true` and an empty `arg`.
+1. `tools/governor.sh review <id>` -- the proposal's `commit`,
+   `module_sha256`, `ready = true` and an empty `arg`, by an update, so
+   the answer is certified (`status` asks queries, one replica's word;
+   a ballot names only the proposal's id). A governor from before
+   2026-12 has no `review`; there, `status`.
 2. Rebuild that commit: `git checkout <commit> && tools/reproducible-build.sh --docker`.
    The `built module sha256` line must equal `module_sha256`.
 3. Read what changed since the commit ic-git runs now
@@ -202,9 +238,12 @@ passphrase-encrypted). Steps 1 to 4 can all be undone; step 5 cannot.
    dfx canister --network https://icp-api.io --identity icgit-admin-encrypt create governor --no-wallet --with-cycles 2000000000000
    dfx canister --network https://icp-api.io --identity icgit-admin-encrypt install governor \
      --wasm target/reproducible/governor-<commit>.wasm.gz \
-     --argument '(record { target = principal "umobs-yiaaa-aaaab-agyrq-cai"; approvers = vec { principal "3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe" }; threshold = 1 : nat32 })'
+     --argument '(record { target = principal "umobs-yiaaa-aaaab-agyrq-cai"; approvers = vec { principal "3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe" }; threshold = 1 : nat32; after_upgrade = opt "registry_publish_canister" })'
    ```
-   The cycles come from the identity's cycles-ledger balance (`dfx cycles
+   `after_upgrade` names the target's method the governor calls after
+   each upgrade, with the commit and the module hash; a governor
+   installed without it calls nothing, and the record waits for the
+   operator. The cycles come from the identity's cycles-ledger balance (`dfx cycles
    balance`). `create` adds the new id to `canister_ids.json`, where
    `tools/governor.sh` finds it; commit that. Check its certified module
    hash equals the build's.

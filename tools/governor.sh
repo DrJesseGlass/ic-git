@@ -9,6 +9,10 @@
 #                                                  stage it; prints the proposal id
 #   tools/governor.sh stage <id> <module.gz>       (re)stage an upgrade's module,
 #                                                  e.g. after an interrupted run
+#   tools/governor.sh review <id>                  the proposal as the governor
+#                                                  holds it, by an update: a
+#                                                  certified answer, where
+#                                                  status is one replica's word
 #   tools/governor.sh vote <id> approve|reject     cast or replace your ballot
 #   tools/governor.sh vote <id> object "<reason>"
 #   tools/governor.sh execute <id>                 retry a reached proposal
@@ -138,6 +142,7 @@ case "$cmd" in
     stage_module "$id" "$module"
     ;;
   stage) stage_module "${1:?proposal id}" "${2:?module file}" ;;
+  review) gov review "(${1:?proposal id} : nat64)" ;;
   vote)
     id=${1:?proposal id}
     case "${2:-}" in
