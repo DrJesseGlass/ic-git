@@ -426,6 +426,36 @@ async fn deposit_from_cycles_ledger(amount: u64) -> Result<u64, String> {
     ledger::deposit_from_cycles_ledger(caller(), amount).await
 }
 
+/// Finish pending cycles deposit `id` (see pending_cycles_deposits) whose
+/// outcome was unknown: its replay is one the ledger takes only once. For
+/// the depositor or an operator; returns the depositor's balance.
+#[ic_cdk::update]
+async fn finish_cycles_deposit(id: u64) -> Result<u64, String> {
+    ledger::finish(caller(), operator(), id).await
+}
+
+/// Settle failed cycles deposit `id` (see failed_cycles_deposits) once the
+/// cycles ledger shows whether it happened, by the transfer whose
+/// `created_at_time` is `id`: one that did is credited. Operators only.
+/// Returns the depositor's balance.
+#[ic_cdk::update(guard = "is_admin")]
+async fn cycles_resolve_failed(id: u64, happened: bool) -> Result<u64, String> {
+    ledger::resolve_failed(id, happened).await
+}
+
+/// Cycles deposits not yet settled.
+#[ic_cdk::query]
+fn pending_cycles_deposits() -> Vec<ledger::PendingCyclesDeposit> {
+    ledger::pending()
+}
+
+/// Cycles deposits no replay can settle, for the operators to resolve
+/// (cycles_resolve_failed).
+#[ic_cdk::query]
+fn failed_cycles_deposits() -> Vec<ledger::FailedCyclesDeposit> {
+    ledger::failed()
+}
+
 /// Fund your balance with ICP: approve this canister on the ICP ledger for
 /// `e8s` plus one fee, then call this. The ICP goes to the cycles minting
 /// canister, which turns it into cycles for this canister; you are credited

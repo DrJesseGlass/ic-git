@@ -33,6 +33,12 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
                 cycles(amount)
             )
         }),
+        "finish_cycles_deposit" => args::<(u64,)>(arg, m).map(|(id,)| {
+            format!(
+                "Finish pending cycles deposit {id}: repeat its transfer on the cycles ledger, \
+                 which the ledger takes only once, and credit the cycles to the depositor."
+            )
+        }),
         "deposit_from_icp" => args::<(u64,)>(arg, m).map(|(e8s,)| {
             format!(
                 "Deposit {} into your ic-git balance, taken from the allowance you approved on \
@@ -374,6 +380,7 @@ mod tests {
             ("deposit_from_icp", encode_args((150_000_000u64,)).unwrap(), &["Deposit 1.5 ICP", "0.0001 ICP fee", "cycles minting canister"]),
             ("deposit_from_icp", encode_args((2_000_000u64,)).unwrap(), &["Deposit 0.02 ICP"]),
             ("finish_icp_deposit", encode_args((42u64,)).unwrap(), &["pending ICP deposit 42", "credit them to the depositor"]),
+            ("finish_cycles_deposit", encode_args((44u64,)).unwrap(), &["pending cycles deposit 44", "only once"]),
             ("finish_gas_transfer", encode_args((43u64,)).unwrap(), &["pending gas transfer 43", "only once"]),
             ("create_repo", encode_args(("ic-vote",)).unwrap(), &["\"ic-vote\"", "owner"]),
             ("create_app_canister", encode_args(("ic-vote", 1_000_000_000_000u64)).unwrap(), &["1.000 T cycles", "both control"]),

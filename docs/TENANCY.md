@@ -545,10 +545,24 @@ it.
   moved. The allowance must therefore be `amount` plus one fee; the console
   approves the wanted deposit plus two fees and names it plus one, so the
   balance gains exactly what was typed, and the wallet needs that deposit
-  plus three fees. If the withdraw fails
-  after the transfer, the tenant is still credited (the cycles are ours,
-  just parked on the ledger) and the event is listed in `stranded_deposits`
-  for the operator to sweep.
+  plus three fees. Each deposit is recorded in `pending_cycles_deposits`
+  before anything moves, under an id that is also the transfer's
+  `created_at_time`, and leaves the list when the transfer is settled. A
+  transfer whose outcome is unknown (the reply was lost, or an upgrade
+  came before it was handled) stays pending, and
+  `finish_cycles_deposit(id)` (the depositor or an operator) replays it:
+  the ledger takes the same transfer only once, and answers the replay
+  with the first one's block, which credits it. Once an outcome has been
+  unknown a refused replay settles nothing, since the first transfer may
+  have landed; past the ledger's dedup window the deposit goes to
+  `failed_cycles_deposits`, and an operator settles it by what the ledger
+  shows (`cycles_resolve_failed(id, happened)`: the transfer from the
+  depositor to this canister whose `created_at_time` is the id). If the
+  withdraw fails after the transfer, the tenant is still credited (the
+  cycles are ours, just parked on the ledger) and the event is listed in
+  `stranded_deposits` for the operator to sweep. It is listed before the
+  withdraw goes out and taken off when it delivers, so a withdraw whose
+  reply is never handled stays listed.
 - `deposit_from_icp(e8s)`: the route OISY users hold funds on. The tenant
   approves this canister on the ICP ledger for `e8s` plus one fee (the
   approve costs a second, from the wallet), then calls this. ic-git moves
@@ -1542,7 +1556,9 @@ cannot put markup into the page that signs (`tools/console-escape-test.mjs`).
   shows it cost: charged as its receipt would have charged it, never
   more than the hold.
   `gas_resolve_failed(id, happened)` settles a transfer in
-  `failed_gas_transfers` by what its ledger shows. `set_gas_ledger`
+  `failed_gas_transfers` by what its ledger shows, and
+  `cycles_resolve_failed(id, happened)` a deposit in
+  `failed_cycles_deposits`. `set_gas_ledger`
   names a gas ledger other than the chain's ck ledger (the local e2e
   names a stand-in); a balance stays on the ledger it was deposited on.
 - Stored streams (audit item 6): an object's stored value carries the
