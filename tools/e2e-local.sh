@@ -465,6 +465,57 @@ git clone -q "http://$HOST/e2e-super.git" "$WORK/super-clone" 2>/dev/null || tru
 expect "  ...and cloned, the submodule's entry with it" "$(git -C "$WORK/super-clone" ls-tree HEAD vendor/lib 2>&1)" "^160000 commit $SUB"
 expect "  ...a clone git finds whole" "$(git -C "$WORK/super-clone" fsck 2>&1; echo "fsck $?")" '^fsck 0$'
 
+section "pull requests"
+# A request to merge one branch into another (docs/TENANCY.md, "Pull
+# requests"): a writer opens it, a writer merges on their own machine and
+# pushes, and that push marks it merged. Nothing here writes a ref.
+ic "$TEN" create_repo '("e2e-pulls")' >/dev/null
+QT=$(ic "$TEN" create_push_token '("e2e-pulls", null, null)' | ok_text)
+QURL="http://ic:$QT@$HOST/e2e-pulls.git"
+QW=$WORK/pulls
+git init -q -b main "$QW"
+git -C "$QW" config user.name E2E
+git -C "$QW" config user.email e2e@local
+echo base >"$QW/a"; git -C "$QW" add a; git -C "$QW" commit -qm base
+git -C "$QW" checkout -q -b topic
+echo topic >"$QW/b"; git -C "$QW" add b; git -C "$QW" commit -qm topic
+git -C "$QW" checkout -q -b other main
+echo other >"$QW/c"; git -C "$QW" add c; git -C "$QW" commit -qm other
+expect "three branches pushed" "$(GIT_TERMINAL_PROMPT=0 git -C "$QW" push "$QURL" main topic other 2>&1)" 'new branch'
+# The id an open_pull answered with.
+pull_id() { sed -n 's/.*Ok = \([0-9_]*\) : nat64.*/\1/p' | tr -d _; }
+open_pull() { ic "$1" open_pull "(\"e2e-pulls\", \"$2\", \"$3\", \"$4\", \"what it is for\")"; }
+expect "a stranger opens none" "$(open_pull "$V1" topic main 'Bring the topic')" 'may not write to repo e2e-pulls'
+expect "  ...nor the anonymous principal" "$(open_pull anonymous topic main 'Bring the topic')" 'sign in first|anonymous'
+expect "a branch into itself is refused" "$(open_pull "$TEN" topic topic t)" 'same branch'
+expect "  ...a branch that is not there" "$(open_pull "$TEN" nope main t)" 'no such branch: nope'
+expect "  ...and one the base already holds" "$(open_pull "$TEN" main topic t)" 'nothing to merge'
+PULL=$(open_pull "$TEN" topic main 'Bring the topic' | pull_id)
+expect "a writer opens one" "$PULL" '^1$'
+expect "  ...once for a pair of branches" "$(open_pull "$TEN" topic main again)" 'pull request 1 already asks'
+PULL2=$(open_pull "$TEN" other main 'Bring the other' | pull_id)
+expect "  ...and another for another head" "$PULL2" '^2$'
+LISTED=$(curl -s "http://$HOST/api/e2e-pulls/pulls")
+expect "the API lists both, newest first" "$LISTED" '"pulls":\[\{"id":2,.*"total":2'
+expect "  ...with the request's branches and title" "$LISTED" '"head":"topic","base":"main","title":"Bring the topic"'
+ONE=$(curl -s "http://$HOST/api/e2e-pulls/pull/$PULL")
+expect "one request names its tips, and the base does not hold the head" "$ONE" "\"head_tip\":\"$(git -C "$QW" rev-parse topic)\".*\"head_in_base\":false"
+expect "the query agrees" "$(flat "$(ic anonymous get_pull "(\"e2e-pulls\", $PULL : nat64)" --query)")" 'state = variant \{ Open \}'
+# A push to main that does not bring the topic leaves it open; the merge does not.
+git -C "$QW" checkout -q main
+echo more >"$QW/d"; git -C "$QW" add d; git -C "$QW" commit -qm more
+GIT_TERMINAL_PROMPT=0 git -C "$QW" push -q "$QURL" main 2>/dev/null || true
+expect "a push without the head leaves it open" "$(curl -s "http://$HOST/api/e2e-pulls/pull/$PULL")" '"state":"open"'
+git -C "$QW" merge -q --no-ff -m 'merge topic' topic
+expect "the merge is pushed" "$(GIT_TERMINAL_PROMPT=0 git -C "$QW" push "$QURL" main 2>&1)" 'main -> main'
+MERGED=$(curl -s "http://$HOST/api/e2e-pulls/pull/$PULL")
+expect "  ...and marks the request merged, at main's tip" "$MERGED" "\"state\":\"merged\",\"merged\":\\{\"commit\":\"$(git -C "$QW" rev-parse main)\",\"head\":\"$(git -C "$QW" rev-parse topic)\""
+expect "  ...the other stays open" "$(curl -s "http://$HOST/api/e2e-pulls/pulls")" '"total":1'
+expect "a stranger closes none" "$(ic "$V1" close_pull "(\"e2e-pulls\", $PULL2 : nat64)")" 'may not write to repo e2e-pulls'
+expect "a writer closes the other" "$(ic "$TEN" close_pull "(\"e2e-pulls\", $PULL2 : nat64)")" 'Ok'
+expect "  ...once" "$(ic "$TEN" close_pull "(\"e2e-pulls\", $PULL2 : nat64)")" 'pull request 2 is not open'
+expect "  ...and both are among the finished" "$(curl -s "http://$HOST/api/e2e-pulls/pulls?state=done")" '"state":"closed".*"state":"merged".*"total":2'
+
 section "a commit with two readings"
 # A parent line after the author is no parent to git, which reads only the
 # ones right after the tree; a reader that took it would see another

@@ -102,6 +102,74 @@ await check('compare: counts that are not numbers are written as ?, not as marku
   assert.match(page.el('main').innerHTML, /2 commits ahead of dev, 0 commits behind it/);
 });
 
+// --- the repo browser: pull requests ------------------------------------------
+
+// The browser at `hash`, with `answers` for its /api reads; what the console
+// was asked to mount is kept.
+async function browse(hash, answers) {
+  const page = dom();
+  const mounted = [];
+  const location = { hash, pathname: '/', origin: 'https://ic-git.com' };
+  const Diff = { hunks: () => [], header: () => '' };
+  new Function('document', 'window', 'location', 'fetch', 'Routes', 'Console', 'Diff', 'console', BROWSER)(
+    page.document, win, location, fetcher(answers), Routes, { mount: async (...a) => { mounted.push(a); } }, Diff, quiet);
+  await settle();
+  return { page, mounted };
+}
+
+const pull = {
+  id: 3, head: 'topic', base: 'main', title: 'Add the topic', description: 'why\nand how', author: ME, opened_ns: 1.7e18,
+  head_at_open: 'b'.repeat(40), state: 'open', merged: null, closed: null,
+  head_tip: 'b'.repeat(40), base_tip: 'c'.repeat(40), head_seen: 'b'.repeat(40), head_in_base: false,
+};
+await check('pull requests, the list: every field of a request is written as text', async () => {
+  const hostile = { ...pull, id: BAD, title: BAD, head: BAD, base: BAD, author: BAD, opened_ns: BAD, state: BAD };
+  let b = await browse('#/r/pulls', [[/\/api\/r\/pulls$/, { pulls: [hostile], next: BAD, total: BAD }]]);
+  assert.ok(!b.page.written().includes('<img'), 'the list wrote the answer\'s markup');
+  assert.match(b.page.el('main').innerHTML, /class="pstate open">open</, 'a state the page has no word for is shown as open, by its own word');
+  b = await browse('#/r/pulls', [[/\/api\/r\/pulls$/, { pulls: [pull], next: null, total: 1 }]]);
+  assert.match(b.page.el('main').innerHTML, /<b>Add the topic<\/b>.*#3 &middot; topic into main/s);
+  assert.deepEqual(b.mounted, [['pulls', 'r']], 'the form to open one is the console\'s');
+  b = await browse('#/r/pulls/done', [[/\/api\/r\/pulls\?state=done$/, { pulls: [{ ...pull, state: 'merged' }], next: 50, total: 60 }]]);
+  assert.match(b.page.el('main').innerHTML, /class="pstate merged">merged<.*href="#\/r\/pulls\/done\/50">older</s);
+  assert.deepEqual(b.mounted, []);
+  // A canister from before pull requests: said, and no form offered.
+  b = await browse('#/r/pulls', [[/\/api\/r\/pulls$/, { error: 'not found' }, 404]]);
+  assert.match(b.page.el('main').innerHTML, /could not be read here: not found/);
+  assert.deepEqual(b.mounted, []);
+});
+
+await check('pull requests, one request: its text, its oids and its counts are written as text or not at all', async () => {
+  const hostile = { ...pull, id: BAD, title: BAD, description: BAD, head: BAD, base: BAD, author: BAD, opened_ns: BAD };
+  let b = await browse('#/r/pull/3', [
+    [/\/api\/r\/pull\/3$/, hostile],
+    [/\/api\/r\/compare\//, { merge_base: BAD, head: BAD, base: BAD, ahead: BAD, behind: BAD, commits: BAD, truncated: BAD }],
+  ]);
+  assert.ok(!b.page.written().includes('<img'), 'the request wrote the answer\'s markup');
+  assert.match(b.page.el('pull-cmp').innerHTML, /is \? commits ahead of .* and \? commits behind it; the two share no history/);
+  // Oids that are not oids reach no URL and no page.
+  b = await browse('#/r/pull/3', [[/\/api\/r\/pull\/3$/, { ...pull, head_seen: BAD, base_tip: BAD, head_tip: BAD }]]);
+  assert.ok(!b.page.written().includes('<img'), 'the request wrote a tip that is no oid');
+  assert.deepEqual(b.mounted.map(m => m[0]), ['pull'], 'no approvals are asked for a tip that is no oid');
+  // As it is: the description as text, the compare of the head's tip
+  // against the base's, the approvals of the head's tip.
+  b = await browse('#/r/pull/3', [
+    [/\/api\/r\/pull\/3$/, pull],
+    [/\/api\/r\/compare\/b{40}\?base=c{40}$/, { merge_base: 'a'.repeat(40), head: 'b'.repeat(40), base: 'c'.repeat(40), ahead: 2, behind: 1, commits: [], truncated: false }],
+    [/\/api\/r\/diff\//, { error: 'not found' }, 404],
+  ]);
+  assert.match(b.page.el('main').innerHTML, /<pre class="desc">why\nand how<\/pre>/);
+  assert.match(b.page.el('pull-cmp').innerHTML, /is 2 commits ahead of main .* and 1 commit behind it; they part at/);
+  assert.deepEqual(b.mounted, [['commit', 'r', 'b'.repeat(40)], ['pull', 'r', { id: 3, author: ME, open: true }]]);
+  // Merged and closed: where it stands, and nothing to vote on.
+  b = await browse('#/r/pull/3', [[/\/api\/r\/pull\/3$/, { ...pull, state: 'merged', merged: { commit: 'd'.repeat(40), head: 'b'.repeat(40), at_ns: 1.7e18 } }]]);
+  assert.match(b.page.el('main').innerHTML, /Merged 2023-11-14 22:13 UTC: main at .*dddddddd/);
+  assert.deepEqual(b.mounted, [['pull', 'r', { id: 3, author: ME, open: false }]]);
+  b = await browse('#/r/pull/3', [[/\/api\/r\/pull\/3$/, { ...pull, state: 'closed', closed: { by: BAD, at_ns: BAD } }]]);
+  assert.ok(!b.page.written().includes('<img'));
+  assert.match(b.page.el('main').innerHTML, /Closed  by /);
+});
+
 // --- the console ---------------------------------------------------------------
 
 // The console at home, signed in, against stand-in canisters. `api` answers
@@ -157,6 +225,23 @@ await check('console, repo and governance panels: storage and required votes are
     [/\/api\/r\/info$/, { ...info, storage_bytes: 4096, required_votes: 2 }], [/\/api\/r\/proposals$/, []], [/\/api\/pricing$/, pricing],
   ], { list_push_tokens: [[]] });
   assert.match(c.page.el('main').innerHTML, /storage 4096 bytes &middot; deploys need 2 approvals/);
+});
+
+await check('console, pull requests: the form is a writer\'s, the close button a writer\'s or the author\'s', async () => {
+  const writer = { ...info, storage_bytes: 0, required_votes: 0 };
+  const other = '2vxsx-fae';
+  let c = await consoleAt('pulls', ['r'], [[/\/api\/r\/info$/, writer]]);
+  assert.match(c.page.el('main').innerHTML, /<form id="f-pull" class="stack">/);
+  c = await consoleAt('pulls', ['r'], [[/\/api\/r\/info$/, { ...writer, owner: other }]]);
+  assert.ok(!c.page.el('main').innerHTML.includes('f-pull'), 'a reader is offered no form');
+  c = await consoleAt('pull', ['r', { id: 3, author: other, open: true }], [[/\/api\/r\/info$/, writer]]);
+  assert.match(c.page.el('main').innerHTML, /close without merging/);
+  c = await consoleAt('pull', ['r', { id: 3, author: ME, open: true }], [[/\/api\/r\/info$/, { ...writer, owner: other }]]);
+  assert.match(c.page.el('main').innerHTML, /close without merging/, 'its author closes it');
+  c = await consoleAt('pull', ['r', { id: 3, author: other, open: true }], [[/\/api\/r\/info$/, { ...writer, owner: other }]]);
+  assert.ok(!c.page.el('main').innerHTML.includes('close without merging'));
+  c = await consoleAt('pull', ['r', { id: 3, author: ME, open: false }], [[/\/api\/r\/info$/, writer]]);
+  assert.ok(!c.page.el('main').innerHTML.includes('close without merging'), 'a finished request has nothing to close');
 });
 
 const oid = 'd'.repeat(40);

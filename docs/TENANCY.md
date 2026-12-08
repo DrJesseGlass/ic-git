@@ -809,6 +809,67 @@ came with the crate's 0.2.0; ballots recorded before it read as having no
 reason, which is what they had. A signed flavor of the same record type is
 what the module-hash attestations will use.
 
+## Pull requests
+
+A pull request asks that one branch of a repo be merged into another
+branch of the same repo: `open_pull(repo, head, base, title, description)`
+on the git canister, which answers with the request's id, counted from 1
+in the repo. A writer of the repo opens one (the owner is a writer), and
+no one else: there are no forks, so a head is a branch someone with the
+right to push put there. The title is one line of at most 200 bytes and
+the description plain text of at most 4 KiB; a page shows both as text.
+A request is public, like the branches it names.
+
+Opening one changes no branch, and neither does anything else here: the
+canister makes no merge and writes no ref for a request. A writer merges
+on their own machine and pushes the base branch. The push after which
+the base's tip has the head's tip in its history marks the request
+merged, with the base's tip at that push: a merge commit, a
+fast-forward, or any history that keeps the head's commits. A merge that
+keeps none of them (a squash, a rebase) is not seen, and the request is
+closed by hand: `close_pull(repo, id)`, by a writer of the repo or by
+the request's author, who keeps that after losing the right to write.
+The git canister holds who may write to a repo and not which of them
+owns it, so closing is not the owner's alone. A closed or merged request
+is not opened again; a new one for the same branches can be.
+
+Its reviews are the ballots on the head's tip ("Votes", above):
+`cast_ballot(repo, commit, ...)` on the authority, by the repo's voters,
+counted against the repo's required votes as for a deploy. The request's
+page shows them under it. A ballot is on a commit, so a head that moves
+has a new tip with no ballots yet, and what was approved is exactly what
+the voters read. Nothing ties a merge to the count: a writer can push
+the base branch whatever the ballots say, as before. What the votes gate
+is still the deploy, and on a repo with required votes the merged tip
+deploys once it is approved in its turn.
+
+A request follows its head: while the branch is there, the head's tip is
+the branch's. A head branch that is deleted leaves the request open at
+the tip the branch had, so a merge pushed with the deletion, or after
+it, is still seen.
+
+The bounds are the repo's. At most 100 requests are open at once, and
+one for a pair of branches. The merged and closed ones are kept, the
+newest 100; the oldest is dropped as another finishes, and ids are not
+used again. A push looks for merged requests only when it moved the head
+or the base of an open one, from each such base's tip, 2000 commits at
+most for the whole push, read by their first lines. A request whose
+merge lies further back than that stays open until a later push to
+either branch; its page says the base already holds the head
+(`head_in_base`, from a walk of the read's own, 5000 commits at most).
+
+Reads: `list_pulls(repo, open, from, max)` (the open ones, or with
+`open` false the finished ones kept; newest first, at most 50 a call)
+and `get_pull(repo, id)`, and the same as JSON at `/api/<repo>/pulls`
+(`?state=done`, `&from=`) and `/api/<repo>/pull/<id>`. The repo
+browser's pages are `#/<repo>/pulls` and `#/<repo>/pull/<id>`; the
+console opens and closes them there, for a signed-in writer.
+
+Not here yet: requests from another repo (forks), comments, a request's
+events in the repo's feed, and a merge made by the canister. Pull
+requests are not part of the git side's copy to another canister
+(docs/CANISTER_SPLIT.md, step 13).
+
 ## Feeds
 
 Every repo has an Atom feed at `GET /feed/<repo>` on the canister's raw

@@ -133,6 +133,8 @@ GET /api/<repo>/tree/<rev>[/<path>]     {commit, path, entries: [{name, mode, ki
 GET /api/<repo>/blob/<rev>/<path>       raw bytes, text/plain, nosniff
 GET /api/<repo>/diff/<rev>[?base=<rev>] {commit, base, files: [{path, status, old_path, old, new}], truncated}
 GET /api/<repo>/compare/<rev>[?base=<rev>] {head, base, merge_base, ahead, behind, commits, truncated}
+GET /api/<repo>/pulls[?state=done][&from=<n>] {pulls: [...], next, total}   pull requests, newest first
+GET /api/<repo>/pull/<id>               one pull request, with its branches' tips now
 ```
 
 `/compare` is where `<rev>` (the head) and `base` (the repo's HEAD
@@ -165,6 +167,18 @@ unless named), is a branch against another: how far each is ahead of
 the other, the commit they part at, the commits only the head has, and
 under them what those changed -- the head against the merge base, the
 way the commit view shows a commit against its parent.
+
+Pull requests (docs/TENANCY.md, "Pull requests") are at
+`#/<repo>/pulls` and `#/<repo>/pull/<id>`: a writer asks that one
+branch be merged into another, the request shows what that would bring
+(the compare above) and the approvals on the head's tip, and the push
+that brings the head into the base marks it merged. Without the
+console:
+
+```sh
+dfx canister --network https://icp-api.io call $G open_pull '("myapp", "feature/login", "main", "Add the login page", "What it does and why.")'
+dfx canister --network https://icp-api.io call $G close_pull '("myapp", 1 : nat64)'
+```
 
 `<rev>` is `HEAD`, a 40-hex oid, or a bare branch/tag name. Every response
 that resolved a commit carries `X-Ic-Git-Commit`.

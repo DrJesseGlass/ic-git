@@ -45,6 +45,9 @@ pub const RULES: &[(&str, Rule)] = &[
     ("create_push_token", TENANT),
     ("revoke_push_token", TENANT),
     ("revoke_push_token_id", TENANT),
+    // Pull requests: a writer's too, and a request's author closes it.
+    ("open_pull", TENANT),
+    ("close_pull", TENANT),
     // What a wallet asks before it signs.
     ("icrc21_canister_call_consent_message", CONSENT),
     // The queries.
@@ -60,6 +63,8 @@ pub const RULES: &[(&str, Rule)] = &[
     ("import_status", READ),
     ("list_authorized", READ),
     ("list_push_tokens", READ),
+    ("list_pulls", READ),
+    ("get_pull", READ),
     ("list_refs", READ),
     ("list_repos", READ),
     ("get_site", READ),
@@ -81,6 +86,15 @@ pub fn signed_in(method: &str, who: &Principal, arg: &[u8]) -> Result<(), String
         "create_push_token" => named,
         "revoke_push_token" => crate::tokens::repo_of(&named).ok_or("revoke_push_token: no such push token")?,
         "revoke_push_token_id" => crate::tokens::find_id(&named)?.1,
+        "open_pull" => named,
+        "close_pull" => {
+            // Its author closes a request whatever they may write now.
+            let id = candid::decode_args::<(String, u64)>(arg).map_err(|_| "close_pull: the argument is not this call's")?.1;
+            if crate::pulls::is_author_of_open(&named, id, who) {
+                return Ok(());
+            }
+            named
+        }
         // A tenant's method with no answer here is taken from no one: the
         // tests hold every one to a line above.
         _ => return Err(format!("{method}: no one has standing for this call")),
