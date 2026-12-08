@@ -43,6 +43,73 @@ records it under `git_canister`.
 | 2026-12-03 | `6492639` | `v0.3.20` | `10c77f4bf5e13bf4d5cf87f35ce4306c7477d0c7772e81a24f1049c2dde240e5` (gz) | MATCH, 2026-12-03 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47031479944](https://github.com/DrJesseGlass/ic-git/actions/runs/47031479944), identical hash; installed by governor egbya's proposal 3 |
 | 2026-12-03 | `fdfb282` | `v0.3.21` | `9832119ee4d5cc9079a620b7f76c7bf41b40bf55d4cd434601e7f880e798a699` (gz) | MATCH, 2026-12-03 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47146287475](https://github.com/DrJesseGlass/ic-git/actions/runs/47146287475), identical hash; installed by governor egbya's proposal 4 |
 | 2026-12-04 | `6f27989` | `v0.3.22` | `29e78fc38878eb865478d8e0ed1087e4de54127aa02b9e9bd40166f19f298b84` (gz) | MATCH, 2026-12-04 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47396735419](https://github.com/DrJesseGlass/ic-git/actions/runs/47396735419), identical hash; installed by governor egbya's proposal 5 |
+| 2026-12-06 | `cabd3c9` | `v0.3.24` | `3ec25725afaee8808f94f7feaa79d6bd3195b528d22f935df499483e695c913e` (gz) | MATCH by the governor's log, recorded 2026-12-08 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47679407953](https://github.com/DrJesseGlass/ic-git/actions/runs/47679407953), identical hash; installed by governor egbya's proposal 6 |
+| 2026-12-08 | `0dda441` | `v0.3.25` | `d921a11ae972adc57febbec6a9abe2889bf82e8ae7ccc5ddba91729ab9a3c2af` (gz) | MATCH, 2026-12-08 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 48111716607](https://github.com/DrJesseGlass/ic-git/actions/runs/48111716607), identical hash; installed by governor egbya's proposal 7 |
+
+## v0.3.25, the authority -- 2026-12-08
+
+The authority's half of everything merged since v0.3.24, #229 to #253;
+the git canister's half waits (below). On the authority: no item wedges
+the inbox, app canisters follow their owner, and places are per role
+(#241); a governed site's root is a vote, `create_repo` asks for the fee
+first, and pending changes leave the repo record (#238); a push pays for
+the deploy job it hands over, and a repo takes only so many submitted
+jobs a day (#242); a domain moves between sites in one call, with its
+proof (#248); ICP deposits, gas balances and holds run on ic-custody,
+and an unreadable receipt is settled by `gas_settle_hold` (#229, #230,
+#247); the EVM signer is ic-evm-signer, with three audit fixes (#251);
+the ingress filter and ICRC-21 come from ic-dev-kit-rs, with the voter's
+consent text (#253). The Candid interface gains the `SiteRoot` policy
+change, `gas_settle_hold`, and two fields on a pending ICP deposit.
+
+The authority goes first. #242 and #248 change both canisters, and a new
+authority beside the old git canister changes nothing: no job bytes are
+sent, so they read as 0, and the old git side ignores the proven names
+and refuses every held name, as before. The git canister's release from
+this tag is built and not installed: #249 sandboxes every `/site/` page
+on the shared host, where ic-vote's ballot page keeps its voter's key in
+`localStorage`, so 34koz keeps v0.3.23 until that page has a host of its
+own.
+
+The pinned container built `0dda441`, the merge of #253, to
+`d921a11a...c2af` (gz; raw `45ac44b2...5d8f`) for the authority; CI
+built the tag on a GitHub Actions x86_64 runner
+([run 48111716607](https://github.com/DrJesseGlass/ic-git/actions/runs/48111716607))
+and agreed byte for byte on every module. The git canister built to
+`1d237982...1d37` (gz; raw `f722042e...d31e`) and the governor to
+`ccafac73...2c51`, as at v0.3.20; neither is installed, and both
+governors keep `b404b94e...8a7d`. The combined build, the rollback
+artifact, built to `aaf0d3fc...dbfe`. Governor egbya's proposal 7, three
+chunks, was executed by one approval; the new code published
+`ic-git#canister` (commit `0dda441`, this module hash) on its first
+try, in Sepolia tx `0x4accfd92...ba11`, block 12296737. The e2e was not
+run for this record; each pull request's runs are in its description.
+
+Right after, umobs held 1,578.5 G cycles (1,611.6 G before the
+proposal), had no mirror write pending and kept no record to try again.
+`tools/check-module-hash.sh` found the module hash above on chain,
+egbya as umobs' only controller, both canisters and both governors
+above their floors, and the gas float covered.
+
+## v0.3.24, the authority -- 2026-12-06
+
+Recorded late, on 2026-12-08, from the governor's log and the chain. An
+audit medium (#228): until now a domain was the first repo's to name it.
+Each name a `set_site_domains` list adds now needs a TXT record at
+`_ic-git.<domain>` that reads the repo's name, which only the domain's
+owner can write; the authority looks it up through HTTPS outcalls at two
+DNS-over-HTTPS resolvers, and both must find it. A name the site holds
+already is not looked up again, so the domains held then stayed. The git
+canister needed no release.
+
+The pinned container built `cabd3c9`, the merge of #228, to
+`3ec25725...913e` (gz; raw `33317fc8...741c`) for the authority, and CI
+built the tag to the same bytes on a GitHub Actions x86_64 runner
+([run 47679407953](https://github.com/DrJesseGlass/ic-git/actions/runs/47679407953)).
+It is the module governor egbya's proposal 6 names. One approval executed it, and
+the new code published `ic-git#canister` (commit `cabd3c9`, this module
+hash) in Sepolia tx `0x5d68e05a...583f`, block 12284349. umobs ran it
+until proposal 7, above; this record did not read it from the IC.
 
 ## v0.3.23, the git canister -- 2026-12-05
 
