@@ -13,22 +13,37 @@
 //! of the bundle under them, as site.rs `serve_url` answers them: the
 //! bare `/site/<repo>` with a redirect to the root, when there is one),
 //! the 404 for any other URL under a site, the 404 for a repo with no
-//! site, and `/.well-known/ic-domains`. Every answer of the `/site`
-//! family there carries the sandbox (site.rs `SITE_SANDBOX`), which is
-//! one of the certified headers: the sites share the host's origin, and
-//! the sandbox gives each page one of its own. At a site's own domains
-//! (docs/TENANCY.md, "Custom domains"): every URL of the site, `/` and
-//! `/<path>`, and its 404 for the rest, each certified with the request's
-//! Host and method (GET and HEAD), since the tree is one tree for every
-//! host and the gateway matches it by the path: a domain's `/` is told
-//! from another's, and from the canister host's own index at `/`, by the
-//! Host the certificate covers. Everything else is declared uncertified
-//! (the protocol's "no certification" expression, which the gateway
-//! passes as it passes the raw host): the git protocol, whose answers
-//! depend on the request body and are checked by the client against its
-//! refs (ARCHITECTURE.md, "Trust model"), and `/api`. A site of more than
-//! `SITE_FILE_CAP` files is declared uncertified as a whole rather than
-//! certified in part.
+//! site, `/.well-known/ic-domains`, the index at `/`, and the canister's
+//! 404 at every other path (the root wildcard). Every answer of the
+//! `/site` family there carries the sandbox (site.rs `SITE_SANDBOX`),
+//! which is one of the certified headers: the sites share the host's
+//! origin, and the sandbox gives each page one of its own. At a site's
+//! own domains (docs/TENANCY.md, "Custom domains"): every URL of the
+//! site, `/` and `/<path>`, and its 404 for the rest, each certified
+//! with the request's Host and method (GET and HEAD), since the tree is
+//! one tree for every host and the gateway matches it by the path: a
+//! domain's `/` is told from another's, and from the canister host's own
+//! index at `/`, by the Host the certificate covers.
+//!
+//! Nothing is declared uncertified. The protocol's "no certification"
+//! expression holds for every Host: the gateway would pass anything at
+//! that path, at the canister host and at every domain alike, where the
+//! origin is a site's and is not sandboxed. What cannot be certified
+//! ahead is refused by the verifying gateway instead, at every host, and
+//! read at the raw host, where every client reads it (core/verifier.js,
+//! the console's routes): the git protocol, whose answers depend on the
+//! request body and are checked by the client against its refs
+//! (ARCHITECTURE.md, "Trust model"), and `/api`. A site of more than
+//! `SITE_FILE_CAP` files has no entries rather than some: the raw host
+//! and the verifying clients serve it. At its domains, which have no raw
+//! host, a site of more pages than are certified there (`SITE_FILE_CAP`,
+//! `DOMAIN_ENTRY_CAP`) answers one certified 404 that says so, at every
+//! path (`refuse`, site.rs `too_large`), and a list that adds a domain to
+//! such a site is refused (site.rs `set_domains`). Until 2026-12 each of
+//! these was declared uncertified, the root wildcard among them, so a
+//! replica that lies could pass any page at a domain wherever its site
+//! had none, and any page at the canister host under a site past the cap
+//! (audit 2026-12-05).
 //!
 //! One tree, matched by the path, has edges. Where a domain's site has a
 //! page, the canister host answers the same path with something else
@@ -37,40 +52,42 @@
 //! (a "cross"), so no host loses the path: a path with an entry for one
 //! host and none for another cannot be witnessed for the other, since
 //! its exact entry sits above the root wildcard the other's 404 is at.
-//! The API, the feeds and the git protocol have no fixed answer, so at a
-//! domain page under `/api/`, `/feed/` or a `.git/` path the canister
-//! host's shadow is the declaration itself, uncertified as before
-//! (`canister_host_answer`); the declaration sits at the page's own
-//! leaf, so a replica can pass it for the domain's page too: a site's
-//! page at such a path is no better certified than the API is. Under
-//! `/site/` the canister host holds its sites at exact leaves and under
-//! wildcards more specific than the root's, so a domain's 404 is
-//! certified at each of those too (crosses again: at each `/site/<repo>`
-//! wildcard and at the `/site` wildcard, and at every URL of every site).
-//! The crosses number every domain times every such path, so `CROSS_CAP`
-//! bounds them for the canister as a whole, and what does not fit is left
-//! out by kind, the last first: the sites' URLs, then the other domains'
-//! paths, then the wildcards. A domain's 404 at a path whose cross was
-//! left out fails the gateway's check; its pages do not. And the Host
-//! an entry covers is the domain as it is written, which is what a
-//! browser sends: a request whose Host spells it otherwise (a port,
-//! capitals, a trailing dot) is routed to the site and given no entry
-//! made for another spelling, so it passes where the root wildcard
-//! answers and fails at a page. A domain no site holds is answered 404
-//! (site.rs `host_of`), witnessed as the canister host's answers are:
-//! where an entry for the canister host is at its path, the gateway
-//! refuses it. A domain that moves from one site to another (site.rs
-//! `set_domains`, with its proof) moves in one message: the holder's
-//! entries at it go and the taker's are made (`domains_taken`), so no
-//! certified state has it no site's, or still the holder's.
+//! The canister's index is such an entry at `/` whatever the domains
+//! have, so a domain's 404 is crossed there too. The API, the feeds and
+//! the git protocol have no fixed answer, so at a domain page under
+//! `/api/`, `/feed/` or a `.git/` path the canister host has no shadow
+//! (`canister_host_answer`): its answer there is refused, as it is at
+//! every other path. Under `/site/` the canister host holds its sites at
+//! exact leaves and under wildcards more specific than the root's, so a
+//! domain's 404 is certified at each of those too (crosses again: at
+//! each `/site/<repo>` wildcard and at the `/site` wildcard, and at every
+//! URL of every site). The crosses number every domain times every such
+//! path, so `CROSS_CAP` bounds them for the canister as a whole, and what
+//! does not fit is left out by kind, the last first: the sites' URLs,
+//! then the other domains' paths, then the wildcards. A domain's 404 at
+//! a path whose cross was left out fails the gateway's check; its pages
+//! do not. And the Host an entry covers is the domain as it is written,
+//! which is what a browser sends: a request whose Host spells it
+//! otherwise (a port, capitals, a trailing dot) is routed to the site
+//! and given no entry, so the gateway refuses it. A domain no site holds
+//! is answered 404 (site.rs `host_of`), witnessed as the canister host's
+//! answers are: the canister's 404 at the root wildcard passes, and
+//! where another entry for the canister host is at its path (the index,
+//! a site's URL), the gateway refuses it. A domain that moves from one
+//! site to another (site.rs `set_domains`, with its proof) moves in one
+//! message: the holder's entries at it go and the taker's are made
+//! (`domains_taken`), so no certified state has it no site's, or still
+//! the holder's. A holder too large for the domains it had takes a turn
+//! in the rebuild's steps after it, since it may fit the ones it keeps.
 //!
 //! Open (audit 2026-12-05; docs/TENANCY.md, "Custom domains"): the
-//! canister host's entries cover the response and not the Host, and the
-//! root wildcard declares no certification for any Host, so a replica
-//! that lies can pass at a domain what is certified for the canister host
-//! at the same path, or anything where only the root wildcard answers.
+//! canister host's entries cover the response and not the Host, so a
+//! replica that lies can pass at a domain what is certified for the
+//! canister host at the same path: its index, its 404, or a site's page
+//! under `/site/`, which carries the sandbox wherever it is shown. Each
+//! is the canister's own certified answer, and none is the domain's.
 //! Closing it is entries for each of the canister's own hosts with the
-//! Host covered, and the declaration moved to the paths that need it.
+//! Host covered.
 //!
 //! The tree is heap state: rebuilt from stable memory at install and
 //! upgrade (`rebuild`) and recomputed for a site whenever what it serves
@@ -81,23 +98,19 @@
 //! goes site by site and page by page for as long as its message's
 //! budget lasts (`IN_UPGRADE`), and what is left is done in messages of
 //! its own, one after another on a timer (`IN_UPDATE` each). Until a
-//! site's turn it is declared uncertified, as a site past the cap is:
-//! the gateway passes its pages unverified, as the raw host does, and
-//! the verifying clients check them by hash as ever. That is at the
-//! canister host. At its own domains a site that waits has no entry, and
-//! the root wildcard's declaration answers for it only at a path no
-//! site already certified has a page at: at the others (the root, for
-//! one) the gateway refuses its page until its turn, since a declaration
-//! at such a path would be one for every host, the certified ones too.
-//! So the sites with domains are first, within the upgrade's own message
-//! while they fit. A site that changes while it waits is certified then
-//! and there, as far as that message's budget goes (`IN_UPDATE`), as any
-//! change of a site is; what is left of it goes on in the steps.
-//! `sites_to_certify` says how many wait. Each URL is certified with the answer `serve` builds for it,
-//! from the blob one walk of the bundle found there (site.rs
-//! `Bundle::answer`), so the certified bytes and the served bytes are
-//! one function's answer. Body hashes are kept by blob, so a push that
-//! changes one file hashes one file.
+//! site's turn it has no entries, as a site past the cap has none: the
+//! verifying gateway refuses its pages, at the canister host and at its
+//! domains, while the raw host serves them and the verifying clients
+//! check them by hash as ever. A domain has no raw host, so the sites
+//! with domains are first, within the upgrade's own message while they
+//! fit. A site that changes while it waits is certified then and there,
+//! as far as that message's budget goes (`IN_UPDATE`), as any change of
+//! a site is; what is left of it goes on in the steps.
+//! `sites_to_certify` says how many wait. Each URL is certified with the
+//! answer `serve` builds for it, from the blob one walk of the bundle
+//! found there (site.rs `Bundle::answer`), so the certified bytes and
+//! the served bytes are one function's answer. Body hashes are kept by
+//! blob, so a push that changes one file hashes one file.
 
 use crate::site;
 use crate::store::Oid;
@@ -115,13 +128,15 @@ use std::sync::OnceLock;
 
 /// How many URLs (files, and directories with an index) a site may have
 /// and be certified. Each is one hash at every change of the site and
-/// one tree entry; past this the site is declared uncertified as a
-/// whole, which the raw host and the verifying clients serve as before.
+/// one tree entry; past this the site has no entries: the verifying
+/// gateway refuses it, and the raw host and the verifying clients serve
+/// it as before. At its domains it answers `site::too_large`.
 pub const SITE_FILE_CAP: usize = 2000;
 
 /// How many entries a site's domains may add (its URLs, times its
-/// domains, times the two methods); past this the domain form is left
-/// as it was before it was certified: declared uncertified.
+/// domains, times the two methods); past this the site is not served at
+/// its domains, which answer `site::too_large` (`refuse`), and a list
+/// that adds a domain to it is refused (site.rs `set_domains`).
 ///
 /// The caps here are measured (canbench 0.6, ic-http-certification
 /// 4.0.1, this workspace's release profile, 2026-11-18): an entry into
@@ -188,11 +203,6 @@ fn full_text() -> &'static str {
     TEXT.get_or_init(|| full_cel().to_string())
 }
 
-fn skip_text() -> &'static str {
-    static TEXT: OnceLock<String> = OnceLock::new();
-    TEXT.get_or_init(|| DefaultCelBuilder::skip_certification().to_string())
-}
-
 /// The header every certified response carries, naming what its
 /// certificate covers. Part of the response before it is hashed, so
 /// site.rs puts it on every answer of `serve` and on the pages beside
@@ -209,8 +219,6 @@ fn set_expression(res: &mut HttpResponse, text: &str) {
 /// What an entry's certificate covers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
-    /// Nothing: declared uncertified.
-    Skip,
     /// The response, at its path.
     Response,
     /// The response, at its path, for the request's Host and method.
@@ -220,7 +228,6 @@ pub enum Kind {
 impl Kind {
     fn text(self) -> &'static str {
         match self {
-            Kind::Skip => skip_text(),
             Kind::Response => cel_text(),
             Kind::Full => full_text(),
         }
@@ -235,18 +242,24 @@ struct Domain {
     /// (host, method): the site's 404 for every other path, at the root
     /// wildcard.
     miss: BTreeMap<(String, String), HttpCertification>,
+    /// The site has more pages than are certified at its domains
+    /// (`fits`): it has no page there, and its 404 is `site::too_large`,
+    /// which is what it answers at every path (`too_large_at_domains`).
+    too_large: bool,
 }
 
 #[derive(Default)]
 struct State {
     /// Exact URLs at the canister host: every file and directory of
-    /// every certified site, and the domains file.
+    /// every certified site, the domains file, and the index at `/`.
     exact: BTreeMap<String, HttpCertification>,
-    /// Per repo with a site config, the wildcard under `/site/<repo>`:
-    /// the certified miss, or skip for a site past the cap.
+    /// Per certified site, the wildcard under `/site/<repo>`: its miss. A
+    /// site past the cap has none, nor one a rebuild has not reached.
     sites: BTreeMap<String, HttpCertification>,
     /// The wildcard under `/site`: the 404 for a repo with no site.
     no_site: Option<HttpCertification>,
+    /// The root wildcard: the canister host's 404 (`site::not_found`).
+    root: Option<HttpCertification>,
     /// Per repo, its entries at its domains.
     domains: BTreeMap<String, Domain>,
     /// The canister host's answers at the paths of the domains' sites
@@ -262,8 +275,9 @@ struct State {
     cross_wild: Cross,
     /// The sha256 of each blob served, by oid.
     bodies: BTreeMap<Vec<u8>, [u8; 32]>,
-    /// The sites a rebuild has not reached, each declared uncertified at
-    /// its wildcard until its turn: (whether it has no domain, the repo),
+    /// The sites a rebuild has not reached, with no entries until their
+    /// turn, and the sites a domain move sent back to it, which keep theirs
+    /// until then (`domains_taken`): (whether it has no domain, the repo),
     /// so the ones with domains are first.
     pending: BTreeSet<(bool, String)>,
     /// The site a rebuild is part-way through.
@@ -272,6 +286,8 @@ struct State {
     cap: usize,
     /// `CROSS_CAP`; in tests, a smaller one.
     cross_cap: usize,
+    /// `DOMAIN_ENTRY_CAP`; in tests, a smaller one.
+    domain_cap: usize,
 }
 
 type Cross = BTreeMap<(String, String, String), HttpCertification>;
@@ -363,7 +379,8 @@ fn wildcard_path(prefix: &str) -> HttpCertificationPath<'static> {
 
 thread_local! {
     static TREE: RefCell<HttpCertificationTree> = RefCell::new(HttpCertificationTree::default());
-    static STATE: RefCell<State> = RefCell::new(State { cap: SITE_FILE_CAP, cross_cap: CROSS_CAP, ..State::default() });
+    static STATE: RefCell<State> =
+        RefCell::new(State { cap: SITE_FILE_CAP, cross_cap: CROSS_CAP, domain_cap: DOMAIN_ENTRY_CAP, ..State::default() });
 }
 
 /// How many body hashes are kept before the cache starts over. A site
@@ -431,30 +448,30 @@ fn publish() {
 }
 
 /// Start over from stable memory: at install, after an upgrade, and when
-/// an import has copied another canister's sites here. Every site is
-/// declared uncertified first, at its wildcard, and then they are
-/// certified one by one until `limit` instructions of this message are
-/// spent (`IN_UPGRADE`, `IN_UPDATE`); the rest in messages of their own
-/// (`step`), from a timer.
+/// an import has copied another canister's sites here. The canister
+/// host's own answers first, and then the sites, one by one until
+/// `limit` instructions of this message are spent (`IN_UPGRADE`,
+/// `IN_UPDATE`); the rest in messages of their own (`step`), from a
+/// timer. A site has no entries until its turn.
 pub fn rebuild(limit: u64) {
     TREE.with(|t| *t.borrow_mut() = HttpCertificationTree::default());
-    let (cap, cross_cap) = STATE.with(|s| (s.borrow().cap, s.borrow().cross_cap));
-    STATE.with(|s| *s.borrow_mut() = State { cap, cross_cap, ..State::default() });
+    let (cap, cross_cap, domain_cap) = STATE.with(|s| (s.borrow().cap, s.borrow().cross_cap, s.borrow().domain_cap));
+    STATE.with(|s| *s.borrow_mut() = State { cap, cross_cap, domain_cap, ..State::default() });
     // The catch-all, spelled as the protocol spells it: the wildcard of
     // the empty path.
-    insert(&HttpCertificationPath::wildcard(""), &HttpCertification::skip());
+    if let Some(c) = certify(&site::not_found(), None) {
+        insert(&HttpCertificationPath::wildcard(""), &c);
+        STATE.with(|s| s.borrow_mut().root = Some(c));
+    }
     if let Some(c) = certify(&site::sandboxed(site::no_site()), None) {
         insert(&HttpCertificationPath::wildcard("/site"), &c);
         STATE.with(|s| s.borrow_mut().no_site = Some(c));
     }
     domains_entry();
+    index_entry();
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         for (repo, cfg) in site::all_configs() {
-            // Not the `/site` wildcard's 404, which its pages are not.
-            let c = HttpCertification::skip();
-            insert(&wildcard_path(&format!("/site/{repo}")), &c);
-            s.sites.insert(repo.clone(), c);
             s.pending.insert((cfg.domains.is_empty(), repo));
         }
     });
@@ -463,8 +480,8 @@ pub fn rebuild(limit: u64) {
     }
 }
 
-/// How many sites a rebuild has yet to certify: declared uncertified
-/// until it has.
+/// How many sites a rebuild has yet to certify: until it has, the
+/// verifying gateway refuses their pages.
 pub fn sites_to_certify() -> u64 {
     STATE.with(|s| {
         let s = s.borrow();
@@ -524,9 +541,9 @@ thread_local! {
 
 /// The steps left of the rebuild just started: the next as soon as the
 /// canister is idle, and each one after it from the one before. A step
-/// that trapped ends its chain, and what waits stays declared
-/// uncertified (`sites_to_certify` shows it) until a site changes, each
-/// for itself, or a rebuild starts over, at the next upgrade: nothing
+/// that trapped ends its chain, and what waits stays without entries
+/// (`sites_to_certify` shows it) until a site changes, each for itself,
+/// or a rebuild starts over, at the next upgrade: nothing
 /// runs the step again, since one that traps once would trap every
 /// time, at 40 billion instructions a try.
 fn arm() {
@@ -578,11 +595,30 @@ pub fn site_changed(repo: &str) {
 /// instructions, before the taker's change starts on its budget, which
 /// is the message's instruction count (`Meter::change`): what they take
 /// is taken from that budget, not added to the message.
+///
+/// A holder too large for the domains it had (`refuse`) may fit the ones
+/// it keeps, and nothing else would certify it again: its list is
+/// unchanged, so a call that names it changes nothing. It takes a turn in
+/// the rebuild's steps, among the sites that wait, keeping its one 404 at
+/// those domains, certified and served as before, until then; its turn
+/// makes its pages there if they fit now. In the steps, and not in this
+/// message, which is the taker's.
 pub fn domains_taken(repo: &str, holder: &str, lost: &[String]) {
-    STATE.with(|s| drop_hosts(&mut s.borrow_mut(), holder, lost));
+    let again = STATE.with(|s| {
+        let s = &mut *s.borrow_mut();
+        drop_hosts(s, holder, lost);
+        let again = s.domains.get(holder).is_some_and(|d| d.too_large);
+        if again {
+            s.pending.insert((false, holder.to_string()));
+        }
+        again
+    });
     site_entries(repo);
     STATE.with(|s| between(&mut s.borrow_mut()));
     publish();
+    if again {
+        arm();
+    }
 }
 
 /// Out with a site's entries at some of its domains, and their place in
@@ -621,25 +657,36 @@ pub fn domains_changed() {
     publish();
 }
 
-/// The list of repos changed: the index at `/`, where a domain's site
-/// has its root too, is certified beside it.
+/// The list of repos changed: the index at `/`.
 pub fn repos_changed() {
-    STATE.with(|s| shadows(&mut s.borrow_mut()));
+    index_entry();
     publish();
 }
 
 const DOMAINS_URL: &str = "/.well-known/ic-domains";
 
 fn domains_entry() {
-    let path = HttpCertificationPath::exact(DOMAINS_URL);
+    exact_entry(DOMAINS_URL, &site::domains_response());
+}
+
+/// The canister's index at `/`: an exact entry of the canister host's,
+/// whatever the domains' sites have there (each domain's 404 is
+/// certified beside it, `crosses`).
+fn index_entry() {
+    exact_entry("/", &site::index_response());
+}
+
+/// One of the canister host's own exact entries, made again.
+fn exact_entry(url: &str, res: &HttpResponse) {
+    let path = HttpCertificationPath::exact(url.to_string());
     STATE.with(|s| {
         let mut s = s.borrow_mut();
-        if let Some(old) = s.exact.remove(DOMAINS_URL) {
+        if let Some(old) = s.exact.remove(url) {
             delete(&path, &old);
         }
-        if let Some(c) = certify(&site::domains_response(), None) {
+        if let Some(c) = certify(res, None) {
             insert(&path, &c);
-            s.exact.insert(DOMAINS_URL.to_string(), c);
+            s.exact.insert(url.to_string(), c);
         }
     });
 }
@@ -661,11 +708,11 @@ fn domain_url(sub: &str) -> String {
     format!("/{sub}")
 }
 
-/// Whether the site had entries or has them now. Its pages are certified
+/// Whether the site had entries or is a site now. Its pages are certified
 /// as far as the message's budget goes (`Meter::change`), and the rest in
-/// the steps a rebuild takes (`step`), declared uncertified at the site's
-/// wildcard until then (`begin`): as the site in hand, or, when another
-/// site is, among those that wait. Until 2026-12 a change took what it
+/// the steps a rebuild takes (`step`), with no entry until then
+/// (`begin`): as the site in hand, or, when another site is, among those
+/// that wait. Until 2026-12 a change took what it
 /// took, in the message of the push or the call that made it: a site of
 /// large pages, each hashed again once the body cache had started over
 /// (`BODY_CACHE`), took that message past its instructions, and the trap
@@ -737,29 +784,79 @@ fn clear(s: &mut State, repo: &str) -> bool {
 
 /// In with the new, for a site `clear` left with nothing: the walk of
 /// its bundle, whose pages `advance` certifies and `finish` closes.
-/// Until then the site is declared uncertified at its wildcard, where a
-/// page with no entry yet is answered from: its 404 there would be no
-/// answer for such a page. Whether the site has entries now; no work for
-/// a repo with no site (the `/site` wildcard answers for it) and for a
-/// site past the cap (declared uncertified, and left so).
+/// Until then the site has no entry at the canister host, not even its
+/// 404 at its wildcard, which would be no answer for a page not yet
+/// reached: the verifying gateway refuses such a page, which the raw
+/// host serves. Whether it is a site, whose answers may be the shadows'
+/// too (`between`); no work for a repo with no site (the `/site`
+/// wildcard answers for it) and for a site past the cap, which has no
+/// entry at the canister host. At its domains, a site of more pages than
+/// they are certified for (`fits`, `SITE_FILE_CAP` and
+/// `DOMAIN_ENTRY_CAP`) has its one 404 there at once (`refuse`), and no
+/// page.
 fn begin(s: &mut State, repo: &str) -> (bool, Option<Work>) {
     let Some(cfg) = site::get_config(repo) else {
         return (false, None);
     };
-    let c = HttpCertification::skip();
-    insert(&wildcard_path(&format!("/site/{repo}")), &c);
-    s.sites.insert(repo.to_string(), c);
-    let Ok(bundle) = site::bundle(repo, s.cap) else {
+    let bundle = site::bundle(repo, s.cap).ok();
+    let mut hosts = cfg.domains;
+    let at_domains = bundle.as_ref().is_some_and(|b| fits(s, b.pages.len(), hosts.len()));
+    if !hosts.is_empty() {
+        if at_domains {
+            // Its pages are found there as they are made.
+            s.domains.insert(repo.to_string(), Domain::default());
+        } else {
+            refuse(s, repo, &hosts);
+            hosts.clear();
+        }
+    }
+    let Some(bundle) = bundle else {
         return (true, None);
     };
-    let mut hosts = cfg.domains;
-    if hosts.is_empty() || bundle.pages.len() * hosts.len() * METHODS.len() > DOMAIN_ENTRY_CAP {
-        hosts.clear();
-    } else {
-        // Its pages are found there as they are made.
-        s.domains.insert(repo.to_string(), Domain::default());
-    }
     (true, Some(Work { repo: repo.to_string(), bundle, next: 0, hosts }))
+}
+
+/// Whether a site of `pages` URLs is certified at `hosts` domains: each
+/// URL is an entry for each of them and each method, and a change of the
+/// site makes them all again in its message (`DOMAIN_ENTRY_CAP`).
+fn fits(s: &State, pages: usize, hosts: usize) -> bool {
+    pages.saturating_mul(hosts).saturating_mul(METHODS.len()) <= s.domain_cap
+}
+
+/// Whether `repo`'s site, as it serves now, is certified at `hosts`
+/// domains: one walk of its bundle. Site.rs `set_domains` refuses a list
+/// that adds a domain to a site past it.
+pub fn fits_at_domains(repo: &str, hosts: usize) -> bool {
+    let cap = STATE.with(|s| s.borrow().cap);
+    site::bundle(repo, cap).is_ok_and(|b| STATE.with(|s| fits(&s.borrow(), b.pages.len(), hosts)))
+}
+
+/// A site too large to be certified at its domains, as `begin` found
+/// it: there it has no page and one 404, `site::too_large`, for every
+/// path, which its domains answer with (`too_large_at_domains`, site.rs
+/// `serve_at_domain`). The 404 is the domain's miss, at the root
+/// wildcard, and its crosses are made from it (`crosses`), as any
+/// domain's are.
+fn refuse(s: &mut State, repo: &str, hosts: &[String]) {
+    let mut res = site::too_large(repo);
+    set_expression(&mut res, full_text());
+    let mut d = Domain { too_large: true, ..Domain::default() };
+    for host in hosts {
+        for method in METHODS {
+            let Some(c) = certify_full(method, "/", host, &res, None) else { continue };
+            insert(&HttpCertificationPath::wildcard(""), &c);
+            d.miss.insert((host.clone(), method.to_string()), c);
+        }
+    }
+    s.domains.insert(repo.to_string(), d);
+}
+
+/// Whether `repo`'s domains answer with `site::too_large` at every path,
+/// as they are certified (`refuse`). Until a rebuild reaches the site,
+/// and while a change of it is part-way, they answer with its pages,
+/// which have no entry yet: the gateway refuses them meanwhile.
+pub fn too_large_at_domains(repo: &str) -> bool {
+    STATE.with(|s| s.borrow().domains.get(repo).is_some_and(|d| d.too_large))
 }
 
 /// Certify the pages of a site from where the work stands, until they
@@ -840,9 +937,8 @@ fn finish(s: &mut State, work: Work) {
 /// with something this module cannot certify ahead: the API, the feeds
 /// (`/feed`, `/feed/<repo>`: the combined build's), and the git protocol
 /// (`/<repo>.git/...`), whose answers depend on the request or the
-/// moment; those paths are declared uncertified at the path itself,
-/// since the root wildcard's declaration cannot be witnessed past the
-/// domain's entry there.
+/// moment. Those have no entry anywhere, and the verifying gateway
+/// refuses them at every path: they are read at the raw host.
 fn canister_host_answer(path: &str) -> Option<HttpResponse> {
     if path == "/" {
         return Some(site::index_response());
@@ -869,8 +965,8 @@ fn between(s: &mut State) {
 }
 
 /// Recompute the shadows: the canister host's answers at every path a
-/// domain's site has and no exact entry covers, or the declaration that
-/// there is no certification where the answer is the routers'. Only the
+/// domain's site has and no exact entry covers, but at the routers' own
+/// paths (`canister_host_answer`), whose answers have none. Only the
 /// ones that changed are touched in the tree: there is one for every
 /// path of every domain's site, and a change of one site is not a change
 /// of the others'.
@@ -885,13 +981,7 @@ fn shadows(s: &mut State) {
         if s.exact.contains_key(&path) {
             continue;
         }
-        let c = match canister_host_answer(&path) {
-            Some(res) => match certify(&res, None) {
-                Some(c) => c,
-                None => continue,
-            },
-            None => HttpCertification::skip(),
-        };
+        let Some(c) = canister_host_answer(&path).and_then(|res| certify(&res, None)) else { continue };
         want.insert(path, c);
     }
     let had = std::mem::replace(&mut s.shadow, want);
@@ -915,7 +1005,8 @@ fn shadows(s: &mut State) {
 /// Recompute the crosses: each domain's 404, for its hosts and methods,
 /// wherever another host has an entry more specific than the root
 /// wildcard the 404 is at, and the domain has no page: at every path
-/// another domain's site has, and, under `/site/`, at the wildcards over
+/// another domain's site has and at the canister's index, `/`, and,
+/// under `/site/`, at the wildcards over
 /// the canister host's sites and at every URL of every site there, so
 /// that a leaf keeps an entry for every host and the gateway finds the
 /// 404 at the most specific path there is. The 404 is one certification
@@ -933,10 +1024,13 @@ fn shadows(s: &mut State) {
 /// the cap, whoever's they are, and the first to go is the least: a 404
 /// at the very URL of a page at the canister host.
 fn crosses(s: &mut State) {
-    let paths = domain_paths(s);
+    let mut paths = domain_paths(s);
+    paths.insert("/".to_string());
     let wilds: Vec<String> =
         s.no_site.iter().map(|_| "/site".to_string()).chain(s.sites.keys().map(|repo| format!("/site/{repo}"))).collect();
-    let site_urls = || s.exact.keys().filter(|url| *url != DOMAINS_URL);
+    // The domains file is answered on every host, and the index is among
+    // the paths.
+    let site_urls = || s.exact.keys().filter(|url| *url != DOMAINS_URL && *url != "/");
     let misses: usize = s.domains.values().map(|d| d.miss.len()).sum();
     // A site's hosts and methods share its paths: its pages are its
     // entries over its 404s.
@@ -1008,64 +1102,60 @@ fn site_wildcards(path: &str) -> Vec<String> {
 /// site's entry for the Host, the method and the path; else its 404 where
 /// another host has an entry (a cross: the exact path, else under
 /// `/site/` the most specific wildcard the canister host holds there);
-/// else its 404 at the root wildcard; and none of them for a Host that is
-/// not the domain as written, since the gateway hashes the header it was
-/// sent, not the name it routes to. At the canister host: the path's
-/// exact entry (a site's URL, the domains file, a shadow); else the
-/// wildcard of its site; else, under `/site`, the no-site wildcard; else
-/// the root wildcard, which declares no certification.
-fn lookup(path: &str, host: Option<&str>, method: &str) -> (HttpCertificationPath<'static>, HttpCertification, Kind) {
+/// else its 404 at the root wildcard; and none for a Host that is not
+/// the domain as written, since the gateway hashes the header it was
+/// sent, not the name it routes to, nor for a site the rebuild has not
+/// reached. At the canister host: the path's exact entry (a site's URL,
+/// the domains file, the index, a shadow); else the wildcard of its
+/// site; else, under `/site`, the no-site wildcard; else the root
+/// wildcard, the canister's 404. There is no entry that declares no
+/// certification: what has no entry of its own (the API, the git
+/// protocol, a site not yet certified) is refused by the verifying
+/// gateway, at every host, rather than passed unverified at all of them.
+fn lookup(path: &str, host: Option<&str>, method: &str) -> Option<(HttpCertificationPath<'static>, HttpCertification, Kind)> {
     STATE.with(|s| {
         let s = s.borrow();
         if let Some(repo) = site::repo_for_host(host) {
             // The domains file is answered on every host.
             if path == DOMAINS_URL {
                 if let Some(c) = s.exact.get(path) {
-                    return (exact_path(path), *c, Kind::Response);
+                    return Some((exact_path(path), *c, Kind::Response));
                 }
             }
             let sent = host.unwrap_or_default();
             let name = site::host_name(sent);
-            if let Some(d) = s.domains.get(&repo).filter(|_| sent == name) {
-                let key = (name.clone(), method.to_string(), path.to_string());
-                if let Some(c) = d.exact.get(&key).or_else(|| s.cross.get(&key)) {
-                    return (exact_path(path), *c, Kind::Full);
-                }
-                for prefix in site_wildcards(path) {
-                    if let Some(c) = s.cross_wild.get(&(name.clone(), method.to_string(), prefix.clone())) {
-                        return (wildcard_path(&prefix), *c, Kind::Full);
-                    }
-                }
-                if let Some(c) = d.miss.get(&(name, method.to_string())) {
-                    return (HttpCertificationPath::wildcard(""), *c, Kind::Full);
+            let d = s.domains.get(&repo).filter(|_| sent == name)?;
+            let key = (name.clone(), method.to_string(), path.to_string());
+            if let Some(c) = d.exact.get(&key).or_else(|| s.cross.get(&key)) {
+                return Some((exact_path(path), *c, Kind::Full));
+            }
+            for prefix in site_wildcards(path) {
+                if let Some(c) = s.cross_wild.get(&(name.clone(), method.to_string(), prefix.clone())) {
+                    return Some((wildcard_path(&prefix), *c, Kind::Full));
                 }
             }
-            return (HttpCertificationPath::wildcard(""), HttpCertification::skip(), Kind::Skip);
+            return d.miss.get(&(name, method.to_string())).map(|c| (HttpCertificationPath::wildcard(""), *c, Kind::Full));
         }
-        if let Some(c) = s.exact.get(path) {
-            return (exact_path(path), *c, Kind::Response);
-        }
-        if let Some(c) = s.shadow.get(path) {
-            let kind = if *c == HttpCertification::skip() { Kind::Skip } else { Kind::Response };
-            return (exact_path(path), *c, kind);
+        if let Some(c) = s.exact.get(path).or_else(|| s.shadow.get(path)) {
+            return Some((exact_path(path), *c, Kind::Response));
         }
         if let Some((repo, _)) = site::site_path(path) {
             if let Some(c) = s.sites.get(repo) {
-                let kind = if *c == HttpCertification::skip() { Kind::Skip } else { Kind::Response };
-                return (HttpCertificationPath::wildcard(format!("/site/{repo}")), *c, kind);
+                return Some((HttpCertificationPath::wildcard(format!("/site/{repo}")), *c, Kind::Response));
             }
             if let Some(c) = s.no_site {
-                return (HttpCertificationPath::wildcard("/site"), c, Kind::Response);
+                return Some((HttpCertificationPath::wildcard("/site"), c, Kind::Response));
             }
         }
-        (HttpCertificationPath::wildcard(""), HttpCertification::skip(), Kind::Skip)
+        s.root.map(|c| (HttpCertificationPath::wildcard(""), c, Kind::Response))
     })
 }
 
 /// The witness for a request: the expression path the header names, the
-/// pruned tree, and what the entry covers.
+/// pruned tree, and what the entry covers. `None` where there is no
+/// entry for it (`lookup`).
 pub(crate) fn witness(path: &str, host: Option<&str>, method: &str) -> Option<(Vec<String>, HashTree, Kind)> {
-    let (entry_path, c, kind) = lookup(path, host, method);
+    let (entry_path, c, kind) = lookup(path, host, method)?;
     let entry = HttpCertificationTreeEntry::new(&entry_path, &c);
     let tree = TREE.with(|t| t.borrow().witness(&entry, path).ok())?;
     Some((entry_path.to_expr_path(), tree, kind))
@@ -1075,7 +1165,11 @@ pub(crate) fn witness(path: &str, host: Option<&str>, method: &str) -> Option<(V
 /// about to give to a request: the expression (replacing the one `serve`
 /// put there when the entry found covers otherwise) and the certificate
 /// with the witness. Only in a query with a certificate to give; an
-/// update's answer is not verified.
+/// update's answer is not verified. The witness is the entry's for the
+/// request, which the gateway checks the response against: a response
+/// that is not the one certified there (the API's, at the root
+/// wildcard's 404) fails that check, and one with no entry at all gets
+/// neither header, and fails it too.
 pub fn attach(url: &str, host: Option<&str>, method: &str, res: &mut HttpResponse) {
     let Some(cert) = data_certificate() else { return };
     let path = ic_dev_kit_rs::http::extract_path(url);
@@ -1115,6 +1209,11 @@ pub(crate) fn set_cap_for_tests(cap: usize) {
 #[cfg(test)]
 fn set_cross_cap_for_tests(cap: usize) {
     STATE.with(|s| s.borrow_mut().cross_cap = cap);
+}
+
+#[cfg(test)]
+fn set_domain_cap_for_tests(cap: usize) {
+    STATE.with(|s| s.borrow_mut().domain_cap = cap);
 }
 
 #[cfg(test)]
@@ -1221,12 +1320,24 @@ mod tests {
         witness(path, host, method).expect("a witness").2
     }
 
+    /// The entry for a request that has one: every request at the
+    /// canister host does.
+    fn entry(path: &str, host: Option<&str>, method: &str) -> (HttpCertificationPath<'static>, HttpCertification, Kind) {
+        lookup(path, host, method).expect("an entry")
+    }
+
+    /// The canister's 404, at the root wildcard.
+    fn root_404() -> HttpCertification {
+        certify(&site::not_found(), None).unwrap()
+    }
+
     /// The response the canister gives at `url` on its own host is the
     /// one certified there: its certification, recomputed, is the entry's.
+    /// Where it is not, the verifying gateway refuses it.
     fn served_as_certified(url: &str) -> bool {
         let res = site::serve_url(url).expect("a site URL");
         let hash = Some(Sha256::digest(&res.body).into());
-        let (_, c, _) = lookup(url, None, "GET");
+        let (_, c, _) = entry(url, None, "GET");
         certify(&res, hash) == Some(c)
     }
 
@@ -1234,12 +1345,32 @@ mod tests {
     /// certified there for that Host and method: the gateway recomputes
     /// the request hash from the request it forwarded.
     fn served_at_domain_as_certified(repo: &str, host: &str, method: &str, sub: &str) -> bool {
-        let mut res = site::serve(repo, sub);
+        let mut res = site::serve_at_domain(repo, sub);
         set_expression(&mut res, full_text());
         let path = domain_url(sub);
         let hash = Some(Sha256::digest(&res.body).into());
-        let (_, c, kind) = lookup(&path, Some(host), method);
+        let Some((_, c, kind)) = lookup(&path, Some(host), method) else { return false };
         kind == Kind::Full && certify_full(method, &path, host, &res, hash) == Some(c)
+    }
+
+    /// A rebuild, or a change cut short, has the site still to certify.
+    fn waits(repo: &str) -> bool {
+        STATE.with(|s| {
+            let s = s.borrow();
+            s.pending.iter().any(|(_, r)| r == repo) || s.work.as_ref().is_some_and(|w| w.repo == repo)
+        })
+    }
+
+    /// The tree holds no entry that declares no certification at any of
+    /// `paths`, exactly or under them: taking one out changes nothing.
+    fn declares_nothing(paths: &[&str]) -> bool {
+        let before = root();
+        let skip = HttpCertification::skip();
+        for path in paths {
+            delete(&HttpCertificationPath::exact(path.to_string()), &skip);
+            delete(&HttpCertificationPath::wildcard(path.to_string()), &skip);
+        }
+        root() == before
     }
 
     /// Every site page on the canister's own host shares one origin with
@@ -1277,7 +1408,7 @@ mod tests {
             let mut bare = res.clone();
             bare.headers.retain(|(k, _)| k != "Content-Security-Policy");
             let hash = Some(Sha256::digest(&bare.body).into());
-            let (_, c, kind) = lookup(url, None, "GET");
+            let (_, c, kind) = entry(url, None, "GET");
             assert_eq!(kind, Kind::Response, "{url}");
             assert_ne!(certify(&bare, hash), Some(c), "{url}");
         }
@@ -1299,7 +1430,7 @@ mod tests {
     }
 
     #[test]
-    fn a_site_is_certified_url_by_url_and_the_rest_declared() {
+    fn a_site_is_certified_url_by_url_and_nothing_is_declared() {
         store::create_repo("web").unwrap();
         crate::mirror::ungated_for_tests("web");
         site("web", b"<h1>one</h1>");
@@ -1326,15 +1457,22 @@ mod tests {
         }
         // `/site/web//`: the empty path after the repo is a miss too.
         assert_eq!(site::serve("web", "/").status_code, 404);
-        // Another repo: the no-site 404; everything else: declared.
+        // Another repo: the no-site 404. The index and the domains file:
+        // certified. Everything else: the canister's 404, at the root
+        // wildcard, which the API's answers and the git protocol's are
+        // not, so the verifying gateway refuses them; none is declared
+        // uncertified, which would pass anything there at every host.
         assert!(proves("/site/other/x", &["http_expr", "site", "<*>"]));
         assert!(proves("/site", &["http_expr", "site", "<*>"]));
-        assert_eq!(kind_at("/api/repos", None, "GET"), Kind::Skip);
-        assert!(proves("/api/repos", &["http_expr", "<*>"]));
-        assert!(proves("/web.git/info/refs", &["http_expr", "<*>"]));
-        assert!(proves("/", &["http_expr", "<*>"]));
+        for path in ["/api/repos", "/web.git/info/refs", "/feed", "/nope"] {
+            assert!(proves(path, &["http_expr", "<*>"]), "{path}");
+            assert_eq!(entry(path, None, "GET"), (HttpCertificationPath::wildcard(""), root_404(), Kind::Response), "{path}");
+        }
+        assert!(declares_nothing(&["", "/", "/api/repos", "/web.git/info/refs", "/site/web"]));
+        assert!(proves("/", &["http_expr", "", "<$>"]));
+        assert_eq!(certify(&site::index_response(), None), Some(entry("/", None, "GET").1));
         assert!(proves("/.well-known/ic-domains", &["http_expr", ".well-known", "ic-domains", "<$>"]));
-        assert_eq!(certify(&site::domains_response(), None), Some(lookup("/.well-known/ic-domains", None, "GET").1));
+        assert_eq!(certify(&site::domains_response(), None), Some(entry("/.well-known/ic-domains", None, "GET").1));
 
         // A push moves the tip: the root changes, the new page is certified.
         site("web", b"<h1>two</h1>");
@@ -1342,11 +1480,13 @@ mod tests {
         assert_ne!(root(), before);
         assert!(served_as_certified("/site/web/index.html"));
         assert_eq!(site::serve("web", "").body, b"<h1>two</h1>");
-        // Past the cap, the site is declared uncertified as a whole.
+        // Past the cap, the site has no entry: the verifying gateway
+        // refuses its pages, which the raw host serves.
         set_cap_for_tests(3);
         site_changed("web");
-        assert_eq!(kind_at("/site/web/index.html", None, "GET"), Kind::Skip);
-        assert!(proves("/site/web/index.html", &["http_expr", "site", "web", "<*>"]));
+        assert!(!served_as_certified("/site/web/index.html"));
+        assert!(proves("/site/web/index.html", &["http_expr", "site", "<*>"]));
+        assert!(declares_nothing(&["", "/site/web", "/site/web/index.html"]));
         set_cap_for_tests(SITE_FILE_CAP);
         // Serving off: the no-site 404 again, and nothing of the site left.
         site::clear_config_for_tests("web");
@@ -1357,16 +1497,17 @@ mod tests {
 
     /// A pushed tree that names a directory at paths that double is past
     /// the walk's bounds: the push that serves it, and the rebuild after an
-    /// upgrade, end with the site declared uncertified, as past the cap,
-    /// rather than walking it in their message (which trapped every
-    /// upgrade); the other sites are certified as ever.
+    /// upgrade, end with the site uncertified, as past the cap, rather
+    /// than walking it in their message (which trapped every upgrade);
+    /// the other sites are certified as ever.
     #[test]
-    fn a_site_past_the_walk_bounds_is_declared_and_the_rebuild_ends() {
+    fn a_site_past_the_walk_bounds_is_refused_and_the_rebuild_ends() {
         for repo in ["web", "bomb"] {
             store::create_repo(repo).unwrap();
             crate::mirror::ungated_for_tests(repo);
             site::set_config(repo, String::new()).unwrap();
         }
+        rebuild();
         site("web", b"<h1>web</h1>");
         let index = store::put_object(ObjectType::Blob, b"<h1>bomb</h1>");
         let mut doubled = store::put_object(ObjectType::Tree, b"");
@@ -1375,10 +1516,10 @@ mod tests {
         }
         commit("bomb", &tree(&[("100644", "index.html", &index), ("40000", "d", &doubled)]));
         site_changed("bomb");
-        assert_eq!(kind_at("/site/bomb/index.html", None, "GET"), Kind::Skip);
+        assert!(!served_as_certified("/site/bomb/index.html"));
         rebuild();
-        assert_eq!(kind_at("/site/bomb/index.html", None, "GET"), Kind::Skip);
-        assert!(proves("/site/bomb/index.html", &["http_expr", "site", "bomb", "<*>"]));
+        assert!(!served_as_certified("/site/bomb/index.html"));
+        assert!(proves("/site/bomb/index.html", &["http_expr", "site", "<*>"]));
         assert!(served_as_certified("/site/web/index.html"));
     }
 
@@ -1416,8 +1557,9 @@ mod tests {
             site::set_config(repo, String::new()).unwrap();
         }
         rebuild();
-        // Before any domain: the index at / is declared, like the rest.
-        assert_eq!(kind_at("/", None, "GET"), Kind::Skip);
+        // Before any domain: the index at / is certified, at the canister
+        // host's own leaf.
+        assert!(proves("/", &["http_expr", "", "<$>"]));
         site::set_domains("web", vec!["app.example".into(), "www.app.example".into()], vec!["app.example".into(), "www.app.example".into()]).unwrap();
         site::set_domains("other", vec!["other.example".into()], vec!["other.example".into()]).unwrap();
         // Each URL of each site, for each of its hosts and both methods,
@@ -1441,16 +1583,13 @@ mod tests {
             for sent in [format!("{host}:443"), host.to_uppercase(), format!("{host}.")] {
                 assert_eq!(site::repo_for_host(Some(&sent)).as_deref(), Some(repo), "{sent}");
                 for path in ["/", "/docs/a.txt", "/nope"] {
-                    let (entry, c, kind) = lookup(path, Some(&sent), "GET");
-                    assert_eq!(kind, Kind::Skip, "{sent} {path}");
-                    assert_eq!(c, HttpCertification::skip(), "{sent} {path}");
-                    assert_eq!(entry.to_expr_path(), ["http_expr", "<*>"], "{sent} {path}");
+                    assert!(lookup(path, Some(&sent), "GET").is_none(), "{sent} {path}");
                 }
             }
         }
         // The two sites' roots are told apart by the Host: different leaves.
-        let (_, web, _) = lookup("/", Some("app.example"), "GET");
-        let (_, other, _) = lookup("/", Some("other.example"), "GET");
+        let (_, web, _) = entry("/", Some("app.example"), "GET");
+        let (_, other, _) = entry("/", Some("other.example"), "GET");
         assert_ne!(web, other);
         // A host that is nobody's domain is the canister host: the index.
         assert_eq!(kind_at("/", Some("nobody.example"), "GET"), Kind::Response);
@@ -1458,17 +1597,17 @@ mod tests {
         // at /, certified beside the domains' roots; its 404 at their
         // pages; its own site at /site/web/index.html, as before.
         assert!(proves("/", &["http_expr", "", "<$>"]));
-        assert_eq!(certify(&site::index_response(), None), Some(lookup("/", None, "GET").1));
+        assert_eq!(certify(&site::index_response(), None), Some(entry("/", None, "GET").1));
         assert!(proves("/index.html", &["http_expr", "index.html", "<$>"]));
-        assert_eq!(certify(&site::not_found(), None), Some(lookup("/index.html", None, "GET").1));
+        assert_eq!(certify(&site::not_found(), None), Some(entry("/index.html", None, "GET").1));
         assert!(proves("/site/web/index.html", &["http_expr", "site", "web", "index.html", "<$>"]));
         assert!(served_as_certified("/site/web/index.html"));
         // A new repo changes the index: recertified.
-        let before = lookup("/", None, "GET").1;
+        let before = entry("/", None, "GET").1;
         store::create_repo("third").unwrap();
         repos_changed();
-        assert_ne!(before, lookup("/", None, "GET").1);
-        assert_eq!(certify(&site::index_response(), None), Some(lookup("/", None, "GET").1));
+        assert_ne!(before, entry("/", None, "GET").1);
+        assert_eq!(certify(&site::index_response(), None), Some(entry("/", None, "GET").1));
         // What the routers answer otherwise gets no shadow: a domain page
         // at /feed must not certify a 404 over the combined build's feed.
         for path in ["/feed", "/feed/web", "/web.git/info/refs"] {
@@ -1480,7 +1619,7 @@ mod tests {
         let mut res = site::serve("web", site::domain_path("//index.html"));
         assert_eq!(res.status_code, 404);
         set_expression(&mut res, full_text());
-        let (_, c, kind) = lookup("//index.html", Some("app.example"), "GET");
+        let (_, c, kind) = entry("//index.html", Some("app.example"), "GET");
         assert_eq!(kind, Kind::Full);
         assert_eq!(certify_full("GET", "/", "app.example", &res, None), Some(c));
         // The two sites had the same paths: nothing between them. `other`
@@ -1499,15 +1638,15 @@ mod tests {
         assert_eq!(site::serve("other", "docs/a.txt").status_code, 404);
         // The same 404 as at a path nobody has; web's page is as it was;
         // nothing crosses the other way, web having every path.
-        assert_eq!(lookup("/docs/a.txt", Some("other.example"), "GET").1, lookup("/nope", Some("other.example"), "GET").1);
+        assert_eq!(entry("/docs/a.txt", Some("other.example"), "GET").1, entry("/nope", Some("other.example"), "GET").1);
         assert!(proves_at("/nope", Some("other.example"), "GET", &["http_expr", "<*>"]));
         assert!(served_at_domain_as_certified("web", "app.example", "GET", "docs/a.txt"));
         assert!(STATE.with(|s| s.borrow().cross.keys().all(|(h, _, p)| h == "other.example" || p.starts_with("/site/"))));
-        // Domains off: the entries, the shadows and the crosses go, the
-        // index is declared again.
+        // Domains off: the entries, the shadows and the crosses go; the
+        // index stays, the canister host's own.
         site::set_domains("web", vec![], vec![]).unwrap();
         site::set_domains("other", vec![], vec![]).unwrap();
-        assert_eq!(kind_at("/", None, "GET"), Kind::Skip);
+        assert!(proves("/", &["http_expr", "", "<$>"]));
         assert!(proves("/index.html", &["http_expr", "<*>"]));
         assert!(STATE.with(|s| s.borrow().domains.is_empty() && s.borrow().shadow.is_empty() && s.borrow().cross.is_empty()));
         assert!(STATE.with(|s| s.borrow().cross_wild.is_empty()));
@@ -1587,10 +1726,10 @@ mod tests {
             ("/site//web/index.html", wild(&["site"])),
         ];
         for method in METHODS {
-            let miss = lookup("/nope", host, method).1;
+            let miss = entry("/nope", host, method).1;
             for (path, expr) in &cases {
-                let (entry, c, kind) = lookup(path, host, method);
-                assert_eq!(&entry.to_expr_path(), expr, "{method} {path}");
+                let (at, c, kind) = entry(path, host, method);
+                assert_eq!(&at.to_expr_path(), expr, "{method} {path}");
                 assert_eq!(kind, Kind::Full, "{method} {path}");
                 // One 404, wherever it is certified, and it is what the
                 // domain serves there.
@@ -1620,11 +1759,11 @@ mod tests {
         assert!(proves("/site/bare/x", &["http_expr", "site", "<*>"]));
         // A site that comes and goes takes its crosses with it.
         site::set_config("bare", String::new()).unwrap();
-        assert_eq!(lookup("/site/bare/x", host, "GET").0.to_expr_path(), wild(&["site", "bare"]));
+        assert_eq!(entry("/site/bare/x", host, "GET").0.to_expr_path(), wild(&["site", "bare"]));
         assert!(most_specific("/site/bare/x", host, "GET"));
         site::clear_config_for_tests("bare");
         site_changed("bare");
-        assert_eq!(lookup("/site/bare/x", host, "GET").0.to_expr_path(), wild(&["site"]));
+        assert_eq!(entry("/site/bare/x", host, "GET").0.to_expr_path(), wild(&["site"]));
         assert!(most_specific("/site/bare/x", host, "GET"));
         // A push to another site: its new page is crossed, its old one not.
         let index = store::put_object(ObjectType::Blob, b"<h1>other</h1>");
@@ -1632,9 +1771,9 @@ mod tests {
         let root_tree = tree(&[("100644", "index.html", &index), ("100644", "new.txt", &page)]);
         commit("other", &root_tree);
         site::advance("other");
-        assert_eq!(lookup("/site/other/new.txt", host, "HEAD").0.to_expr_path(), exact("/site/other/new.txt"));
+        assert_eq!(entry("/site/other/new.txt", host, "HEAD").0.to_expr_path(), exact("/site/other/new.txt"));
         assert!(most_specific("/site/other/new.txt", host, "HEAD"));
-        assert_eq!(lookup("/site/other/docs/a.txt", host, "GET").0.to_expr_path(), wild(&["site", "other"]));
+        assert_eq!(entry("/site/other/docs/a.txt", host, "GET").0.to_expr_path(), wild(&["site", "other"]));
         assert!(most_specific("/site/other/docs/a.txt", host, "GET"));
         // Past the cap the crosses at the sites' URLs are left out as a
         // whole and the wildcards kept (two 404s at three of them): the
@@ -1647,7 +1786,7 @@ mod tests {
         assert!(most_specific("/site/web/nope", host, "GET"));
         assert!(most_specific("/site/bare/x", host, "GET"));
         assert!(most_specific("/nope", host, "GET"));
-        assert_eq!(lookup("/site/web/index.html", host, "GET").0.to_expr_path(), wild(&["site", "web"]));
+        assert_eq!(entry("/site/web/index.html", host, "GET").0.to_expr_path(), wild(&["site", "web"]));
         assert!(!most_specific("/site/web/index.html", host, "GET"));
         set_cross_cap_for_tests(CROSS_CAP);
         site_changed("web");
@@ -1735,8 +1874,8 @@ mod tests {
 
     /// Three sites of seven pages, one with a domain, rebuilt three pages
     /// a step: the one with the domain first; what a step has not
-    /// reached is declared uncertified at the site's wildcard and the
-    /// rest is certified as served; every answer of the canister host
+    /// reached has no entry, and the verifying gateway refuses it, and
+    /// the rest is certified as served; every answer of the canister host
     /// has its witness after every step; and the end is the tree one
     /// message builds.
     #[test]
@@ -1757,17 +1896,16 @@ mod tests {
         // b is in hand, three pages in: the root, app/main.js, docs.
         assert_eq!(sites_to_certify(), 3);
         for (url, done) in [("/site/b", true), ("/site/b/", true), ("/site/b/app/main.js", true), ("/site/b/docs", true), ("/site/b/docs/", false), ("/site/b/index.html", false)] {
-            assert_eq!(kind_at(url, None, "GET"), if done { Kind::Response } else { Kind::Skip }, "{url}");
             assert!(most_specific(url, None, "GET"), "{url}");
-            assert!(!done || served_as_certified(url), "{url}");
+            assert_eq!(served_as_certified(url), done, "{url}");
         }
-        assert!(proves("/site/b/index.html", &["http_expr", "site", "b", "<*>"]));
+        assert!(proves("/site/b/index.html", &["http_expr", "site", "<*>"]));
         assert!(served_at_domain_as_certified("b", "b.example", "GET", "app/main.js"));
-        assert_eq!(kind_at("/index.html", Some("b.example"), "GET"), Kind::Skip);
-        // a and c wait: declared, each at its own wildcard, not the 404
-        // of a repo with no site.
-        assert_eq!(kind_at("/site/a/index.html", None, "GET"), Kind::Skip);
-        assert!(proves("/site/c/", &["http_expr", "site", "c", "<*>"]));
+        assert!(lookup("/index.html", Some("b.example"), "GET").is_none());
+        // a and c wait: no entry, not even a 404 of their own.
+        assert!(!served_as_certified("/site/a/index.html"));
+        assert!(proves("/site/c/", &["http_expr", "site", "<*>"]));
+        assert!(declares_nothing(&["", "/site", "/site/a", "/site/b", "/site/c"]));
 
         let mut steps = 0;
         loop {
@@ -1782,7 +1920,7 @@ mod tests {
                 for sub in SITE_URLS {
                     let url = format!("/site/{repo}{sub}");
                     assert!(most_specific(&url, None, "GET"), "{url} after {steps} steps");
-                    assert!(kind_at(&url, None, "GET") == Kind::Skip || served_as_certified(&url), "{url} after {steps} steps");
+                    assert!(waits(repo) || served_as_certified(&url), "{url} after {steps} steps");
                 }
             }
             for path in ["/", "/index.html", "/docs/a.txt", "/nope"] {
@@ -1804,10 +1942,12 @@ mod tests {
     }
 
     /// Two sites with a domain each, and a rebuild that has reached one:
-    /// the other's page is passed declared uncertified where the first
-    /// has no page, and has no witness where it has one, until its turn.
+    /// the other's pages have no entry at its domain until its turn, and
+    /// the verifying gateway refuses them there, as at the canister host.
+    /// Until 2026-12 they were passed declared uncertified wherever the
+    /// first site had no page.
     #[test]
-    fn a_site_that_waits_is_refused_at_its_domain_where_a_certified_one_has_a_page() {
+    fn a_site_that_waits_is_refused_at_its_domain() {
         for repo in ["b", "c"] {
             store::create_repo(repo).unwrap();
             crate::mirror::ungated_for_tests(repo);
@@ -1824,11 +1964,12 @@ mod tests {
         assert_eq!(sites_to_certify(), 1);
         let c = Some("c.example");
         assert!(served_at_domain_as_certified("b", "b.example", "GET", "index.html"));
-        assert_eq!(kind_at("/own.txt", c, "GET"), Kind::Skip);
-        assert!(most_specific("/own.txt", c, "GET"));
-        assert_eq!(kind_at("/index.html", c, "GET"), Kind::Skip);
-        assert!(!most_specific("/index.html", c, "GET") && !most_specific("/", c, "GET"));
-        // At the canister host it is declared, and passed.
+        for path in ["/", "/index.html", "/own.txt", "/nope"] {
+            assert!(lookup(path, c, "GET").is_none(), "{path}");
+        }
+        assert!(!served_at_domain_as_certified("c", "c.example", "GET", "own.txt"));
+        // At the canister host its pages are refused too.
+        assert!(!served_as_certified("/site/c/index.html"));
         assert!(most_specific("/site/c/index.html", None, "GET"));
         assert!(step(IN_UPDATE));
         assert!(!step(IN_UPDATE));
@@ -1978,7 +2119,7 @@ mod tests {
 
     /// A change of a site is held to its message's budget (`IN_UPDATE`):
     /// a site too large to certify in one goes on in the rebuild's steps,
-    /// declared uncertified at its wildcard meanwhile, and ends where one
+    /// its pages not yet reached refused meanwhile, and ends where one
     /// message's certification does. Until 2026-12 the change took what
     /// it took, in the message of the push: a site of large pages, each
     /// to be hashed again once the body cache was cleared at 20,000
@@ -1998,7 +2139,7 @@ mod tests {
         // Three pages in: the root, app/main.js, docs.
         assert_eq!(sites_to_certify(), 1);
         assert_eq!(kind_at("/site/big/app/main.js", None, "GET"), Kind::Response);
-        assert_eq!(kind_at("/site/big/index.html", None, "GET"), Kind::Skip);
+        assert!(!served_as_certified("/site/big/index.html"));
         assert!(most_specific("/site/big/index.html", None, "GET"));
         while step(IN_UPDATE) {}
         assert_eq!(sites_to_certify(), 0);
@@ -2063,6 +2204,7 @@ mod tests {
         // A site gone while it waits is not a site when its turn comes:
         // the 404 of a repo with no site, under /site.
         store::create_repo("d").unwrap();
+        repos_changed();
         STATE.with(|s| s.borrow_mut().pending.insert((true, "d".to_string())));
         while step(IN_UPDATE) {}
         assert!(whole_site("a") && whole_site("b") && whole_site("c"));
@@ -2086,28 +2228,34 @@ mod tests {
         site::set_domains("web", vec!["app.example".into()], vec!["app.example".into()]).unwrap();
         let shadows = || STATE.with(|s| s.borrow().shadow.clone());
         let (before, root_before) = (shadows(), root());
-        assert!(before.contains_key("/docs/a.txt") && before.contains_key("/"));
+        // Not at /: the index is the canister host's own exact entry.
+        assert!(before.contains_key("/docs/a.txt") && !before.contains_key("/"));
         // A change of another site that changes none of them.
         site_changed("other");
         assert_eq!(shadows(), before);
         assert_eq!(root(), root_before);
-        // The index changes: its shadow at / moves, the 404s stay, and
-        // each is still what the canister host answers there.
+        // The index changes: its entry moves, the shadows stay, and each
+        // is still what the canister host answers there.
         store::create_repo("third").unwrap();
         repos_changed();
-        let after = shadows();
-        assert_ne!(after["/"], before["/"]);
-        assert_eq!(after["/docs/a.txt"], before["/docs/a.txt"]);
-        assert_eq!(certify(&site::index_response(), None), Some(after["/"]));
+        assert_eq!(shadows(), before);
+        assert_eq!(certify(&site::index_response(), None), Some(entry("/", None, "GET").1));
         assert!(most_specific("/", None, "GET") && most_specific("/docs/a.txt", None, "GET"));
+        assert!(served_at_domain_as_certified("web", "app.example", "GET", ""));
         // Domains off: every shadow leaves the tree.
         site::set_domains("web", vec![], vec![]).unwrap();
         assert!(shadows().is_empty());
-        assert_eq!(kind_at("/", None, "GET"), Kind::Skip);
+        assert!(proves("/", &["http_expr", "", "<$>"]));
     }
 
+    /// A domain's page at a path the routers answer (the API, a feed, the
+    /// git protocol) is certified for the domain, and the canister host's
+    /// answer there has no entry: the gateway refuses it, as it refuses
+    /// those routes at every other path. Until 2026-12 it was declared
+    /// uncertified at the page's own leaf, where a replica that lies
+    /// could pass anything for the domain's page too.
     #[test]
-    fn a_domain_page_at_a_route_of_the_canister_leaves_the_route_declared_at_its_own_leaf() {
+    fn a_domain_page_at_a_route_of_the_canister_leaves_the_route_refused() {
         store::create_repo("web").unwrap();
         crate::mirror::ungated_for_tests("web");
         // A site with files where the routers answer: api/repos, feed,
@@ -2124,19 +2272,193 @@ mod tests {
         for (path, sub) in [("/api/repos", "api/repos"), ("/feed", "feed"), ("/web.git/info/refs", "web.git/info/refs")] {
             // The domain's page is an exact leaf at the path.
             assert!(served_at_domain_as_certified("web", "app.example", "GET", sub), "{path}");
-            // The canister host's answer there is the routers': declared
-            // uncertified, at the same leaf, where its witness is whole
-            // (the root wildcard's would not show the path absent).
-            let expr: Vec<&str> = std::iter::once("http_expr").chain(path.split('/').skip(1)).chain(["<$>"]).collect();
-            assert_eq!(kind_at(path, None, "GET"), Kind::Skip, "{path}");
-            assert_eq!(lookup(path, None, "GET").1, HttpCertification::skip(), "{path}");
-            assert!(proves(path, &expr), "{path}");
+            // The canister host's answer there is the routers': no shadow,
+            // and the root wildcard's 404, the one entry the canister host
+            // has for the path, is not the most specific there.
+            assert!(STATE.with(|s| !s.borrow().shadow.contains_key(path)), "{path}");
+            assert_eq!(entry(path, None, "GET").1, root_404(), "{path}");
+            assert!(!most_specific(path, None, "GET"), "{path}");
         }
-        // A route the site has no page at is under the root wildcard still.
+        assert!(declares_nothing(&["", "/api/repos", "/feed", "/web.git/info/refs"]));
+        // A route the site has no page at is under the root wildcard: the
+        // canister's 404, which the route's answer is not.
         assert!(proves("/api/other", &["http_expr", "<*>"]));
-        // Domains off: the declarations at the leaves go with the pages.
+        // Domains off: the pages go, and nothing is left at the leaves.
         site::set_domains("web", vec![], vec![]).unwrap();
         assert!(proves("/api/repos", &["http_expr", "<*>"]));
         assert!(STATE.with(|s| s.borrow().shadow.is_empty()));
+    }
+
+    /// A site with more pages than are certified at its domains
+    /// (`DOMAIN_ENTRY_CAP`, `SITE_FILE_CAP`) is not served there: a list
+    /// that adds a domain to it is refused (site.rs `set_domains`), and a
+    /// push that takes a site with domains past it leaves every path of
+    /// every domain answering one 404 that says so, certified there, the
+    /// crosses made from it as any domain's 404. At the canister host the
+    /// site is as ever. Until 2026-12 such a site's domains were left
+    /// declared uncertified.
+    #[test]
+    fn a_site_too_large_for_its_domains_answers_one_certified_404_there() {
+        for repo in ["web", "other"] {
+            store::create_repo(repo).unwrap();
+            crate::mirror::ungated_for_tests(repo);
+            site(repo, format!("<h1>{repo}</h1>").as_bytes());
+            site::set_config(repo, String::new()).unwrap();
+        }
+        rebuild();
+        site::set_domains("other", vec!["other.example".into()], vec!["other.example".into()]).unwrap();
+        let names = |l: &[&str]| l.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+        // Seven pages, at one domain and two methods: 14 entries.
+        set_domain_cap_for_tests(13);
+        let refused = site::set_domains("web", names(&["web.example"]), names(&["web.example"])).unwrap_err();
+        assert!(refused.contains("more pages than are certified"), "{refused}");
+        assert!(site::get_config("web").unwrap().domains.is_empty());
+        set_domain_cap_for_tests(14);
+        site::set_domains("web", names(&["web.example"]), names(&["web.example"])).unwrap();
+        assert!(!too_large_at_domains("web"));
+        assert!(served_at_domain_as_certified("web", "web.example", "GET", "docs/a.txt"));
+        // A push of an eighth page: past it.
+        let index = store::put_object(ObjectType::Blob, b"<h1>web</h1>");
+        let more = store::put_object(ObjectType::Blob, b"more");
+        let js = store::put_object(ObjectType::Blob, b"console.log(1)");
+        let a = store::put_object(ObjectType::Blob, b"a");
+        let app = tree(&[("100644", "main.js", &js)]);
+        let docs = tree(&[("100644", "a.txt", &a), ("100644", "index.html", &index)]);
+        commit("web", &tree(&[("40000", "app", &app), ("40000", "docs", &docs), ("100644", "index.html", &index), ("100644", "more.txt", &more)]));
+        site::advance("web");
+        assert!(too_large_at_domains("web"));
+        let host = Some("web.example");
+        for sub in ["", "index.html", "more.txt", "docs/a.txt", "nope"] {
+            let res = site::serve_at_domain("web", sub);
+            assert_eq!(res.status_code, 404, "{sub:?}");
+            assert_eq!(res.body, site::too_large("web").body, "{sub:?}");
+            for method in METHODS {
+                assert!(served_at_domain_as_certified("web", "web.example", method, sub), "{method} {sub:?}");
+                assert!(most_specific(&domain_url(sub), host, method), "{method} {sub:?}");
+            }
+        }
+        // Where another host has an entry: the canister's index, the
+        // other domain's page, a site's URL and wildcard at the canister
+        // host. One 404, certified at each.
+        let miss = entry("/nope", host, "GET").1;
+        for path in ["/", "/docs/a.txt", "/site/web/index.html", "/site/web/nope", "/site/bare"] {
+            assert_eq!(entry(path, host, "GET").1, miss, "{path}");
+            assert!(most_specific(path, host, "GET"), "{path}");
+        }
+        // The canister host and the other domain, as ever.
+        assert!(served_as_certified("/site/web/more.txt") && served_as_certified("/site/web/docs/a.txt"));
+        assert!(served_at_domain_as_certified("other", "other.example", "GET", "docs/a.txt"));
+        assert!(most_specific("/more.txt", Some("other.example"), "GET"));
+        assert!(declares_nothing(&["", "/", "/more.txt", "/site/web"]));
+        // A rebuild makes the same tree.
+        let changed = held();
+        rebuild();
+        assert_eq!(held(), changed);
+        assert!(too_large_at_domains("web"));
+        // A list that only gives domains up is taken; one that adds one
+        // back is refused.
+        site::set_domains("web", vec![], vec![]).unwrap();
+        assert!(!too_large_at_domains("web"));
+        assert!(site::set_domains("web", names(&["web.example"]), names(&["web.example"])).is_err());
+        // Past the cap of files: refused at the canister host (no entry)
+        // and too large at the domain.
+        set_domain_cap_for_tests(DOMAIN_ENTRY_CAP);
+        site::set_domains("web", names(&["web.example"]), names(&["web.example"])).unwrap();
+        assert!(!too_large_at_domains("web"));
+        set_cap_for_tests(3);
+        site_changed("web");
+        assert!(too_large_at_domains("web"));
+        assert!(!served_as_certified("/site/web/index.html"));
+        assert!(served_at_domain_as_certified("web", "web.example", "HEAD", "index.html"));
+        assert!(most_specific("/", host, "HEAD"));
+        set_cap_for_tests(SITE_FILE_CAP);
+        site_changed("web");
+        assert!(!too_large_at_domains("web"));
+        assert!(served_at_domain_as_certified("web", "web.example", "GET", "more.txt"));
+        site::set_domains("web", vec![], vec![]).unwrap();
+        site::set_domains("other", vec![], vec![]).unwrap();
+    }
+
+    /// A site too large for its two domains, one of which another site
+    /// takes with its proof, may fit the one it keeps: it is certified
+    /// again in the rebuild's steps, its 404 there certified and served
+    /// until then, and its pages there after, as a rebuild makes them.
+    /// Nothing else would: its list is unchanged, and a call naming it
+    /// again changes nothing.
+    #[test]
+    fn a_holder_too_large_for_its_domains_is_certified_again_when_one_is_taken() {
+        for repo in ["web", "other"] {
+            store::create_repo(repo).unwrap();
+            crate::mirror::ungated_for_tests(repo);
+            site(repo, format!("<h1>{repo}</h1>").as_bytes());
+            site::set_config(repo, String::new()).unwrap();
+        }
+        rebuild();
+        let names = |l: &[&str]| l.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+        // Seven pages: 28 entries at two domains, 14 at one.
+        set_domain_cap_for_tests(28);
+        site::set_domains("web", names(&["a.example", "b.example"]), names(&["a.example", "b.example"])).unwrap();
+        set_domain_cap_for_tests(20);
+        site_changed("web");
+        assert!(too_large_at_domains("web"));
+        site::set_domains("other", names(&["b.example"]), names(&["b.example"])).unwrap();
+        assert_eq!(site::get_config("web").unwrap().domains, ["a.example"]);
+        assert!(served_at_domain_as_certified("other", "b.example", "GET", "docs/a.txt"));
+        // web waits for its turn, with its 404 at a.example as before.
+        assert!(waits("web"));
+        assert!(too_large_at_domains("web"));
+        assert!(served_at_domain_as_certified("web", "a.example", "GET", "docs/a.txt"));
+        assert!(most_specific("/docs/a.txt", Some("a.example"), "GET"));
+        while step(IN_UPDATE) {}
+        assert!(!waits("web") && !too_large_at_domains("web"));
+        for sub in ["", "index.html", "docs/a.txt"] {
+            assert_eq!(site::serve_at_domain("web", sub).status_code, 200, "{sub:?}");
+            for method in METHODS {
+                assert!(served_at_domain_as_certified("web", "a.example", method, sub), "{method} {sub:?}");
+                assert!(most_specific(&domain_url(sub), Some("a.example"), method), "{method} {sub:?}");
+            }
+        }
+        let stepped = held();
+        rebuild();
+        assert_eq!(held(), stepped);
+        // A holder that fits is left as it is: no turn of its own.
+        site::set_domains("web", names(&["a.example", "c.example"]), names(&["c.example"])).unwrap_err();
+        set_domain_cap_for_tests(DOMAIN_ENTRY_CAP);
+        site::set_domains("web", names(&["a.example", "c.example"]), names(&["c.example"])).unwrap();
+        site::set_domains("other", names(&["b.example", "c.example"]), names(&["c.example"])).unwrap();
+        assert!(!waits("web"));
+        assert!(served_at_domain_as_certified("web", "a.example", "HEAD", "index.html"));
+        site::set_domains("web", vec![], vec![]).unwrap();
+        site::set_domains("other", vec![], vec![]).unwrap();
+    }
+
+    /// The canister's index at `/` is the canister host's own entry, so a
+    /// domain whose site has no page at its root has its 404 certified
+    /// there (a cross), and an unheld domain's 404 is refused there, as at
+    /// any path the canister host has an entry at.
+    #[test]
+    fn a_domain_without_a_root_page_has_its_404_at_the_index() {
+        store::create_repo("bare").unwrap();
+        crate::mirror::ungated_for_tests("bare");
+        let page = store::put_object(ObjectType::Blob, b"only");
+        commit("bare", &tree(&[("100644", "only.txt", &page)]));
+        site::set_config("bare", String::new()).unwrap();
+        rebuild();
+        site::set_domains("bare", vec!["bare.example".into()], vec!["bare.example".into()]).unwrap();
+        let host = Some("bare.example");
+        assert_eq!(site::serve_at_domain("bare", "").status_code, 404);
+        for method in METHODS {
+            assert!(served_at_domain_as_certified("bare", "bare.example", method, ""), "{method}");
+            assert!(most_specific("/", host, method), "{method}");
+            assert!(served_at_domain_as_certified("bare", "bare.example", method, "only.txt"), "{method}");
+        }
+        assert!(STATE.with(|s| s.borrow().cross.contains_key(&("bare.example".to_string(), "GET".to_string(), "/".to_string()))));
+        // An unheld domain is the canister's 404, which is certified at the
+        // root wildcard and not at the index's leaf.
+        assert_eq!(site::host_of(Some("gone.example")), site::HostOf::Unheld);
+        assert_eq!(entry("/x", Some("gone.example"), "GET").1, root_404());
+        assert_ne!(entry("/", Some("gone.example"), "GET").1, root_404());
+        site::set_domains("bare", vec![], vec![]).unwrap();
+        assert!(STATE.with(|s| s.borrow().cross.is_empty()));
     }
 }

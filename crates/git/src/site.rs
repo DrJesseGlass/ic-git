@@ -79,7 +79,10 @@ pub use ic_git_types::domains::check as check_domain;
 /// Name the site's domains, replacing what it had: the whole list, so a
 /// lost answer is settled by asking again, and an empty one takes the site
 /// off every domain. The site must be configured already: naming a domain
-/// does not turn serving on.
+/// does not turn serving on. A list that adds a domain to a site of more
+/// pages than are certified at that many domains is refused: a domain
+/// serves nothing it cannot certify (certify.rs `DOMAIN_ENTRY_CAP`,
+/// `SITE_FILE_CAP`), and has no raw host to serve it at instead.
 ///
 /// A domain another repo holds moves to this one when it is among
 /// `proven`: the names the authority found the proof of for this repo in
@@ -161,6 +164,18 @@ pub fn set_domains(repo: &str, domains: Vec<String>, proven: Vec<String>) -> Res
         return Err(format!(
             "{d:?} is not this site's: it is named with its proof, a TXT record at {} that reads {repo:?}",
             ic_git_types::domains::proof_name(d)
+        ));
+    }
+    // A site served at its domains is certified there, page by page, or
+    // not served there at all (`too_large`): a list that adds a domain to
+    // a site past that is refused. One that only gives some up is not.
+    if names.iter().any(|d| !cfg.domains.contains(d)) && !crate::certify::fits_at_domains(repo, names.len()) {
+        return Err(format!(
+            "{repo}'s site has more pages than are certified at {} domain(s) ({} files a site, {} entries at its domains, \
+             one for each page, domain and method): it is served at /site/{repo}/ on the canister's raw host",
+            names.len(),
+            crate::certify::SITE_FILE_CAP,
+            crate::certify::DOMAIN_ENTRY_CAP
         ));
     }
     cfg.domains = names;
@@ -1631,6 +1646,31 @@ pub fn domain_path(path: &str) -> &str {
 /// a directory's with or without its trailing slash.
 pub fn serve(repo: &str, path: &str) -> HttpResponse {
     served(repo, path).0
+}
+
+/// GET at one of a site's own domains: `serve`'s answer, or, at every
+/// path of a site with more pages than are certified at its domains
+/// (certify.rs `too_large_at_domains`), `too_large`. A domain serves only
+/// what the verifying gateway can check, and the gateway checks every
+/// answer there: a site's page with no entry is refused, and a domain
+/// has no raw host to read it at.
+pub fn serve_at_domain(repo: &str, path: &str) -> HttpResponse {
+    if crate::certify::too_large_at_domains(repo) {
+        return too_large(repo);
+    }
+    serve(repo, path)
+}
+
+/// The one answer, at every path, of the domains of a site too large to
+/// be certified at them, as certified there (certify.rs `refuse`): the
+/// pages of a site past `certify::SITE_FILE_CAP`, or past
+/// `certify::DOMAIN_ENTRY_CAP` with all its domains, are served at the
+/// canister's raw host only.
+pub(crate) fn too_large(repo: &str) -> HttpResponse {
+    expressed(plain(
+        404,
+        &format!("this site has more pages than its domains are certified for; it is served at /site/{repo}/ on the canister's raw host\n"),
+    ))
 }
 
 /// The Content-Security-Policy every answer of the canister host's

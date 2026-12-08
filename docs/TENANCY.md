@@ -1120,23 +1120,21 @@ wildcard; where one does (`/`, a site's URLs under `/site/`), the
 gateway finds the entry made for the canister host, refuses the 404,
 and shows an error page of its own: nothing of the canister either way.
 
-Open (audit 2026-12-05, a medium, left to a change of its own): the
-entries made for the canister's own host certify the response alone and
-not the Host, and the root wildcard declares no certification for any
-Host (certify.rs). So a replica or boundary node that lies can still
-pass, at a site's domain, an answer certified for the canister host at
-the same path (another repo's page at `/site/<repo>/...`), and anything
-at all at a path no entry covers more closely than the root wildcard.
-The honest canister serves neither there. Closing it is a change of what
-is certified: the canister host's entries made, as a domain's are, with
-the Host covered, once for each of its own hosts (`<id>.icp0.io`,
-`<id>.ic0.app`, the local one), and the declaration of no certification
-moved from the root wildcard to the paths whose answers cannot be
-certified ahead (`/api/`, the feeds, each `/<repo>.git/`), with the
-canister's 404 certified at the root in its place. That multiplies the
-canister host's entries by its hosts and the two methods, against the
-instruction caps the entries are held to (`DOMAIN_ENTRY_CAP`,
-`CROSS_CAP`), and has to be measured as they were.
+Open (audit 2026-12-05, a medium): the entries made for the canister's
+own host certify the response alone and not the Host (certify.rs). So a
+replica or boundary node that lies can still pass, at a site's domain,
+an answer certified for the canister host at the same path: its index,
+its 404, or another repo's page at `/site/<repo>/...`, which carries the
+canister host's sandbox wherever it is shown. The honest canister serves
+none of them there. Closing it is the canister host's entries made, as a
+domain's are, with the Host covered, once for each of its own hosts
+(`<id>.icp0.io`, `<id>.ic0.app`, the local one). That multiplies them by
+its hosts and the two methods, against the instruction caps the entries
+are held to (`DOMAIN_ENTRY_CAP`, `CROSS_CAP`), and has to be measured as
+they were. Until 2026-12 the root wildcard also declared no
+certification, for every Host, so such a replica could pass anything at
+all at a domain's path that no entry covered more closely; nothing is
+declared now (below).
 
 The owner pays a push's base fee for each call the git side takes, as
 for a push that stores nothing: like a push, it has the git canister
@@ -1209,8 +1207,7 @@ domain, `ic-git.com`, is held that way, on the `ic-git` repo (see
 
 A custom domain is reached through the IC's verifying gateway alone
 (there is no `.raw` form of it), which passes a response only with the
-subnet's certificate over it, or with the canister's declaration that it
-has none. The git canister certifies every response at
+subnet's certificate over it. The git canister certifies every response at
 `/site/<repo>/...` on its own host (crates/git/src/certify.rs; VISION.md
 F0.5; live since v0.3.12, 2026-11-17) and every response at a site's
 own domains (live since v0.3.13, the same day): there the URL is the
@@ -1223,9 +1220,8 @@ covers. The canister host's answers at the paths a domain's site took
 domain's 404, so no host loses a path: a path with an entry for one
 host and none for another cannot be witnessed for the other. The edges
 of one tree: at a domain page under `/api/`, `/feed/` or a `.git/`
-path the canister host's answer stays declared uncertified, as before,
-and the declaration sits at the page's own entry, so the page there is
-no better certified than the API is; under `/site/`, where the canister
+path the canister host's answer has no entry, and is refused there as
+it is at every path (below); under `/site/`, where the canister
 host holds its sites, a domain's 404 is certified at each of the
 canister host's entries, the wildcards over the sites and every URL of
 every site. These 404s beside other hosts' entries number every domain
@@ -1239,9 +1235,26 @@ left out fails the gateway's check rather than passing certified; its
 pages are not touched. And the Host a certificate covers is the domain
 as it is written, which is what a browser sends, so a request
 whose Host spells it otherwise (a port, capitals, a trailing dot) is
-answered without one, and fails the gateway's check at a page. A site past
-certify.rs's caps is served at its domains declared uncertified, as
-every domain was before this.
+answered without one, and fails the gateway's check. A site past
+certify.rs's caps (2,000 files; 6,000 entries at its domains, one for
+each page, domain and method) is not served at its domains: every path
+there answers one certified 404 that says so, and a list that adds a
+domain to such a site is refused. It is served at `/site/<repo>/` on the
+canister's raw host still.
+
+Nothing the git canister answers is declared uncertified. The
+protocol's declaration of no certification holds for every Host: the
+gateway passes anything at that path, at the canister's host and at
+every domain alike, where the origin is a site's and is not sandboxed.
+So what has no answer to certify ahead, the API and the git protocol,
+has no entry, and the verifying gateway refuses it at every host,
+`<id>.icp0.io` included; it is read at the raw host, as every client
+reads it (the console, core/verifier.js, a git remote). The canister's
+index at `/` and its 404 at every other path are certified at its host.
+Until 2026-12 the API, the git protocol, the index, the root wildcard, a
+site past the caps and a site a rebuild had not reached were declared
+uncertified, and the gateway passed them unverified, at the domains
+too.
 
 The tree is heap state, so an upgrade of the git canister builds it
 again from stable memory: every file of every site, read and hashed.
@@ -1251,13 +1264,10 @@ about 3.5 billion more), so the rebuild has a budget: 100 billion
 instructions of the upgrade's own message, and after that 20 billion a
 message, one after another on a timer, until every site is in. A
 canister whose sites fit the first is whole when the upgrade ends. A
-site the rebuild has not reached is declared uncertified at the
-canister host, `/site/<repo>/...`: the gateway passes its pages
-unverified until its turn, as the raw host always does. At its own
-domain such a site has no entry, and its page is refused by the gateway
-wherever a site already certified has a page at the same path (`/`, for
-one), since a declaration there would be one for every host; so the
-sites with domains are first. A site that is pushed to, or whose
+site the rebuild has not reached has no entries: the verifying gateway
+refuses its pages until its turn, at the canister host and at its
+domains, while the raw host serves them. A domain has no raw host, so
+the sites with domains are first. A site that is pushed to, or whose
 config changes, while it waits is certified in that message. The git
 canister's public query `sites_to_certify` says how many wait: 0 once
 the tree is whole, and it is worth reading after an upgrade.
@@ -1270,9 +1280,10 @@ opens, not only by the pages it finds (crates/git/src/tree_walk.rs, the
 same bounds the API's diff keeps to): 4,000 directories opened (one at
 two paths counts twice), 8 MiB of tree read, 128 deep, and paths of
 4,096 bytes. A
-site past any of them is declared uncertified as a whole, as a site
-past the cap of files is; its pages are still served, and checked by
-hash by the verifying clients as ever. Before 2026-12 the walk had no
+site past any of them has no entries, as a site past the cap of files
+has none: the verifying gateway refuses its pages, the raw host serves
+them, and the verifying clients check them by hash as ever; at its
+domains it answers the 404 that says it is too large. Before 2026-12 the walk had no
 such bound, and a site whose tree doubled took every upgrade's rebuild
 past its message's instructions: the upgrade trapped, and so would
 every later one, until a module with the bound.

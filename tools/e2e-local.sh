@@ -480,8 +480,9 @@ expect "  ...and the branch stays" "$(git ls-remote "http://$HOST/e2e-super.git"
 section "a site whose tree doubles"
 # Forty trees, each naming the one below at two paths, are 2^40
 # directories to a walk that follows paths (crates/git/src/tree_walk.rs).
-# The site is past the walk's bounds and declared uncertified, as a site
-# past its cap is; it stays in the store for every upgrade below, whose
+# The site is past the walk's bounds and has no entries, as a site past
+# its cap has none: the raw host serves it and the verifying gateway
+# refuses it. It stays in the store for every upgrade below, whose
 # rebuild walked it until it trapped.
 ic "$TEN" create_repo '("e2e-doubled")' >/dev/null
 DT=$(ic "$TEN" create_push_token '("e2e-doubled", null, null)' | ok_text)
@@ -498,7 +499,7 @@ OUT=$(GIT_TERMINAL_PROMPT=0 git -C "$DW" push "http://ic:$DT@$HOST/e2e-doubled.g
 expect "pushed" "$OUT" 'new branch'
 expect "  ...served as a site" "$(ic "$TEN" set_site '("e2e-doubled", "")')" 'Ok'
 expect "  ...at the raw host" "$(curl -s "http://$HOST/site/e2e-doubled/")" '<h1>doubled</h1>'
-expect "  ...and at the verifying gateway, declared uncertified" "$(curl -s "http://$G.localhost:$PORT/site/e2e-doubled/")" '<h1>doubled</h1>'
+expect "  ...and refused at the verifying gateway, which has no entry for it" "$(curl -s -o /dev/null -w '%{http_code}' "http://$G.localhost:$PORT/site/e2e-doubled/")" '^5[0-9][0-9]$'
 
 section "operator guard"
 expect "tenant: evm_set_config refused" "$(ic "$TEN" evm_set_config '("x", "dfx_test_key", 11155111 : nat64, vec {})')" 'is not an operator'
@@ -685,8 +686,11 @@ expect "served at the tip without votes" "$(served)" "^200 $TIP"
 
 # The IC's verifying gateway, the non-raw host, passes a response only
 # with the subnet's certificate over it (crates/git/src/certify.rs): every
-# URL of a site carries one, and the rest of the canister declares that
-# it has none, which the gateway passes as it passes the raw host.
+# URL of a site carries one, and so do the index and the canister's 404.
+# Nothing is declared uncertified, which would pass anything at that path
+# at every host, a site's own domains included: the API and the git
+# protocol, which are certified nowhere, are refused there and read at the
+# raw host.
 NHOST="$G.localhost:$PORT"
 nserved() { served_at "http://$NHOST/site/e2e-app/"; }
 at_gateway() { flat "$(curl -s -w ' %{http_code}' "http://$NHOST$1")"; }
@@ -713,8 +717,11 @@ redirect_at() { curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "$1" || t
 expect "without the slash: a redirect to the site's root" "$(redirect_at "http://$HOST/site/e2e-app?x=1")" "^308 http://$HOST/site/e2e-app/\$"
 expect "  ...certified: the verifying gateway passes it" "$(redirect_at "http://$NHOST/site/e2e-app")" "^308 http://$NHOST/site/e2e-app/\$"
 expect "  ...a repo with no site is still a miss" "$(at_gateway /site/nope)" '^no site configured for repo +404$'
-expect "  ...the API, declared uncertified" "$(at_gateway /api/repos)" 'e2e-app.* 200$'
-expect "  ...and a clone over it" "$(git clone -q "http://$NHOST/e2e-app.git" "$WORK/nclone" 2>&1; git -C "$WORK/nclone" rev-parse HEAD)" "^$TIP$"
+expect "  ...the canister's index, certified" "$(at_gateway /)" '^ic-git .*e2e-app.* 200$'
+expect "  ...and its 404" "$(at_gateway /nope)" '^not found +404$'
+expect "  ...the API, certified nowhere, is refused there" "$(curl -s -o /dev/null -w '%{http_code}' "http://$NHOST/api/repos")" '^5[0-9][0-9]$'
+expect "  ...and served at the raw host" "$(flat "$(curl -s -w ' %{http_code}' "http://$HOST/api/repos")")" 'e2e-app.* 200$'
+expect "  ...a clone over the verifying gateway fails" "$(GIT_TERMINAL_PROMPT=0 git clone -q "http://$NHOST/e2e-app.git" "$WORK/nclone" >/dev/null 2>&1 && echo cloned || echo refused)" '^refused$'
 # The diff of the tip (crates/git/src/diff.rs) is against its parent and
 # names the files git names (exact renames by their new path, as here).
 DIFF=$(curl -s "http://$HOST/api/e2e-app/diff/$TIP")
@@ -810,9 +817,16 @@ expect "  ...but the domains file" "$(at_host www.app.example /.well-known/ic-do
 expect "the site names the domain it gave up again" "$(ic "$TEN" set_site_domains '("e2e-app", vec { "app.example"; "www.app.example" })')" 'Ok'
 expect "another site is refused a held domain without its proof" "$(ic "$TEN" set_site_domains '("e2e-doubled", vec { "www.app.example" })')" 'www.app.example is not shown to be this site..?s: .*reads .{1,2}e2e-doubled'
 expect "  ...which stays the holder's" "$(at_host www.app.example /index.html)" 'X-Ic-Git-Repo"; "e2e-app".*status_code = 200'
+# A site past the walk's bounds is certified nowhere, and a domain, which
+# has no raw host, serves nothing it cannot certify (crates/git/src/
+# certify.rs): it is not named there, its proof or not.
 dns '{"a": {"_ic-git.app.example": ["e2e-app"], "_ic-git.www.app.example": ["e2e-doubled"]}, "b": {"_ic-git.app.example": ["other", "e2e-app"], "_ic-git.www.app.example": ["e2e-doubled"]}}'
-expect "with its proof the other site takes it, in one call" "$(ic "$TEN" set_site_domains '("e2e-doubled", vec { "www.app.example" })')" 'Ok'
-expect "  ...served there as that site" "$(at_host www.app.example /)" 'X-Ic-Git-Repo"; "e2e-doubled".*status_code = 200'
+expect "a site too large to certify at a domain is refused it, with its proof" "$(ic "$TEN" set_site_domains '("e2e-doubled", vec { "www.app.example" })')" 'more pages than are certified at 1 domain'
+expect "  ...which stays the holder's" "$(at_host www.app.example /index.html)" 'X-Ic-Git-Repo"; "e2e-app".*status_code = 200'
+expect "another site of the tenant's, served" "$(ic "$TEN" set_site '("e2e-super", "")')" 'Ok'
+dns '{"a": {"_ic-git.app.example": ["e2e-app"], "_ic-git.www.app.example": ["e2e-super"]}, "b": {"_ic-git.app.example": ["other", "e2e-app"], "_ic-git.www.app.example": ["e2e-super"]}}'
+expect "with its proof the other site takes it, in one call" "$(ic "$TEN" set_site_domains '("e2e-super", vec { "www.app.example" })')" 'Ok'
+expect "  ...served there as that site" "$(at_host www.app.example /a)" 'X-Ic-Git-Repo"; "e2e-super".*status_code = 200'
 expect "  ...the holder keeps its other domain" "$(flat "$(ic "$TEN" get_site '("e2e-app")' --query)")" 'domains = vec \{ "app.example" \}'
 expect "  ...served there as before" "$(at_host app.example /)" "X-Ic-Git-Commit\"; \"$TIP\".*status_code = 200"
 expect "  ...and certified by its Host" "$(at_host app.example /)" 'certified_request_headers:\[\\"host\\"\].*"IC-Certificate"'
@@ -821,7 +835,7 @@ dns '{"a": {"_ic-git.app.example": ["e2e-app"], "_ic-git.www.app.example": ["e2e
 expect "the first site takes it back with its own proof" "$(ic "$TEN" set_site_domains '("e2e-app", vec { "app.example"; "www.app.example" })')" 'Ok'
 expect "  ...served there as that site" "$(at_host www.app.example /index.html)" "X-Ic-Git-Commit\"; \"$TIP\".*status_code = 200"
 expect "  ...certified for its Host in the call that moved it" "$(at_host www.app.example /index.html)" 'certified_request_headers:\[\\"host\\"\].*"IC-Certificate"'
-expect "  ...and the other site holds no domain" "$(flat "$(ic "$TEN" get_site '("e2e-doubled")' --query)")" 'domains = vec \{\}'
+expect "  ...and the other site holds no domain" "$(flat "$(ic "$TEN" get_site '("e2e-super")' --query)")" 'domains = vec \{\}'
 expect "one domain is kept for the cut, again" "$(ic "$TEN" set_site_domains '("e2e-app", vec { "app.example" })')" 'Ok'
 
 ic "$TEN" set_required_votes '("e2e-app", 1 : nat32)' >/dev/null

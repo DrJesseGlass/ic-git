@@ -25,7 +25,7 @@ dfx canister call git create_repo '("hello")'
 TOKEN=$(dfx canister call git create_push_token '("hello", null, null)' | sed -n 's/.*Ok = "\([0-9a-f]*\)".*/\1/p')
 
 # Stock git against the local HTTP gateway, at its raw host: the non-raw
-# gateway serves git traffic too, declared uncertified, and the sites certified.
+# gateway serves only what is certified, the sites, and refuses git traffic.
 git push "http://ic:$TOKEN@$(dfx canister id git).raw.localhost:$(dfx info webserver-port)/hello.git" main
 git clone "http://$(dfx canister id git).raw.localhost:$(dfx info webserver-port)/hello.git"
 ```

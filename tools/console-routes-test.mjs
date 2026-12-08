@@ -70,7 +70,9 @@ for (const h of [GIT + '.raw.icp0.io', GIT + '.icp0.io', GIT + '.icp1.io', GIT +
   assert.equal(Routes.signs(loc(h)), false, h);
   assert.equal(Routes.hostOf(loc(h)), GIT, h);
   assert.equal(await Routes.authorityOf(loc(h), never), AUTH, h);
-  assert.equal(Routes.originOf(loc(h), AUTH), 'https://' + h.replace(/^[^.]+/, AUTH), h);
+  // The API at the raw host, whichever host the page is at: a verifying
+  // one refuses it (crates/git/src/certify.rs).
+  assert.equal(Routes.originOf(loc(h), AUTH), 'https://' + AUTH + '.raw.icp0.io', h);
 }
 for (const l of [loc(AUTH + '.raw.icp0.io'), local, loc('x--bkyz2-fmaaa-aaaaa-qaaaq-cai.raw.localhost:4943', 'http:')]) {
   assert.equal(Routes.signs(l), false, l.host);
@@ -112,8 +114,10 @@ console.log('PASS  the routes run before the git browser; the console signs only
 assert.equal(Routes.hostOf(loc(GIT + '.raw.icp0.io')), GIT);
 assert.equal(Routes.originOf(loc(GIT + '.raw.icp0.io'), AUTH), 'https://' + AUTH + '.raw.icp0.io');
 assert.equal(Routes.originOf(local, AUTH), 'http://' + AUTH + '.raw.localhost:4943');
+assert.equal(Routes.originOf(loc('bkyz2-fmaaa-aaaaa-qaaaq-cai.localhost:4943', 'http:'), AUTH), 'http://' + AUTH + '.raw.localhost:4943');
+assert.equal(Routes.originOf(loc('x--bkyz2-fmaaa-aaaaa-qaaaq-cai.raw.localhost:4943', 'http:'), AUTH), 'http://' + AUTH + '.raw.localhost:4943');
 assert.equal(Routes.originOf(loc(AUTH + '.raw.icp0.io'), AUTH), 'https://' + AUTH + '.raw.icp0.io');
-console.log('PASS  the other canister\'s origin keeps the gateway and the port');
+console.log('PASS  the other canister\'s origin is its raw host: mainnet\'s, or the replica\'s with its port');
 
 // Every call the console makes on its own canisters lands on one that has
 // the method. Ledger calls name their canister and are not routed.
