@@ -8,7 +8,7 @@ description = "An EVM signer for an Internet Computer canister: threshold-ECDSA 
 
 [dependencies]
 # Keep these pinned to the versions ic-dev-kit-rs uses (see canisters/combined).
-ic-dev-kit-rs = "0.4"
+ic-dev-kit-rs = "0.4.3"
 ic-cdk-timers = "1"
 candid = "0.10"
 serde = { version = "1", features = ["derive"] }

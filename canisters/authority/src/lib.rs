@@ -326,19 +326,25 @@ fn operator() -> bool {
 /// here. A refusal traps, so the caller reads why.
 #[ic_cdk::inspect_message]
 fn inspect_message() {
-    let method = ic_cdk::api::msg_method_name();
-    let who = caller();
-    let arg = ic_cdk::api::msg_arg_data();
-    let rule = ic_git_authority::ingress::rule(&method);
-    let operator = is_operator(&who);
-    let mut taken = ingress::decide(&method, rule, &who, operator, arg.len());
-    // A tenant's call, from a caller it could be for.
-    if let (Ok(()), Some(rule), true) = (&taken, rule, ingress::asks_standing(rule, operator)) {
-        taken = ic_git_authority::ingress::standing(&method, rule, &who, &arg);
+    ingress::inspect_message(&Ingress);
+}
+
+/// This canister's side of the filter: the authority's rules and answers,
+/// and this canister's operators.
+struct Ingress;
+
+impl ingress::Filter for Ingress {
+    fn rule(&self, method: &str) -> Option<ingress::Rule> {
+        ic_git_authority::ingress::rule(method)
     }
-    match taken {
-        Ok(()) => ic_cdk::api::accept_message(),
-        Err(e) => ic_cdk::trap(e),
+    fn is_operator(&self, who: &candid::Principal) -> bool {
+        is_operator(who)
+    }
+    fn signed_in(&self, method: &str, who: &candid::Principal, arg: &[u8]) -> Result<(), String> {
+        ic_git_authority::ingress::signed_in(method, who, arg)
+    }
+    fn member(&self, method: &str, who: &candid::Principal, repo: &str) -> Result<(), String> {
+        ic_git_authority::ingress::member(method, who, repo)
     }
 }
 

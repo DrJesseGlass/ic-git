@@ -93,7 +93,7 @@ bound to a key. It is off by default.
 |---|---|---|
 | Owner | creating the repo, or accepting a transfer | everything below, plus manage members, config, deploys, and votes threshold; pays |
 | Writer | owner, `add_member(repo, p, "writer")` | push, mint and revoke tokens |
-| Voter | owner, `add_member(repo, p, "voter")` | cast ballots on commits |
+| Voter | owner, `add_member(repo, p, "voter")` | while the repo requires votes: cast ballots on commits (what deploys and is served) and on policy changes (the threshold, the voters, the owner, the deploy and site configs) |
 | Operator | controller or the legacy admin allowlist (never ic-git itself) | act on any repo; charged nothing |
 
 What a repo keeps besides its objects is bounded, since none of it is
@@ -1482,7 +1482,9 @@ cannot put markup into the page that signs (`tools/console-escape-test.mjs`).
   2, and a voted upgrade by that key can do more. Once the approvers
   are more than the operators, the allowlist should change only by a
   voted upgrade.
-- The ingress filter (`canister_inspect_message`, `ic_git_common::ingress`):
+- The ingress filter (`canister_inspect_message`: ic-dev-kit-rs's
+  `ingress`, with ic-git's bounds in `ic_git_common::ingress` and each
+  side's rules in its `ingress.rs`):
   a canister pays for each signed message it takes in, by its bytes,
   whether or not the call then does anything, so until 2026-11 anyone
   could send any method an argument of 2 MiB and have the canister pay

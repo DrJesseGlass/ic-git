@@ -13,7 +13,7 @@ testing = []
 
 [dependencies]
 # Keep these pinned to the versions ic-dev-kit-rs uses (see canisters/combined).
-ic-dev-kit-rs = { version = "0.4", features = ["storage"] }
+ic-dev-kit-rs = { version = "0.4.3", features = ["storage", "ingress", "icrc21"] }
 ic-cdk = "0.20"
 candid = "0.10"
 ic-stable-structures = "0.7"

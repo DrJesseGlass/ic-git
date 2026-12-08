@@ -776,22 +776,34 @@ fn operator() -> bool {
 /// caller reads why.
 #[ic_cdk::inspect_message]
 fn inspect_message() {
-    let method = ic_cdk::api::msg_method_name();
-    let who = caller();
-    let arg = ic_cdk::api::msg_arg_data();
-    let rule = ingress_rule(&method);
-    let operator = is_operator(&who);
-    let mut taken = ingress::decide(&method, rule, &who, operator, arg.len());
-    if taken.is_ok() && rule == Some(ingress::Rule::Push) {
-        taken = push_at_ingress(&arg);
+    ingress::inspect_message(&Ingress);
+}
+
+/// This canister's side of the filter: both sides' rules, each side's
+/// answers for its own tenants' calls, this canister's operators, and a
+/// push read as `push_at_ingress` reads it.
+struct Ingress;
+
+impl ingress::Filter for Ingress {
+    fn rule(&self, method: &str) -> Option<ingress::Rule> {
+        ingress_rule(method)
     }
-    // A tenant's call, from a caller it could be for.
-    if let (Ok(()), Some(rule), true) = (&taken, rule, ingress::asks_standing(rule, operator)) {
-        taken = ingress_standing(&method, rule, &who, &arg);
+    fn is_operator(&self, who: &candid::Principal) -> bool {
+        is_operator(who)
     }
-    match taken {
-        Ok(()) => ic_cdk::api::accept_message(),
-        Err(e) => ic_cdk::trap(e),
+    fn signed_in(&self, method: &str, who: &candid::Principal, arg: &[u8]) -> Result<(), String> {
+        if ic_git_authority::ingress::rule(method).is_some() {
+            ic_git_authority::ingress::signed_in(method, who, arg)
+        } else {
+            ic_git_git::ingress::signed_in(method, who, arg)
+        }
+    }
+    // Only the authority lists a member's call.
+    fn member(&self, method: &str, who: &candid::Principal, repo: &str) -> Result<(), String> {
+        ic_git_authority::ingress::member(method, who, repo)
+    }
+    fn inspect(&self, _method: &str, _who: &candid::Principal, arg: &[u8]) -> Result<(), String> {
+        push_at_ingress(arg)
     }
 }
 
@@ -801,15 +813,6 @@ fn inspect_message() {
 /// the rest.
 fn ingress_rule(method: &str) -> Option<ingress::Rule> {
     ic_git_authority::ingress::rule(method).or_else(|| ic_git_git::ingress::rule(method))
-}
-
-/// Each side answers for its own tenants' calls (its `standing`).
-fn ingress_standing(method: &str, rule: ingress::Rule, who: &candid::Principal, arg: &[u8]) -> Result<(), String> {
-    if ic_git_authority::ingress::rule(method).is_some() {
-        ic_git_authority::ingress::standing(method, rule, who, arg)
-    } else {
-        ic_git_git::ingress::standing(method, rule, who, arg)
-    }
 }
 
 /// A push as the filter reads it, its pack unread: taken when
