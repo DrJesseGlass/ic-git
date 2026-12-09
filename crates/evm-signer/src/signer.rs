@@ -735,8 +735,9 @@ async fn nonce_of(cfg: &EvmConfig, address: &str, block: BlockTag, meter: &Meter
 /// to two epochs old; `fee_pair` says how the cap allows for that. When the
 /// read still fails and the operator has set a fallback, the send goes on
 /// with it rather than failing a publish that nothing else can retry (a
-/// governor publishes a record only at an install).
-async fn fees(cfg: &EvmConfig, meter: &Meter) -> Result<(u128, u128), String> {
+/// governor publishes a record only at an install). The third part says
+/// so: why the read failed, when the pair is the fallback.
+async fn fees(cfg: &EvmConfig, meter: &Meter) -> Result<(u128, u128, Option<String>), String> {
     let read: Result<FeeHistory, String> = rpc_read(
         cfg,
         "eth_feeHistory",
@@ -750,10 +751,38 @@ async fn fees(cfg: &EvmConfig, meter: &Meter) -> Result<(u128, u128), String> {
     )
     .await;
     match (read, &cfg.fee_fallback) {
-        (Ok(hist), _) => fee_pair(&hist),
-        (Err(_), Some(f)) => Ok(fallback_fees(f)),
+        (Ok(hist), _) => fee_pair(&hist).map(|(max_fee, tip)| (max_fee, tip, None)),
+        (Err(e), Some(f)) => {
+            let (max_fee, tip) = fallback_fees(f);
+            Ok((max_fee, tip, Some(e)))
+        }
         (Err(e), None) => Err(format!("{e} (no fee fallback set: evm_set_fee_fallback)")),
     }
+}
+
+/// A refusal for want of gas, as a payer reads it when the fee it was sized
+/// at is the fallback (`unread`: why the chain's fee could not be read):
+/// the amount is the most the fallback allows, usually well above what the
+/// chain asks, and a later send is sized at the chain's own fee again.
+/// What a transaction is charged is its receipt's, whichever fee signed it.
+fn sized_from_fallback(refusal: String, unread: Option<&str>, max_fee: u128) -> String {
+    match unread {
+        None => refusal,
+        Some(why) => format!(
+            "{refusal}. The chain's fee could not be read ({why}), so this was sized from the \
+             fallback of {} gwei a gas, not from the chain's fee: send again in a few minutes",
+            gwei_text(max_fee)
+        ),
+    }
+}
+
+/// Wei as gwei, with the fraction a fee below one gwei needs.
+fn gwei_text(wei: u128) -> String {
+    let (whole, frac) = (wei / GWEI, wei % GWEI);
+    if frac == 0 {
+        return whole.to_string();
+    }
+    format!("{whole}.{}", format!("{frac:09}").trim_end_matches('0'))
 }
 
 /// The cap allows for the next few blocks beyond the window (the three ones
@@ -1232,7 +1261,7 @@ impl Signer {
             futures::future::join3(nonce_of(cfg, &from_hex, BlockTag::Latest, meter), fees(cfg, meter), balance_read).await;
         let stored = self.stored_next_nonce()?;
         let nonce = choose_nonce(stored.as_ref(), cfg.chain_id, &from_hex, confirmed?);
-        let (max_fee, tip) = fee_pair?;
+        let (max_fee, tip, unread) = fee_pair?;
         // Before the signature: a payer who cannot cover the most this may
         // cost, or a float that cannot cover it with every other hold, is
         // refused for the price of the reads alone.
@@ -1253,8 +1282,11 @@ impl Signer {
             if payer_short || float_short {
                 self.recheck_stale_holds(cfg, &from_hex, &who, &ledger, float_short, meter).await;
             }
-            hold.set(Some(self.gas.reserve(&who, ledger, gas_limit, max_fee)?.id));
-            float_covers(balance, self.gas.held(&ledger), margin)?;
+            // A refusal at a fee that is the fallback says so: the payer
+            // reads an amount the chain's own fee would not have asked.
+            let sized = |e: String| sized_from_fallback(e, unread.as_deref(), max_fee);
+            hold.set(Some(self.gas.reserve(&who, ledger, gas_limit, max_fee).map_err(sized)?.id));
+            float_covers(balance, self.gas.held(&ledger), margin).map_err(sized)?;
         }
         let tx = Tx {
             chain_id: cfg.chain_id,
@@ -2332,6 +2364,21 @@ mod tests {
         assert!(S.require_deploy_target(u64::MAX).is_err());
         // A registry write's own limit is within what a deploy may have.
         const { assert!(REGISTRY_SET_GAS <= MAX_DEPLOY_GAS) };
+    }
+
+    /// A refusal sized at the fallback says so, and one at the chain's own
+    /// fee reads as it did.
+    #[test]
+    fn a_refusal_sized_from_the_fallback_says_so() {
+        let refusal = "the gas balance holds 0.01 ckETH, less than the 0.0505 ckETH this transaction may cost".to_string();
+        assert_eq!(sized_from_fallback(refusal.clone(), None, 5 * GWEI), refusal);
+        let told = sized_from_fallback(refusal.clone(), Some("eth_feeHistory: no consensus"), 5 * GWEI);
+        assert!(told.starts_with(&refusal), "{told}");
+        assert!(told.contains("could not be read (eth_feeHistory: no consensus)"), "{told}");
+        assert!(told.contains("fallback of 5 gwei a gas"), "{told}");
+        assert_eq!(gwei_text(1_500_000_000), "1.5");
+        assert_eq!(gwei_text(50_000_000_000), "50");
+        assert_eq!(gwei_text(1), "0.000000001");
     }
 
     /// A config stored before the fallback existed loads with none; the

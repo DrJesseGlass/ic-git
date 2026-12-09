@@ -122,6 +122,24 @@ type Pricing = record {
   push_fees_per_hour : opt nat64;
 };
 type Stranded = record { who : principal; amount : nat64; error : text; at_ns : nat64 };
+type PendingCyclesDeposit = record {
+  id : nat64;
+  who : principal;
+  amount : nat64;
+  ledger : principal;
+  at_ns : nat64;
+  last_error : opt text;
+  uncertain : bool;
+  in_flight : bool;
+};
+type FailedCyclesDeposit = record {
+  id : nat64;
+  who : principal;
+  amount : nat64;
+  ledger : principal;
+  error : text;
+  at_ns : nat64;
+};
 type GasAccount = record {
   ledger : principal;
   available : nat;
@@ -506,6 +524,10 @@ service : {
   deposit : () -> (ResultAccount);
   deposit_for : (principal) -> (ResultAccount);
   deposit_from_cycles_ledger : (nat64) -> (ResultNat64);
+  finish_cycles_deposit : (nat64) -> (ResultNat64);
+  cycles_resolve_failed : (nat64, bool) -> (ResultNat64);
+  pending_cycles_deposits : () -> (vec PendingCyclesDeposit) query;
+  failed_cycles_deposits : () -> (vec FailedCyclesDeposit) query;
   deposit_from_icp : (nat64) -> (ResultNat64);
   finish_icp_deposit : (nat64) -> (ResultNat64);
   deposit_gas : (nat) -> (ResultNat);

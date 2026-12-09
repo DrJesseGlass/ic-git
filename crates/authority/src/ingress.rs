@@ -37,6 +37,7 @@ pub const RULES: &[(&str, Rule)] = &[
     ("gas_release_hold", Operator),
     ("gas_settle_hold", Operator),
     ("gas_resolve_failed", Operator),
+    ("cycles_resolve_failed", Operator),
     ("gas_float_refresh", Operator),
     ("gas_refill_now", Operator),
     ("gas_credit_surplus", Operator),
@@ -82,6 +83,7 @@ pub const RULES: &[(&str, Rule)] = &[
     ("create_repo", TENANT),
     ("set_require_signed_push", MEMBER),
     ("deposit_from_cycles_ledger", TENANT),
+    ("finish_cycles_deposit", TENANT),
     ("deposit_from_icp", TENANT),
     ("finish_icp_deposit", TENANT),
     ("deposit_gas", TENANT),
@@ -118,6 +120,8 @@ pub const RULES: &[(&str, Rule)] = &[
     ("cycle_balance", READ),
     ("registry_pending_records", READ),
     ("list_authorized", READ),
+    ("pending_cycles_deposits", READ),
+    ("failed_cycles_deposits", READ),
     ("pending_icp_deposits", READ),
     ("failed_icp_deposits", READ),
     ("get_gas_ledger", READ),
@@ -190,6 +194,14 @@ pub fn signed_in(method: &str, who: &Principal, arg: &[u8]) -> Result<(), String
                 Ok(())
             } else {
                 Err(format!("{method}: the argument is {} bytes, and a call of it carries at most {MAX_DEPOSIT_ARG}", arg.len()))
+            }
+        }
+        "finish_cycles_deposit" => {
+            let (id,) = candid::decode_args::<(u64,)>(arg).map_err(|_| unread())?;
+            if crate::ledger::is_depositor(id, who) {
+                Ok(())
+            } else {
+                Err(format!("finish_cycles_deposit: {who} made no cycles deposit {id}"))
             }
         }
         "finish_icp_deposit" => {
@@ -265,7 +277,7 @@ mod tests {
             let deposit = matches!(*method, "deposit_from_cycles_ledger" | "deposit_from_icp" | "deposit_gas");
             let arg = match *method {
                 _ if deposit => encode_args((1u64,)).unwrap(),
-                "finish_icp_deposit" | "finish_gas_transfer" => encode_args((1u64,)).unwrap(),
+                "finish_cycles_deposit" | "finish_icp_deposit" | "finish_gas_transfer" => encode_args((1u64,)).unwrap(),
                 "withdraw_gas" => encode_args((candid::Nat::from(1u64),)).unwrap(),
                 _ => encode_args(("no-such-repo",)).unwrap(),
             };
