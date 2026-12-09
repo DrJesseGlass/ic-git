@@ -8,10 +8,11 @@
 // holds them to a floor, but a governor can lose what it holds faster than
 // that: any caller may send one of its reads as an update, which the
 // governor pays for (docs/GOVERNOR.md, "Its cycles"), and enough of them
-// empty 1.4 T in under an hour. Until the governors are replaced by ones
-// that refuse those (the successor governors), this watch is how a drain is
-// seen: it keeps the balances it read (--history, kept between runs in the
-// Actions cache) and fails on
+// empty 1.4 T in under an hour. The governors of 2026-12-09 refuse those,
+// but no filter reaches a call from another canister, which the governor
+// still pays to answer, so this watch is how a drain is seen: it keeps the
+// balances it read (--history, kept between runs in the Actions cache) and
+// fails on
 //
 //   LOW     a balance under its floor (CYCLES_FLOOR, 500 G by default);
 //   DRAIN   a fall since the last reading faster than the hourly limit

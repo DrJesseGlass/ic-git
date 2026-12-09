@@ -185,10 +185,12 @@ need to look.
 5. Activity feeds. Done: `/feed/<repo>` and `/feed` (section 6).
 6. The governor: build, rehearse locally, record, then the mainnet handover.
    Done: a governor has controlled ic-git alone since 2026-10-14, first
-   `7kkwl-baaaa-aaaab-ag6rq-cai` and since 2026-11-29
-   `egbya-oiaaa-aaaab-ahgaq-cai`, which has an ingress filter
-   (VERIFIED.md, "The governor handover"); the core judges ic-git by the
-   one it pins (section 4).
+   `7kkwl-baaaa-aaaab-ag6rq-cai`, from 2026-11-29
+   `egbya-oiaaa-aaaab-ahgaq-cai`, which has an ingress filter, and since
+   2026-12-09 `kdnwp-tqaaa-aaaab-ahhaa-cai`, which also refuses reads
+   sent as updates and holds each sender to a day's allowance
+   (VERIFIED.md, "The governor handover -- 2026-12-09"); the core judges
+   ic-git by the one it pins (section 4).
 7. Push notifications (Dmail), once confirmed.
 
 ## Open questions

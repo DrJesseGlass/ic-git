@@ -26,3 +26,12 @@
   boundary node can use to pass one canister's certified state (module
   hash, controllers) off as another's (audit 2026-12-05, H1). This
   version refuses any tree not in the spec's shape.
+
+1.1.0 227fb082af154813b279b6fb24f9bec9987f70427c834b5a4001094a6a17e1ad 8fb4c84407fd30642cead2738ea58c25c9fbfa016ab2aaa424461eda76357dac
+  The governors of 2026-12-09 pinned: kdnwp-tqaaa-aaaab-ahhaa-cai for
+  ic-git (DEFAULTS.governor) and b53er-iyaaa-aaaab-ahg7q-cai for the git
+  canister (DEFAULTS.gitGovernor), both running a5e48260...367c (ic-git
+  v0.3.26), in place of egbya and eba6u (b404b94e...8a7d), which handed
+  their canisters over that day. A canister under the old two is judged
+  ungoverned now (warned, never blocked), as a copy of 1.0.0 judges
+  both canisters since the handover. Nothing else changed.
