@@ -635,8 +635,12 @@ const keys = { site: repo + SITE_SUFFIX, deploy: repo };
 // deploy-only one.
 const asked = opts.host || opts.canister;
 // The repo and each path segment encoded, as the core encodes the repo: a
-// `#`, `?` or `%` in a name is part of it, not of the request.
-const siteUrl = `${gatewayOf(asked)}/site/${encodeURIComponent(repo)}/${path.split("/").map(encodeURIComponent).join("/")}`;
+// `#`, `?` or `%` in a name is part of it, not of the request. The path is
+// relative to the site's root, so a leading `/` is dropped: `/` names the
+// root itself, `/site/<repo>/`, the one URL a site whose root is a single
+// file has (the canister answers an empty component with a miss).
+const sitePath = path.replace(/^\/+/, "");
+const siteUrl = `${gatewayOf(asked)}/site/${encodeURIComponent(repo)}/${sitePath.split("/").map(encodeURIComponent).join("/")}`;
 const [siteRet, deployRet, servedRes] = await Promise.all([
   rpc("eth_call", [{ to: opts.registry, data: encodeGet(keys.site) }, "latest"]),
   rpc("eth_call", [{ to: opts.registry, data: encodeGet(keys.deploy) }, "latest"]),
