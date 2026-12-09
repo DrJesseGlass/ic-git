@@ -569,14 +569,14 @@ dependencies = [
 
 [[package]]
 name = "governor_canister"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "candid",
  "hex",
  "ic-cdk",
- "ic-multisig",
+ "ic-dev-kit-rs",
+ "ic-governor",
  "serde",
- "sha2",
 ]
 
 [[package]]
@@ -851,6 +851,18 @@ dependencies = [
  "ic-stable-structures",
  "serde",
  "sha1-checked",
+]
+
+[[package]]
+name = "ic-governor"
+version = "0.2.0"
+dependencies = [
+ "candid",
+ "hex",
+ "ic-dev-kit-rs",
+ "ic-multisig",
+ "serde",
+ "sha2",
 ]
 
 [[package]]

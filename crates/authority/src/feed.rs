@@ -32,6 +32,10 @@ pub const GOVERNOR_POLL_SECS: u64 = 300;
 /// The most governor log pages one poll reads.
 #[cfg_attr(test, allow(dead_code))]
 const GOVERNOR_LOG_PAGES: usize = 10;
+/// Pages of open proposals one poll reads at most. A governor holds a
+/// bounded number open (ic-governor's MAX_OPEN, 32), a megabyte to a page.
+#[cfg_attr(test, allow(dead_code))]
+const GOVERNOR_PROPOSAL_PAGES: usize = 8;
 
 // --- events ---------------------------------------------------------------
 
@@ -385,6 +389,13 @@ struct GovProposal {
     last_error: Option<String>,
 }
 
+#[cfg_attr(test, allow(dead_code))]
+#[derive(CandidType, Deserialize, Clone, Debug)]
+struct GovProposalPage {
+    proposals: Vec<GovProposal>,
+    next: Option<u64>,
+}
+
 #[derive(CandidType, Deserialize, Clone, Debug)]
 struct GovLogEntry {
     id: u64,
@@ -569,6 +580,40 @@ pub async fn poll_governor() -> Result<u64, String> {
     Err("no governor in tests".to_string())
 }
 
+/// Every open proposal of the governor, read by the page: together they
+/// can weigh more than one reply carries. A governor from before the
+/// pages (ic-governor 0.1) has only `proposals`, which is asked where the
+/// first page is refused. An answer that is not all of them is an error:
+/// `reconcile` takes a proposal it is not shown for a closed one.
+#[cfg(not(any(test, feature = "testing")))]
+async fn open_proposals(gov: Principal) -> Result<Vec<GovProposal>, String> {
+    use ic_cdk::call::Call;
+    let mut open = Vec::new();
+    let mut from = 0u64;
+    for n in 0..GOVERNOR_PROPOSAL_PAGES {
+        let reply = match Call::bounded_wait(gov, "proposals_page").with_args(&(from, 100u32)).await {
+            Ok(r) => r,
+            Err(_) if n == 0 => {
+                return Call::bounded_wait(gov, "proposals")
+                    .await
+                    .map_err(|e| format!("governor proposals: {e}"))?
+                    .candid::<Vec<GovProposal>>()
+                    .map_err(|e| format!("governor proposals undecodable: {e}"));
+            }
+            Err(e) => return Err(format!("governor proposals_page: {e}")),
+        };
+        let page = reply.candid::<GovProposalPage>().map_err(|e| format!("governor proposals_page undecodable: {e}"))?;
+        let empty = page.proposals.is_empty();
+        open.extend(page.proposals);
+        match page.next {
+            Some(next) if !empty && next > from => from = next,
+            Some(_) => return Err("governor proposals_page: a page that leads nowhere".to_string()),
+            None => return Ok(open),
+        }
+    }
+    Err(format!("governor proposals_page: more than {GOVERNOR_PROPOSAL_PAGES} pages"))
+}
+
 /// Ask the governor what changed and report it. Returns how many events
 /// that added. One poll at a time: a second one while the first awaits
 /// would report the same changes twice. A poll whose governor was changed
@@ -581,11 +626,7 @@ pub async fn poll_governor() -> Result<u64, String> {
         return Err("a poll is already running".to_string());
     }
     let result = async {
-        let open = Call::bounded_wait(gov, "proposals")
-            .await
-            .map_err(|e| format!("governor proposals: {e}"))?
-            .candid::<Vec<GovProposal>>()
-            .map_err(|e| format!("governor proposals undecodable: {e}"))?;
+        let open = open_proposals(gov).await?;
         let mut pages = Vec::new();
         let start = mirror();
         let mut from = start.cursor;

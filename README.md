@@ -264,6 +264,8 @@ C=umobs-yiaaa-aaaab-agyrq-cai
 G=34koz-jyaaa-aaaab-ahejq-cai
 # after icrc2_approve on the cycles ledger
 dfx canister --network https://icp-api.io call $C deposit_from_cycles_ledger '(2_000_000_000_000)'
+# a deposit whose outcome was unknown is settled by finish_cycles_deposit with its id
+dfx canister --network https://icp-api.io call $C pending_cycles_deposits
 # 0.5 ICP, after icrc2_approve on the ICP ledger for it plus 0.0001 ICP
 dfx canister --network https://icp-api.io call $C deposit_from_icp '(50_000_000)'
 # a deposit whose conversion did not finish is completed by finish_icp_deposit with its id
