@@ -50,6 +50,40 @@ type PushTokenInfo = record {
   expires_ns : nat64;
   key : opt text;
 };
+// Pull requests (docs/TENANCY.md, "Pull requests"): a stored request to
+// merge the branch `head` into the branch `base` of the same repo. A
+// writer merges and pushes; that push marks the request Merged.
+type PullState = variant {
+  Open;
+  // The base's tip at the push that showed the merge, and the head's tip
+  // it holds.
+  Merged : record { commit : text; head : text; at_ns : nat64 };
+  Closed : record { by : principal; head : text; at_ns : nat64 };
+};
+type Pull = record {
+  id : nat64;
+  head : text;
+  base : text;
+  title : text;
+  description : text;
+  author : principal;
+  opened_ns : nat64;
+  head_at_open : text;
+  state : PullState;
+};
+// A request with where its branches are now. head_seen is the head's tip
+// as last seen (what an open request's ballots are on); head_in_base is
+// whether the base holds it already, null where not asked or not found
+// within the walk's bound.
+type PullView = record {
+  pull : Pull;
+  head_tip : opt text;
+  base_tip : opt text;
+  head_seen : text;
+  head_in_base : opt bool;
+};
+type PullPage = record { pulls : vec PullView; next : opt nat64; total : nat64 };
+type ResultPull = variant { Ok : nat64; Err : text };
 type SiteConfig = record { root : text; domains : vec text };
 
 // The move to the git canister (docs/CANISTER_SPLIT.md, step 13): every
@@ -216,6 +250,13 @@ service : (InitArg) -> {
   list_push_tokens : (text) -> (vec PushTokenInfo) query;
   revoke_push_token : (text) -> (bool);
   revoke_push_token_id : (text) -> (Result);
+
+  // pull requests: opened by writers of the repo, closed by them or by
+  // the author; newest first, the open ones or (false) the finished ones
+  open_pull : (text, text, text, text, text) -> (ResultPull);
+  close_pull : (text, nat64) -> (Result);
+  list_pulls : (text, bool, nat64, nat32) -> (PullPage) query;
+  get_pull : (text, nat64) -> (opt PullView) query;
 
   // admin allowlist (callable by controllers or authorized principals)
   authorize : (principal) -> (Result);

@@ -407,8 +407,10 @@ pub fn read_cycles(instructions: u64) -> u64 {
 /// Handle an authenticated receive-pack request, already parsed by
 /// `parse_request`, read and checked by `prepare`: store the pack's
 /// objects and apply the commands that passed, if their refs have not
-/// moved since (`still_applies`). Nothing here walks the repo: what this
-/// does is in proportion to what the push stores and the refs it names.
+/// moved since (`still_applies`). Nothing here walks the repo but the look
+/// for pull requests the push merged, which is bounded whatever the repo
+/// holds (`pulls::pushed`): what this does is in proportion to what the
+/// push stores and the refs it names.
 pub fn handle(repo: &str, request: Request, checked: Checked) -> Outcome {
     let mut report = Vec::new();
     let mut deploy_commit = None;
@@ -427,6 +429,8 @@ pub fn handle(repo: &str, request: Request, checked: Checked) -> Outcome {
     // was built here and carried across only to be refused as awaiting
     // votes, on every push (an audit high).
     let gated = crate::site::gated(repo);
+    // The refs this push moved, for the repo's open pull requests.
+    let mut moved: Vec<String> = Vec::new();
 
     report.extend_from_slice(&pkt_line(b"unpack ok\n"));
     for (cmd, verdict) in commands.iter().zip(verdicts) {
@@ -445,6 +449,7 @@ pub fn handle(repo: &str, request: Request, checked: Checked) -> Outcome {
         });
         match applied {
             Ok(set) => {
+                moved.push(cmd.refname.clone());
                 // If this push moved the deploy branch and a deploy is
                 // configured, hand the tip back for the caller to build
                 // and install (first slice of m4), unless votes are
@@ -467,6 +472,7 @@ pub fn handle(repo: &str, request: Request, checked: Checked) -> Outcome {
         }
     }
     report.extend_from_slice(FLUSH_PKT);
+    crate::pulls::pushed(repo, &moved, crate::clock::now_ns());
     Outcome { report, deploy_commit }
 }
 

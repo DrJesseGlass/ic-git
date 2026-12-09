@@ -10,7 +10,7 @@ use ic_git_compiler::{compile, interp, lang};
 use ic_git_common::httpjson::git_response;
 use ic_git_common::{clock, httpjson, ingress, kv};
 // The git side (crates/git), likewise.
-use ic_git_git::{api, certify, jobs, mirror, outbox, pack, receive, signed_push, site, smart_http, store, to_authority, tokens, transfer};
+use ic_git_git::{api, certify, jobs, mirror, outbox, pack, pulls, receive, signed_push, site, smart_http, store, to_authority, tokens, transfer};
 use ic_git_git::mirror::Charged;
 // The authority (crates/authority), likewise.
 use ic_git_authority::{api_authority, apps, configs, deploy, evm, feed, fleet, for_git, gas, icp, ledger, mirrors, names, own_records, provenance, refill, sol, tenancy, to_git};
@@ -984,6 +984,43 @@ fn revoke_push_token_id(id: String) -> Result<(), String> {
     mirror::may_write(&repo, &caller(), operator())?;
     tokens::revoke_key(&key);
     Ok(())
+}
+
+/// Open a pull request: ask that the branch `head` be merged into the
+/// branch `base` of the same repo (pulls.rs; docs/TENANCY.md, "Pull
+/// requests"). Writers of the repo, or operators. Nothing is merged here:
+/// a writer merges and pushes, and that push marks the request merged.
+/// Returns the request's id in the repo.
+#[ic_cdk::update]
+fn open_pull(repo: String, head: String, base: String, title: String, description: String) -> Result<u64, String> {
+    mirror::may_write(&repo, &caller(), operator())?;
+    transfer::check_unfrozen()?;
+    pulls::open(&repo, caller(), &head, &base, &title, &description, clock::now_ns())
+}
+
+/// Close an open pull request without merging it: a writer of the repo,
+/// an operator, or the request's author.
+#[ic_cdk::update]
+fn close_pull(repo: String, id: u64) -> Result<(), String> {
+    if !pulls::is_author_of_open(&repo, id, &caller()) {
+        mirror::may_write(&repo, &caller(), operator())?;
+    }
+    transfer::check_unfrozen()?;
+    pulls::close(&repo, id, caller(), clock::now_ns())
+}
+
+/// A repo's pull requests, newest first from position `from`: the open
+/// ones, or (`open` false) the merged and closed ones it still keeps. At
+/// most `max`, and at most 50, a call.
+#[ic_cdk::query]
+fn list_pulls(repo: String, open: bool, from: u64, max: u32) -> pulls::PullPage {
+    pulls::list(&repo, open, from, max)
+}
+
+/// One pull request, with where its branches are now.
+#[ic_cdk::query]
+fn get_pull(repo: String, id: u64) -> Option<pulls::PullView> {
+    pulls::get(&repo, id)
 }
 
 #[ic_cdk::query]

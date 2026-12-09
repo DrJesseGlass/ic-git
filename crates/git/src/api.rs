@@ -8,6 +8,8 @@
 //!   GET /api/<repo>/blob/<rev>/<path>
 //!   GET /api/<repo>/diff/<rev>[?base=<rev>]     the files that changed
 //!   GET /api/<repo>/compare/<rev>[?base=<rev>]  where two histories part
+//!   GET /api/<repo>/pulls[?state=done][&from=<n>]  pull requests, newest first
+//!   GET /api/<repo>/pull/<id>                   one pull request
 //!
 //! The git side's half; the authority's routes (a repo's info, votes,
 //! proposals and deploys, accounts, pricing) are in api_authority.rs, which
@@ -46,10 +48,19 @@
 //! common ones it passes on its way; where that does not find where the
 //! two part, the answer is 422. The commits listed are the newest
 //! `MAX_COMMITS`: there is no asking for the ones after.
+//!
+//! `/pulls` is the repo's open pull requests (pulls.rs), or with
+//! `state=done` the merged and closed ones it keeps: a page of at most
+//! `pulls::LIST_PAGE` from position `from`, with `next` to ask for more.
+//! `/pull/<id>` is one, with its branches' tips now, so the page asks
+//! `/compare/<head_seen>?base=<base_tip>` for what it would merge, and
+//! `head_in_base`, whether the base holds the head already (null where
+//! the walk's bound did not answer). A principal is given as its text.
 
 use crate::diff;
 use crate::graph;
 use crate::object;
+use crate::pulls;
 use crate::site;
 use crate::store::{self, ObjectType, Oid};
 use crate::httpjson::{decode, error, json, ApiPath};
@@ -122,6 +133,51 @@ struct CompareInfo {
     /// The head's own commits, newest first.
     commits: Vec<CommitInfo>,
     truncated: bool,
+}
+
+#[derive(Serialize)]
+struct MergedInfo {
+    /// The base's tip at the push that showed the merge.
+    commit: String,
+    /// The head's tip it holds.
+    head: String,
+    at_ns: u64,
+}
+
+#[derive(Serialize)]
+struct ClosedInfo {
+    by: String,
+    at_ns: u64,
+}
+
+#[derive(Serialize)]
+struct PullInfo {
+    id: u64,
+    head: String,
+    base: String,
+    title: String,
+    description: String,
+    author: String,
+    opened_ns: u64,
+    head_at_open: String,
+    /// "open", "merged" or "closed".
+    state: &'static str,
+    merged: Option<MergedInfo>,
+    closed: Option<ClosedInfo>,
+    /// Null once the branch is deleted.
+    head_tip: Option<String>,
+    base_tip: Option<String>,
+    head_seen: String,
+    /// Null where not asked (a list, a finished request) or not found
+    /// within the walk's bound.
+    head_in_base: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct PullsInfo {
+    pulls: Vec<PullInfo>,
+    next: Option<u64>,
+    total: u64,
 }
 
 #[derive(Serialize)]
@@ -313,7 +369,54 @@ pub fn handle(req: &ApiPath, url: &str) -> HttpResponse {
                 Ok(json(200, &info, Some(&tip)))
             })
         }
+        ("pulls", None, None) => {
+            let open = match query.get("state").map(String::as_str) {
+                None | Some("open") => true,
+                Some("done") => false,
+                Some(_) => return error(400, "state is open or done"),
+            };
+            let from = match query.get("from").map(|f| f.parse::<u64>()) {
+                None => 0,
+                Some(Ok(from)) => from,
+                Some(Err(_)) => return error(400, "from is a position, a number"),
+            };
+            let page = pulls::list(&repo, open, from, pulls::LIST_PAGE as u32);
+            json(200, &PullsInfo { pulls: page.pulls.iter().map(pull_info).collect(), next: page.next, total: page.total }, None)
+        }
+        ("pull", Some(id), None) => match id.parse::<u64>().ok().and_then(|id| pulls::get(&repo, id)) {
+            Some(v) => json(200, &pull_info(&v), None),
+            None => error(404, "no such pull request"),
+        },
         _ => error(404, "not found"),
+    }
+}
+
+/// A pull request as the page reads it.
+fn pull_info(v: &pulls::PullView) -> PullInfo {
+    let p = &v.pull;
+    let (state, merged, closed) = match &p.state {
+        pulls::PullState::Open => ("open", None, None),
+        pulls::PullState::Merged { commit, head, at_ns } => {
+            ("merged", Some(MergedInfo { commit: commit.clone(), head: head.clone(), at_ns: *at_ns }), None)
+        }
+        pulls::PullState::Closed { by, at_ns, .. } => ("closed", None, Some(ClosedInfo { by: by.to_text(), at_ns: *at_ns })),
+    };
+    PullInfo {
+        id: p.id,
+        head: p.head.clone(),
+        base: p.base.clone(),
+        title: p.title.clone(),
+        description: p.description.clone(),
+        author: p.author.to_text(),
+        opened_ns: p.opened_ns,
+        head_at_open: p.head_at_open.clone(),
+        state,
+        merged,
+        closed,
+        head_tip: v.head_tip.clone(),
+        base_tip: v.base_tip.clone(),
+        head_seen: v.head_seen.clone(),
+        head_in_base: v.head_in_base,
     }
 }
 
@@ -536,6 +639,49 @@ mod tests {
             ("/api/api-diff/diff/HEAD?base=%zz", 400),
             ("/api/api-diff/diff/HEAD/extra", 404),
             ("/api/api-diff/diff", 404),
+        ] {
+            assert_eq!(get(url).status_code, status, "{url}");
+        }
+    }
+
+    #[test]
+    fn pull_requests_are_listed_and_read() {
+        let (c1, c2) = seed("api-pulls");
+        let side = store::commit_file_for_tests("api-pulls", "side.txt", b"side", Some(c1));
+        store::set_ref("api-pulls", "refs/heads/main", c2).unwrap();
+        store::set_ref("api-pulls", "refs/heads/feature/side", side).unwrap();
+        let who = candid::Principal::from_slice(&[7; 29]);
+        let id = pulls::open("api-pulls", who, "feature/side", "main", "Add <b>side</b>", "why\nand how", 5).unwrap();
+        let v = body_json(&get("/api/api-pulls/pulls"));
+        assert_eq!((v["total"].as_u64(), v["next"].is_null()), (Some(1), true));
+        let p = &v["pulls"][0];
+        assert_eq!((p["id"].as_u64(), p["state"].as_str()), (Some(id), Some("open")));
+        assert_eq!(p["title"], "Add <b>side</b>", "as stored: the page escapes it");
+        assert_eq!((p["head"].as_str(), p["base"].as_str()), (Some("feature/side"), Some("main")));
+        assert_eq!(p["author"], who.to_text());
+        assert_eq!(p["head_tip"], store::oid_hex(&side));
+        assert_eq!(p["base_tip"], store::oid_hex(&c2));
+        assert!(p["head_in_base"].is_null(), "a list walks nothing");
+        let one = body_json(&get(&format!("/api/api-pulls/pull/{id}")));
+        assert_eq!(one["head_in_base"], false);
+        assert_eq!(one["description"], "why\nand how");
+        // What it would merge is the compare the page already draws.
+        let cmp = body_json(&get(&format!("/api/api-pulls/compare/{}?base={}", one["head_seen"].as_str().unwrap(), one["base_tip"].as_str().unwrap())));
+        assert_eq!(cmp["ahead"], 1);
+        assert_eq!(body_json(&get("/api/api-pulls/pulls?state=done"))["total"], 0);
+        pulls::close("api-pulls", id, who, 9).unwrap();
+        let done = body_json(&get("/api/api-pulls/pulls?state=done"));
+        assert_eq!(done["pulls"][0]["state"], "closed");
+        assert_eq!(done["pulls"][0]["closed"]["by"], who.to_text());
+        assert_eq!(body_json(&get("/api/api-pulls/pulls?state=open"))["total"], 0);
+        for (url, status) in [
+            ("/api/api-pulls/pull/99", 404),
+            ("/api/api-pulls/pull/x", 404),
+            ("/api/api-pulls/pull", 404),
+            ("/api/api-pulls/pulls/1", 404),
+            ("/api/api-pulls/pulls?state=all", 400),
+            ("/api/api-pulls/pulls?from=x", 400),
+            ("/api/nope/pulls", 404),
         ] {
             assert_eq!(get(url).status_code, status, "{url}");
         }

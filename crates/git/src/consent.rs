@@ -45,6 +45,24 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
             crate::tokens::check_id(&id).map_err(|e| unavailable(m, e))?;
             Ok(format!("Revoke the push token with id {id}. Pushes with it will be refused."))
         })(),
+        "open_pull" => (|| {
+            let (repo, head, base, title, description): (String, String, String, String, String) = args(arg, m)?;
+            // Describe only what a page would show whole: the call
+            // refuses longer, and text with control characters in it.
+            if title.len() > crate::pulls::MAX_TITLE || description.len() > crate::pulls::MAX_DESCRIPTION {
+                return Err(unavailable(m, "the title or the description is longer than a pull request's".to_string()));
+            }
+            if [&repo, &head, &base, &title].iter().any(|t| t.chars().any(char::is_control)) {
+                return Err(unavailable(m, "a control character in the call's text".to_string()));
+            }
+            Ok(format!(
+                "Open a pull request in \"{repo}\" to merge the branch \"{head}\" into \"{base}\", titled \"{title}\", \
+                 with a description of {} bytes. It is public, and changes no branch: a writer merges and pushes.",
+                description.len()
+            ))
+        })(),
+        "close_pull" => args::<(String, u64)>(arg, m)
+            .map(|(repo, id)| format!("Close pull request {id} in \"{repo}\" without merging it. It cannot be opened again; a new one can be.")),
         _ => return None,
     })
 }
@@ -53,6 +71,25 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
 mod tests {
     use super::*;
     use candid::encode_args;
+
+    #[test]
+    fn a_pull_request_s_calls_say_what_they_do() {
+        let open = encode_args(("ic-vote", "feature/tally", "main", "Count the tally twice", "why")).unwrap();
+        let text = describe("open_pull", &open).unwrap().unwrap();
+        for part in ["\"ic-vote\"", "\"feature/tally\"", "into \"main\"", "Count the tally twice", "3 bytes", "changes no branch"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let text = describe("close_pull", &encode_args(("ic-vote", 7u64)).unwrap()).unwrap().unwrap();
+        assert!(text.contains("pull request 7") && text.contains("\"ic-vote\""), "{text}");
+        // Not described: text the call would refuse, or bytes that are
+        // not the call's.
+        let long = encode_args(("r", "h", "b", "t".repeat(crate::pulls::MAX_TITLE + 1), "")).unwrap();
+        assert!(describe("open_pull", &long).unwrap().is_err());
+        let odd = encode_args(("r", "h", "b", "a\nb", "")).unwrap();
+        assert!(describe("open_pull", &odd).unwrap().is_err());
+        assert!(describe("open_pull", &encode_args(("r",)).unwrap()).unwrap().is_err());
+        assert!(describe("close_pull", &encode_args(("r", "x")).unwrap()).unwrap().is_err());
+    }
 
     #[test]
     fn every_token_method_has_a_message_with_its_arguments_in_it() {

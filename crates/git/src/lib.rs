@@ -24,6 +24,7 @@ pub mod object;
 pub mod outbox;
 pub mod pack;
 pub mod peer;
+pub mod pulls;
 pub mod receive;
 pub mod signed_push;
 pub mod site;
