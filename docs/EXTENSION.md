@@ -682,19 +682,19 @@ keyed by host and repo, and the git canister's governor pinned beside
 ic-git's (step 15); both packages ask for the git canister's host
 permission, which an update does not grant in Firefox until the user
 accepts it ("The git canister's host, on an update").
-0.4.0 carries the core as package 1.1.0 (core/RELEASES) and what the
-packages gained since 0.3.0: a site's page blocked at every host but the
-checked one (#160), and always HTML, OK only once written (#203); no
-site in a frame (#206); the console at `ic-git.com`, its first pinned
-domain (#208); the certified reader taking a hash tree only in the
-spec's shape (#231) and no script on either host but a checked page's
-(#240), both audit highs of 2026-12-05; every site page on the shared
-host sandboxed (#249); and the governors of 2026-12-09 pinned (kdnwp for
-ic-git, b53er for the git canister), where 0.3.0 still pins the first
-two and, since the handover of 2026-11-29, judges both canisters
-"ungoverned". It asks for three permissions more: the `ic-git.com` host
-and `browsingData` in both, and `declarativeNetRequest` in Firefox
-(docs/STORE.md).
+0.4.0, published on 2026-12-09, carries the core as package 1.1.0
+(core/RELEASES) and what the packages gained since 0.3.0: a site's page
+blocked at every host but the checked one (#160), and always HTML, OK
+only once written (#203); no site in a frame (#206); the console at
+`ic-git.com`, its first pinned domain (#208); the certified reader
+taking a hash tree only in the spec's shape (#231) and no script on
+either host but a checked page's (#240), both audit highs of 2026-12-05;
+every site page on the shared host sandboxed (#249); and the governors
+of 2026-12-09 pinned (kdnwp for ic-git, b53er for the git canister),
+where 0.3.0 still pins the first two and, since the handover of
+2026-11-29, judges both canisters "ungoverned". It asks for three
+permissions more: the `ic-git.com` host and `browsingData` in both, and
+`declarativeNetRequest` in Firefox (docs/STORE.md).
 
 | Date | Package | Version | Commit | sha256 of SHA256SUMS | Registry tx | Chrome store id |
 |---|---|---|---|---|---|---|
@@ -708,6 +708,8 @@ and `browsingData` in both, and `declarativeNetRequest` in Firefox
 | 2026-10-15 | Firefox (`ic-git-extension-firefox`) | 0.2.1 | `51616b86a89743ce6e1e8303e2f44c99e1752f78` | `f97b5b07b5277f8d384c65c184c9e0c9f8a9701c0237f2016fe9749003a436ea` | [`0x787a49d5...f47c`](https://sepolia.etherscan.io/tx/0x787a49d554e74f0109f5e47b2f37ac2f9f14bcccc31fcc3a65df4d5791d6f47c) (Sepolia 11917693) | n/a |
 | 2026-11-16 | Chrome (`ic-git-extension`) | 0.3.0 | `64a6c75730a9586598d18a171e7f9146faf19f0f` | `46039e8185bf0c4f4f0e5985527edfc548790cdf63340b8aad40e0406545bd88` | [`0x548a16cc...5aa1`](https://sepolia.etherscan.io/tx/0x548a16cc29fb3fc60756cff94bfd4eb031a2dc15dbfd22059c1c2e5863045aa1) (Sepolia 12147959) | `fdcegfanhmpdnbcalfjdlboebhknkhco` |
 | 2026-11-16 | Firefox (`ic-git-extension-firefox`) | 0.3.0 | `64a6c75730a9586598d18a171e7f9146faf19f0f` | `fd84d305d45e434acb6c9babb829f75c5ea0e1d25665501ec58516ba0c6a9d7d` | [`0x61ffae38...1a0e`](https://sepolia.etherscan.io/tx/0x61ffae38f014fc79dc5009cf68cf04729a2c4c06d538ad5ddf3a01c0aeb31a0e) (Sepolia 12147966) | n/a |
+| 2026-12-09 | Chrome (`ic-git-extension`) | 0.4.0 | `8145691fd23c4adf63ecfae51dee3fb1025c0134` | `8b471aa240ca8f1ae193ad99121f38463e1131ee837080115b9c5b600ee804f8` | [`0x27f82536...b48f`](https://sepolia.etherscan.io/tx/0x27f8253652eb80cc17d940d06b9864569c9782bb8fe1f901a33a26f02da3b48f) (Sepolia 12304456) | `fdcegfanhmpdnbcalfjdlboebhknkhco` |
+| 2026-12-09 | Firefox (`ic-git-extension-firefox`) | 0.4.0 | `8145691fd23c4adf63ecfae51dee3fb1025c0134` | `0fe053a3feb096b7f17798b3bab4977ab067438e020781416d880711b8ad9ed1` | [`0x027a0788...6772`](https://sepolia.etherscan.io/tx/0x027a07884dc0966cb901792cd594bfe5c0a9441fa3e7a88f4a3bb02217fd6772) (Sepolia 12304462) | n/a |
 
 ## Next
 

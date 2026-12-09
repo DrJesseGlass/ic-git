@@ -12,6 +12,8 @@
 // Cases:
 //   - honest: VERIFIED; git is given the record's commit, with no
 //     credential helper and no prompt;
+//   - the path "/": the site's root, read at /site/<repo>/, not at
+//     /site/<repo>//, which the canister answers with a miss: VERIFIED;
 //   - the served X-Ic-Git-Commit an option (`--output=<file>`, which makes
 //     `git show` write a file): check A fails, git is never given it, and
 //     no file is written;
@@ -69,7 +71,9 @@ git(sha256repo, 'tag', C);
 
 // The preload: fetch answered from the case in VERIFY_CASE. An eth_call for
 // the "#site" key (its ABI data holds "#site" as hex) gets the case's
-// record, or its RPC error; any other key no record.
+// record, or its RPC error; any other key no record. A URL with an empty
+// path component is a miss, as the canister answers it (site.rs, served:
+// one URL, one answer).
 writeFileSync(join(dir, 'net.mjs'), `
 const c = JSON.parse(process.env.VERIFY_CASE);
 globalThis.fetch = async (url, init) => {
@@ -79,6 +83,7 @@ globalThis.fetch = async (url, init) => {
     const answer = !site ? { result: '0x' + '0'.repeat(192) } : c.rpcError ? { error: c.rpcError } : { result: c.record };
     return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, ...answer }));
   }
+  if (new URL(url).pathname.includes('//')) return new Response('not in the bundle', { status: 404 });
   return new Response(Buffer.from(c.body, 'latin1'), { status: 200, headers: c.headers });
 };
 `);
@@ -104,12 +109,13 @@ chmodSync(join(bin, 'git'), 0o755);
 
 let n = 0;
 // Runs verify.mjs on one case: { record, body, headers, from, say,
-// rpcError }. Returns { status, out, calls }: its exit status, what it
-// printed, and each call git got.
-function run(c) {
+// rpcError }, for the site's path (index.html unless given). Returns
+// { status, out, calls }: its exit status, what it printed, and each call
+// git got.
+function run(c, path = 'index.html') {
   const log = join(dir, `git-${++n}.log`);
   writeFileSync(log, '');
-  const r = spawnSync(process.execPath, ['--import', pathToFileURL(join(dir, 'net.mjs')).href, VERIFY, 'ic-git', 'index.html'], {
+  const r = spawnSync(process.execPath, ['--import', pathToFileURL(join(dir, 'net.mjs')).href, VERIFY, 'ic-git', path], {
     env: { ...process.env, PATH: bin + ':' + process.env.PATH, REAL_GIT, VERIFY_CASE: JSON.stringify(c), GIT_LOG: log, GIT_FROM: c.from || sha1, GIT_SAY: c.say || '' },
     encoding: 'utf8',
   });
@@ -139,6 +145,12 @@ try {
       assert.equal(c.prompt, '0', 'a call that may prompt: ' + JSON.stringify(c));
     }
     assert.ok(used.some(c => c.args.some(a => a.startsWith(C))), 'git never given ' + C);
+  });
+
+  check('the path "/": the site\'s root, read at /site/<repo>/ (a site whose root is one file has no other URL)', () => {
+    const r = run(honest, '/');
+    assert.equal(r.status, 0, r.out);
+    assert.match(r.out, /\nVERIFIED\n/, r.out);
   });
   check('a served commit that is an option: check A fails, git is never given it, no file written', () => {
     const target = join(dir, 'planted.pth');
