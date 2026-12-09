@@ -275,7 +275,7 @@ if [ "$SPLIT" = 1 ]; then
   expect "  ...so a repo cannot be created yet" "$(call "$OP" authority create_repo '("too-early")')" 'not named yet|not delivered'
   (cd "$WORK" && dfx canister create gitgov --identity "$OP" --no-wallet --with-cycles 20000000000000 >/dev/null 2>&1)
   (cd "$WORK" && dfx canister install gitgov --identity "$OP" --wasm "$GOV_WASM" \
-    --argument "(record { target = principal \"$G\"; approvers = vec { principal \"$OPP\" }; threshold = 1 : nat32 })" >/dev/null 2>&1)
+    --argument "(record { target = principal \"$G\"; approvers = vec { principal \"$OPP\" }; threshold = 1 : nat32; after_upgrade = opt \"registry_publish_canister\" })" >/dev/null 2>&1)
   GITGOV=$(cd "$WORK" && dfx canister id gitgov)
   (cd "$WORK" && dfx canister update-settings gitgov --remove-controller "$OPP" --yes --identity "$OP" >/dev/null 2>&1)
   (cd "$WORK" && dfx canister update-settings git --set-controller "$GITGOV" --yes --identity "$OP" >/dev/null 2>&1)
@@ -1389,7 +1389,7 @@ if [ "$SPLIT" = 1 ]; then
   PG=$(cd "$WORK" && dfx canister id pending-git)
   (cd "$WORK" && dfx canister create pending-gov --identity "$OP" --no-wallet --with-cycles 5000000000000 >/dev/null 2>&1)
   (cd "$WORK" && dfx canister install pending-gov --identity "$OP" --wasm "$GOV_WASM" \
-    --argument "(record { target = principal \"$PG\"; approvers = vec { principal \"$OPP\" }; threshold = 1 : nat32 })" >/dev/null 2>&1)
+    --argument "(record { target = principal \"$PG\"; approvers = vec { principal \"$OPP\" }; threshold = 1 : nat32; after_upgrade = opt \"registry_publish_canister\" })" >/dev/null 2>&1)
   PGOV=$(cd "$WORK" && dfx canister id pending-gov)
   (cd "$WORK" && dfx canister update-settings pending-gov --remove-controller "$OPP" --yes --identity "$OP" >/dev/null 2>&1)
   (cd "$WORK" && dfx canister update-settings pending-git --set-controller "$PGOV" --yes --identity "$OP" >/dev/null 2>&1)
@@ -1494,7 +1494,7 @@ R=$(cd "$WORK" && dfx canister id ruled)
 call "$OP" ruled create_repo '("kept")' >/dev/null
 (cd "$WORK" && dfx canister create governor --identity "$OP" --no-wallet --with-cycles 20000000000000 >/dev/null 2>&1)
 (cd "$WORK" && dfx canister install governor --identity "$OP" --wasm "$GOV_WASM" \
-  --argument "(record { target = principal \"$R\"; approvers = vec { principal \"$OPP\" }; threshold = 1 : nat32 })" >/dev/null 2>&1)
+  --argument "(record { target = principal \"$R\"; approvers = vec { principal \"$OPP\" }; threshold = 1 : nat32; after_upgrade = opt \"registry_publish_canister\" })" >/dev/null 2>&1)
 GOV=$(cd "$WORK" && dfx canister id governor)
 GOVN=governor
 expect "governor installed, 1 of 1" "$(flat "$(gov "$OP" info --query)")" "threshold = 1 : nat32.*target = principal \"$R\""
@@ -1516,14 +1516,21 @@ expect "only a controller may publish the target's record" "$(call "$OP" ruled r
 
 expect "a non-approver cannot propose" "$(gov "$TEN" propose "$(upgrade_to "$GZ_SHA")")" 'only an approver'
 # What the governor refuses before it pays for the message (its ingress
-# filter, State::takes): nobody tends its cycles.
-expect "a read sent as an update is taken from anyone" "$(flat "$(gov anonymous info --update)")" 'threshold = 1 : nat32'
-expect "  ...with a read's argument and no more" "$(gov anonymous info --type raw "$(printf '00%.0s' $(seq 100))" --update)" 'info: the argument is 100 bytes, and a call of it carries at most 64'
+# filter, ic-governor's Ingress): nobody tends its cycles. A read is a
+# query and no one's as an update, a change's argument is one its method
+# can read, of the size the method needs.
+expect "a read sent as an update is refused, from anyone" "$(gov anonymous info --update)" 'is not an operator'
+expect "  ...an approver too" "$(gov "$OP" cycle_balance --update)" 'is not an operator'
 expect "a withdrawal weighs a withdrawal's argument" "$(gov "$OP" withdraw --type raw "$(printf '00%.0s' $(seq 100))")" 'withdraw: the argument is 100 bytes, and a call of it carries at most 64'
+expect "bytes a method cannot read are not taken, from an approver either" "$(gov "$OP" stage --type raw "$(printf '00%.0s' $(seq 40))")" "stage: the argument is not this call's"
+expect "a chunk over the chunk size is not taken" "$(head -c 1200000 /dev/zero | od -An -v -tx1 | tr -d ' \n' >"$WORK/big.hex"; gov "$OP" stage --type raw --argument-file "$WORK/big.hex")" 'stage: the argument is 1200000 bytes, and a call of it carries at most'
 expect "a method the governor has not is refused" "$(cd "$WORK" && dfx canister call governor no_such_call --identity "$OP" 2>&1)" 'no such call|has no .*method'
 expect "it says what it holds, to anyone" "$(gov anonymous cycle_balance --query)" '^\([0-9_]+ : nat64\)'
 U1=$(gov "$OP" propose "$(upgrade_to "$GZ_SHA")" | id_of)
 expect "an upgrade is proposed" "$U1" '^[0-9]+$'
+expect "an approver reviews it by an update, for a certified answer" "$(flat "$(gov "$OP" review "($U1 : nat64)")")" "Ok = record.*id = $U1 : nat64"
+expect "  ...and no one else does" "$(gov "$TEN" review "($U1 : nat64)")" 'only an approver'
+expect "the governor says what it calls after an upgrade" "$(flat "$(gov "$OP" info --query)")" 'after_upgrade = opt "registry_publish_canister"'
 expect "no approval before the module is staged" "$(gov "$OP" vote "($U1 : nat64, variant { Approve }, null)")" 'stage the whole module'
 expect "a non-approver cannot stage" "$(gov "$TEN" stage "($U1 : nat64, 0 : nat64, blob \"\\00\")")" 'only an approver'
 expect "a chunk at the wrong offset is refused" "$(gov "$OP" stage "($U1 : nat64, 7 : nat64, blob \"\\00\")")" 'expected offset 0'
@@ -1567,6 +1574,7 @@ expect "an objection needs a reason" "$(gov "$V2" vote "($U2 : nat64, variant { 
 expect "an objection with a reason is counted" "$(flat "$(gov "$V2" vote "($U2 : nat64, variant { Object }, opt \"rebuild did not match yet\")")")" 'objections = 1'
 expect "  ...and a second approval does not outweigh it (2 - 1 < 2)" "$(flat "$(gov "$V1" vote "($U2 : nat64, variant { Approve }, null)")")" 'reached = false'
 expect "  ...the proposal lists the objection's reason" "$(gov "$OP" proposals --query)" 'rebuild did not match yet'
+expect "  ...and so does a page of the open proposals" "$(flat "$(gov "$OP" proposals_page '(0 : nat64, 10 : nat32)' --query)")" 'next = null;.*rebuild did not match yet'
 # A poll now, while the objection stands: a ballot replaced before the
 # next poll is never seen, since the governor keeps only the latest.
 expect "a poll reports the governor's history so far" "$(call "$OP" ruled feed_poll_governor)" 'Ok = [0-9_]+ : nat64'
@@ -1705,7 +1713,7 @@ expect "  ...and both digests agree" "$D" "sha256 = opt \"${COPY_SHA:-none}\""
 # setter names only a git canister a governor alone controls.
 (cd "$WORK" && dfx canister create copygov --identity "$OP" --no-wallet --with-cycles 20000000000000 >/dev/null 2>&1)
 (cd "$WORK" && dfx canister install copygov --identity "$OP" --wasm "$GOV_WASM" \
-  --argument "(record { target = principal \"$C\"; approvers = vec { principal \"$OPP\" }; threshold = 1 : nat32 })" >/dev/null 2>&1)
+  --argument "(record { target = principal \"$C\"; approvers = vec { principal \"$OPP\" }; threshold = 1 : nat32; after_upgrade = opt \"registry_publish_canister\" })" >/dev/null 2>&1)
 COPYGOV=$(cd "$WORK" && dfx canister id copygov)
 (cd "$WORK" && dfx canister update-settings copygov --remove-controller "$OPP" --yes --identity "$OP" >/dev/null 2>&1)
 (cd "$WORK" && dfx canister update-settings copy --set-controller "$COPYGOV" --yes --identity "$OP" >/dev/null 2>&1)
