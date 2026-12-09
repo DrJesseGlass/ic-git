@@ -57,6 +57,11 @@ approved canisters.
 > first time the page calls it). The extension says which canister and
 > why.
 >
+> It covers ic-git.com, the ic-git console's own domain, the same way:
+> the page there must be the recorded one, checked where the git
+> canister serves it, so whoever controls the domain's DNS cannot serve
+> another page in its place.
+>
 > It reads public records only: the page itself, the ic-git canister's
 > public queries, and the registry through two public Ethereum RPC
 > endpoints that must agree. To look a site's record up it has to name
@@ -92,10 +97,20 @@ match, and let a verified page call only the canisters judged for it.
   needs no second check.
 - `alarms`: to re-check verified sites every ten minutes, so a new record
   takes effect without waiting for a visit.
+- `browsingData` (new in 0.4.0): to remove the service workers, and their
+  caches, that a page at `ic-git.com` registered before the extension
+  covered it. A worker there would answer the page's requests itself,
+  where the extension's checks cannot see them. It removes nothing else,
+  at no other site: once at install and at each browser start, and again
+  if a page there is found controlled by a worker.
 - Host permissions `34koz-jyaaa-aaaab-ahejq-cai.raw.icp0.io` and
   `umobs-yiaaa-aaaab-agyrq-cai.raw.icp0.io`: the git canister whose pages
   are verified, and ic-git's own host, which redirects to it (0.3.0 added
   the first; docs/CANISTER_SPLIT.md).
+- Host permission `ic-git.com` (new in 0.4.0): the console's own domain,
+  whose page is held to the `ic-git` site's on-chain record, checked at
+  the git canister's host, and stopped or replaced by the recorded page
+  if the domain serves anything else.
 - Host permission `icp-api.io`: the Internet Computer's public query
   endpoint, to read the canister's git objects for the commit check, and
   the certified code hash and controllers of each canister a verified
@@ -111,6 +126,27 @@ name a canister that is not approved. It reads only the request's address
 (which canister), never its body, and acts only on requests made by
 ic-git pages. Chrome needs no new permission: its block rule is
 declarative and limited to requests from the ic-git canister's pages.
+
+**Permissions new in 0.4.0 (Firefox; also the note to reviewers):**
+
+- `declarativeNetRequest`: two static rules (`rules.json`). One blocks a
+  navigation to a site's page at any gateway host but the one the
+  extension checks, which no content script covers; the other asks for
+  the checked host over https when a page asks for it over http. Neither
+  needs a host permission, and neither reads anything.
+- `browsingData`: to remove the service workers registered at
+  `ic-git.com` before the extension covered it, at install, at each start,
+  and when a page there is found controlled by one; nothing else, at no
+  other site.
+- Host permission `ic-git.com`: the console's own domain, whose page is
+  held, checked against the `ic-git` site's on-chain record at the git
+  canister's host, and released only if it is the recorded page.
+
+Firefox holds an update that adds `browsingData` or `declarativeNetRequest`
+until the user accepts it, and grants a new host only when the user
+does: until then the console at `ic-git.com` loads unchecked, and every
+tab's badge says so (docs/EXTENSION.md, "The git canister's host, on an
+update").
 
 **Remote code (Chrome):** No. All code is in the package; the extension
 runs none it fetches.

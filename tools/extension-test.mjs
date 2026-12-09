@@ -291,8 +291,11 @@ const homeAware = async () => (await (await fetch(CONSOLE)).text()).includes("co
       deep === CONSOLE + '?x=1#/ic-git' && !s.overlay && /commits/.test(s.text), { href: deep, ...s });
     await b.go(VOTE, 20_000);
     s = await b.state();
-    report('ic-vote (stylesheet inlined in ic-vote #9) verifies and runs under its pinned policy, badge OK',
-      !s.overlay && /YELLOW/.test(s.text) && s.badge === 'OK', s);
+    // Since ic-vote #24 (2026-12-08) the ballot page lives at its own
+    // origin, vote.jesse.glass; at a gateway host its script only writes a
+    // link there. The link is the proof the page's script ran.
+    report('ic-vote verifies and its script runs under its pinned policy (the link to its own origin), badge OK',
+      !s.overlay && /The ballot page is at https:\/\/vote\.jesse\.glass\//.test(s.text) && s.badge === 'OK', s);
     // The backend check (docs/GOVERNANCE.md, section 4). Since 2026-10-14
     // every canister ic-vote's page may call is judged clean -- its poll
     // canister governed by ic-git, ic-git under its governor, the system

@@ -302,8 +302,11 @@ const tamper = (only) => (path, text, headers) => {
       deep === CONSOLE + '?x=1#/ic-git' && !s.overlay && /commits/.test(s.text), { href: deep, ...s });
     await b.go(VOTE, 20_000);
     s = await b.state();
-    report('ic-vote (stylesheet inlined in ic-vote #9) verifies and runs under its pinned policy',
-      !s.overlay && /YELLOW/.test(s.text) && s.loads === 1, s);
+    // Since ic-vote #24 (2026-12-08) the ballot page lives at its own
+    // origin, vote.jesse.glass; at a gateway host its script only writes a
+    // link there. The link is the proof the page's script ran.
+    report('ic-vote verifies and its script runs under its pinned policy (the link to its own origin)',
+      !s.overlay && /The ballot page is at https:\/\/vote\.jesse\.glass\//.test(s.text) && s.loads === 1, s);
     // The backend check (docs/GOVERNANCE.md, section 4): the page's calls
     // to judged canisters are released, the rest cancelled in the listener.
     const calls = {
