@@ -58,7 +58,7 @@ type PullState = variant {
   // The base's tip at the push that showed the merge, and the head's tip
   // it holds.
   Merged : record { commit : text; head : text; at_ns : nat64 };
-  Closed : record { by : principal; at_ns : nat64 };
+  Closed : record { by : principal; head : text; at_ns : nat64 };
 };
 type Pull = record {
   id : nat64;

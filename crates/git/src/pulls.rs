@@ -59,8 +59,9 @@ pub enum PullState {
     /// The base branch came to hold the head: `commit` is the base's tip
     /// at the push that showed it, `head` the head's tip it holds.
     Merged { commit: String, head: String, at_ns: u64 },
-    /// Closed by hand, unmerged as far as this side saw.
-    Closed { by: Principal, at_ns: u64 },
+    /// Closed by hand, unmerged as far as this side saw: `head` is the
+    /// head's tip as last seen when it was closed.
+    Closed { by: Principal, at_ns: u64, head: String },
 }
 
 /// A request as stored.
@@ -88,9 +89,10 @@ pub struct PullView {
     pub head_tip: Option<String>,
     /// The base branch's tip, or none once the branch is deleted.
     pub base_tip: Option<String>,
-    /// The head's tip as this side last saw it: `head_tip` while the
-    /// branch is there, and what it was before it went. What the ballots
-    /// of an open request are on.
+    /// The head's tip as this side last saw it. Of an open request:
+    /// `head_tip` while the branch is there, and what it was before it
+    /// went; what its ballots are on. Of a finished one: the tip it was
+    /// merged or closed at, whatever the branch has done since.
     pub head_seen: String,
     /// For an open request `get` reads: whether the base holds the head
     /// already (a merge no push has shown yet, or one past a push's
@@ -298,13 +300,16 @@ fn finish(repo: &str, ix: &mut Index, id: u64, state: PullState) {
 /// that `who` may write to the repo or is the request's author.
 pub fn close(repo: &str, id: u64, who: Principal, now: u64) -> Result<(), String> {
     let mut ix = index(repo);
-    if !ix.open.iter().any(|o| o.id == id) {
+    let Some(o) = ix.open.iter().find(|o| o.id == id) else {
         return Err(match stored(repo, id) {
             Some(_) => format!("pull request {id} is not open"),
             None => format!("no pull request {id} in {repo}"),
         });
-    }
-    finish(repo, &mut ix, id, PullState::Closed { by: who, at_ns: now });
+    };
+    // The index's entry goes with the request, and it alone holds the
+    // tip of a head that moved and was then deleted: the record keeps it.
+    let head = tip_of(repo, &o.head).map_or_else(|| o.tip.clone(), |t| store::oid_hex(&t));
+    finish(repo, &mut ix, id, PullState::Closed { by: who, at_ns: now, head });
     crate::kv::set_json(&index_key(repo), &ix);
     Ok(())
 }
@@ -360,7 +365,7 @@ fn view(repo: &str, pull: Pull, seen: Option<&OpenRef>, walk: Option<usize>) -> 
     let head_tip = tip_of(repo, &pull.head);
     let base_tip = tip_of(repo, &pull.base);
     let head_seen = match (&pull.state, head_tip, seen) {
-        (PullState::Merged { head, .. }, _, _) => head.clone(),
+        (PullState::Merged { head, .. } | PullState::Closed { head, .. }, _, _) => head.clone(),
         (_, Some(tip), _) => store::oid_hex(&tip),
         (_, None, Some(o)) => o.tip.clone(),
         (_, None, None) => pull.head_at_open.clone(),
@@ -579,6 +584,28 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_request_keeps_the_head_it_last_had() {
+        let repo = "pulls-close-head";
+        let (_, topic) = seed(repo);
+        let id = open(repo, alice(), "topic", "main", "t", "", 1).unwrap();
+        // The head moves, and is then deleted: the index holds its tip.
+        let later = commit(repo, "later", Some(topic));
+        store::set_ref(repo, "refs/heads/topic", later).unwrap();
+        pushed(repo, &moved(&["topic"]), 2);
+        store::delete_ref(repo, "refs/heads/topic");
+        pushed(repo, &moved(&["topic"]), 3);
+        assert_eq!(get(repo, id).unwrap().head_seen, store::oid_hex(&later));
+        close(repo, id, alice(), 4).unwrap();
+        let v = get(repo, id).unwrap();
+        assert_eq!(v.pull.state, PullState::Closed { by: alice(), at_ns: 4, head: store::oid_hex(&later) });
+        assert_eq!((v.head_tip, v.head_seen.as_str()), (None, store::oid_hex(&later).as_str()));
+        assert_eq!(list(repo, false, 0, 10).pulls[0].head_seen, store::oid_hex(&later));
+        // A branch of the same name made afterwards is not this request's.
+        store::set_ref(repo, "refs/heads/topic", topic).unwrap();
+        assert_eq!(get(repo, id).unwrap().head_seen, store::oid_hex(&later));
+    }
+
+    #[test]
     fn a_request_is_closed_once() {
         let repo = "pulls-close";
         seed(repo);
@@ -587,7 +614,8 @@ mod tests {
         assert!(!is_author_of_open(repo, id, &bob()));
         assert!(close(repo, 99, bob(), 2).unwrap_err().contains("no pull request 99"));
         close(repo, id, bob(), 2).unwrap();
-        assert_eq!(get(repo, id).unwrap().pull.state, PullState::Closed { by: bob(), at_ns: 2 });
+        let topic = store::get_ref(repo, "refs/heads/topic").unwrap();
+        assert_eq!(get(repo, id).unwrap().pull.state, PullState::Closed { by: bob(), at_ns: 2, head: store::oid_hex(&topic) });
         assert!(close(repo, id, bob(), 3).unwrap_err().contains("not open"));
         assert!(!is_author_of_open(repo, id, &alice()), "closed, it is no longer the author's to close");
         // Closed, the same pair can be opened again, under a new id.

@@ -399,7 +399,7 @@ fn pull_info(v: &pulls::PullView) -> PullInfo {
         pulls::PullState::Merged { commit, head, at_ns } => {
             ("merged", Some(MergedInfo { commit: commit.clone(), head: head.clone(), at_ns: *at_ns }), None)
         }
-        pulls::PullState::Closed { by, at_ns } => ("closed", None, Some(ClosedInfo { by: by.to_text(), at_ns: *at_ns })),
+        pulls::PullState::Closed { by, at_ns, .. } => ("closed", None, Some(ClosedInfo { by: by.to_text(), at_ns: *at_ns })),
     };
     PullInfo {
         id: p.id,

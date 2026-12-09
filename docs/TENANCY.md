@@ -831,7 +831,9 @@ closed by hand: `close_pull(repo, id)`, by a writer of the repo or by
 the request's author, who keeps that after losing the right to write.
 The git canister holds who may write to a repo and not which of them
 owns it, so closing is not the owner's alone. A closed or merged request
-is not opened again; a new one for the same branches can be.
+is not opened again; a new one for the same branches can be. Each keeps
+the head's tip it was merged or closed at, and a read gives that tip
+whatever the branch does afterwards.
 
 Its reviews are the ballots on the head's tip ("Votes", above):
 `cast_ballot(repo, commit, ...)` on the authority, by the repo's voters,
