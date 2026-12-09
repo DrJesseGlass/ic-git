@@ -5,16 +5,17 @@ Human-readable companion to `verified.json` (the machine-readable record that
 any row yourself: REPRODUCIBLE_BUILD.md. What a row does and does not prove:
 the "Residual assumptions" and "Trusting trust" sections of the same file.
 
-Canister: `umobs-yiaaa-aaaab-agyrq-cai`. Controller since 2026-11-29: the
-governor `egbya-oiaaa-aaaab-ahgaq-cai` alone, in place of
-`7kkwl-baaaa-aaaab-ag6rq-cai`, its governor from 2026-10-14 (below, "The
-governor handover" and "The governor"). Since the cut of 2026-11-16
+Canister: `umobs-yiaaa-aaaab-agyrq-cai`. Controller since 2026-12-09: the
+governor `kdnwp-tqaaa-aaaab-ahhaa-cai` alone, in place of
+`egbya-oiaaa-aaaab-ahgaq-cai`, its governor from 2026-11-29, and
+`7kkwl-baaaa-aaaab-ag6rq-cai` from 2026-10-14 (below, the two sections
+"The governor handover" and "The governor"). Since the cut of 2026-11-16
 (docs/CANISTER_SPLIT.md, step 16) it runs the authority build: the
 registry's publisher, the accounts, votes and deploys, and a redirect
 for the old site and remote URLs. The git canister
-`34koz-jyaaa-aaaab-ahejq-cai`, controlled since 2026-11-29 by its own
-governor `eba6u-dqaaa-aaaab-ahgaa-cai` alone (`3hps4-taaaa-aaaab-ahela-cai`
-from 2026-11-16), holds the objects and serves every site; it has its
+`34koz-jyaaa-aaaab-ahejq-cai`, controlled since 2026-12-09 by its own
+governor `b53er-iyaaa-aaaab-ahg7q-cai` alone (`eba6u-dqaaa-aaaab-ahgaa-cai`
+from 2026-11-29, `3hps4-taaaa-aaaab-ahela-cai` from 2026-11-16), holds the objects and serves every site; it has its
 own table and section below ("The git canister"), and `verified.json`
 records it under `git_canister`.
 
@@ -45,6 +46,116 @@ records it under `git_canister`.
 | 2026-12-04 | `6f27989` | `v0.3.22` | `29e78fc38878eb865478d8e0ed1087e4de54127aa02b9e9bd40166f19f298b84` (gz) | MATCH, 2026-12-04 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47396735419](https://github.com/DrJesseGlass/ic-git/actions/runs/47396735419), identical hash; installed by governor egbya's proposal 5 |
 | 2026-12-06 | `cabd3c9` | `v0.3.24` | `3ec25725afaee8808f94f7feaa79d6bd3195b528d22f935df499483e695c913e` (gz) | MATCH by the governor's log, recorded 2026-12-08 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47679407953](https://github.com/DrJesseGlass/ic-git/actions/runs/47679407953), identical hash; installed by governor egbya's proposal 6 |
 | 2026-12-08 | `0dda441` | `v0.3.25` | `d921a11ae972adc57febbec6a9abe2889bf82e8ae7ccc5ddba91729ab9a3c2af` (gz) | MATCH, 2026-12-08 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 48111716607](https://github.com/DrJesseGlass/ic-git/actions/runs/48111716607), identical hash; installed by governor egbya's proposal 7 |
+| 2026-12-09 | `aba98c7` | `v0.3.26` | `35b9fcfe8e0afe3e3ddb51e14ad850d8d2a974cdb1be1b3971b8d5c56955487c` (gz) | MATCH, 2026-12-09 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 48345165977](https://github.com/DrJesseGlass/ic-git/actions/runs/48345165977), identical hash; installed by governor egbya's proposal 8, and again by its successor kdnwp's proposal 1 |
+
+## The governor handover -- 2026-12-09
+
+Both canisters changed governors again, for three findings of the
+2026-12-05 review that no upgrade could reach, since a governor has no
+controllers. The governors of 2026-11-29 (`b404b94e...8a7d`) took a read
+sent as an update from anyone and paid some six million cycles for it,
+took an approver's change of any size any number of times, and let one
+approver keep every open slot. Their successors run v0.3.26's governor,
+ic-governor 0.2.0, `a5e48260...367c` (gz; raw `473aa33f...6e9f`), from
+the same container run as the release (CI
+[run 48345165977](https://github.com/DrJesseGlass/ic-git/actions/runs/48345165977),
+byte for byte), with the same approvers (the operator's key and the
+offline backup) at 1 of 2, and `after_upgrade` naming
+`registry_publish_canister`:
+
+| Canister | Governor until 2026-12-09 | Its handover | Governor since | Trial upgrade, record |
+|---|---|---|---|---|
+| git canister `34koz` | `eba6u-dqaaa-aaaab-ahgaa-cai` | proposal 5 | `b53er-iyaaa-aaaab-ahg7q-cai` | proposal 1, `becf16f2...dcce`; `ic-git#git` already held (tx `0x5bd21700...b489`, block 12303567), answered again |
+| ic-git `umobs` | `egbya-oiaaa-aaaab-ahgaq-cai` | proposal 9 | `kdnwp-tqaaa-aaaab-ahhaa-cai` | proposal 1, `35b9fcfe...487c`; `ic-git#canister` tx `0x8b678633...2058`, block 12303708 |
+
+Each went as on 2026-11-29 (docs/GOVERNOR.md, "The handover of
+2026-12-09"). The new governor was created with 2T cycles and
+installed, its certified module hash and `info` checked, then its only
+controller removed. The old governor's Handover made the operator's key
+the target's only controller, the key added the new governor beside
+itself, and the new governor's first proposal installed the module the
+target already ran. Then the key set the new governor as the only
+controller. For ic-git, `feed_set_governor` named `kdnwp`, and a poll
+read its first three events by `proposals_page`. The git canister went
+first. Each canister had taken v0.3.26 from its old governor before
+(below), so each trial installed a module already recorded on chain;
+for the git canister the authority answered the trial's record ask with
+the transaction that had recorded it, and sent nothing, as it does for
+a record it holds.
+
+Right after, `tools/check-module-hash.sh`, reading this record, found
+both canisters controlled by their new governors alone, each governor
+on `a5e48260...367c` with no controllers, holding 1,491.8 G (`kdnwp`)
+and 1,494.1 G (`b53er`); `tools/check-cycles.mjs` read all four
+balances through their queries. A `propose` from the anonymous
+principal traps in each new governor's `inspect_message` ("only an
+approver"), and so does `info` sent as an update ("is not an
+operator"), before the governor pays for either. The old two report
+`handed_over_to` the operator's key and take no change. The clients'
+pins (`DEFAULTS.governor`, `DEFAULTS.gitGovernor`, core 1.1.0) name the
+new governors from this commit, and the extensions and the loader carry
+them from their next releases. Until then a client judges both
+canisters ungoverned, with a warning, never blocked.
+`tools/vectors/read_state_governed.json` was captured again after the
+handover, so `tools/certified-test.mjs` checks the new pin against the
+certified state of umobs and `kdnwp`.
+
+## v0.3.26, both canisters -- 2026-12-09
+
+Both canisters from one tag, `aba98c7`, the merge of #257. The git
+canister takes its half of everything merged since v0.3.23, which it
+ran until today (v0.3.24 and v0.3.25 were the authority's alone): the
+domain rules shared with the authority, which takes a name only with
+its DNS proof (#228), and a domain that moves between sites in one call
+(#248); a commit with one reading, git's, or none (#239); a domain no
+site holds served nothing (#243); a site's tree walk bounded by what it
+opens (#237); a push that pays for the deploy job it hands over (#242);
+the outbox's half of no item wedging the authority's inbox (#241);
+every site page on the shared host sandboxed (#249), which waited until
+ic-vote's ballot page had a host of its own; nothing in the tree
+declared uncertified (#252), so the verifying gateway at `icp0.io`
+refuses `/api` and the git protocol, and the raw host, where every
+client reads them, serves them; the ingress filter from ic-dev-kit-rs
+(#253); and pull requests (#257): a stored request to merge one branch
+into another, opened by a writer and marked merged by the push that
+brings its head into its base, read at `/api/<repo>/pulls` and
+`/api/<repo>/pull/<id>`. The pages that show them, the repo browser's
+list and request view and the console's form, reach users with the
+next push of main to the canister's own ic-git repo and its
+`ic-git#site` record. The authority takes cycles-ledger deposits on the
+custody journal, as ICP deposits are, with a gas refusal at the
+fallback fee that says so (#255), and reads its governor's open
+proposals by page (#256). The governor's code from this tag is the
+successors' (above).
+
+The pinned container built `aba98c7` to `becf16f2...dcce` (gz; raw
+`d0f0225b...992c`) for the git canister, `35b9fcfe...487c` (gz; raw
+`35495630...100e`) for the authority and `a5e48260...367c` (gz; raw
+`473aa33f...6e9f`) for the governor; CI built the tag on a GitHub
+Actions x86_64 runner
+([run 48345165977](https://github.com/DrJesseGlass/ic-git/actions/runs/48345165977))
+and agreed byte for byte on every module. The combined build, the
+rollback artifact, built to `a50818ab...2e2d`. The e2e passed on the
+merge's tree (run on `0a7b355`, #257's head once main was merged into
+it, whose tree `a03a9ddd` is `aba98c7`'s), each the first run: combined
+537/0 with the upgrade from v0.3.23, the release the git canister ran;
+combined 537/0 with the upgrade from v0.3.25, the authority's; and
+split 422/0.
+
+The git canister went first. Git governor eba6u's proposal 4 (869.2 G
+cycles read before), one chunk, was executed by one approval; the
+authority, still on v0.3.25, published `ic-git#git` (commit `aba98c7`,
+this module hash) on its first try in Sepolia tx `0x5bd21700...b489`,
+block 12303567. Then governor egbya's proposal 8 (1,496.6 G read
+before), three chunks, one approval; the new code published
+`ic-git#canister` in tx `0x7c1c80ee...06e7`, block 12303578. Right
+after, a clone of ic-git from the raw host was fsck-clean (3,624
+objects), `/api/ic-git/pulls` answered, and the sites at ic-git.com,
+vote.jesse.glass and evm-test.jesse.glass were served. After the
+handover (above) `tools/check-module-hash.sh` found both module hashes
+on chain under the new governors, all four canisters above their
+floors (umobs 1,429.2 G, the git canister 853.0 G), and the gas float
+covered.
 
 ## v0.3.25, the authority -- 2026-12-08
 
@@ -725,6 +836,7 @@ sites are read from and keeps v0.3.8.
 | 2026-11-29 | `26ecced` | `v0.3.17` | `97851473ca6062fb088382d44b1d45f0e88f03db9ca49f88754675c2568000cb` (gz) | MATCH, 2026-11-29 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46302078459](https://github.com/DrJesseGlass/ic-git/actions/runs/46302078459), identical hash; installed by git governor proposal 8 |
 | 2026-11-30 | `e203942` | `v0.3.18` | `9b9b45a142876f89b49dbdc8d91b1efcf8394a0f128b87ae9632274918d9ca3f` (gz) | MATCH, 2026-11-30 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46483087564](https://github.com/DrJesseGlass/ic-git/actions/runs/46483087564), identical hash; installed by git governor eba6u's proposal 2 |
 | 2026-12-05 | `248cb37` | `v0.3.23` | `0527b27cfd754913f3a4762ec2fcc678687021458b659b22b6f3dfb93c77b810` (gz) | MATCH, 2026-12-05 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47413717413](https://github.com/DrJesseGlass/ic-git/actions/runs/47413717413), identical hash; installed by git governor eba6u's proposal 3 |
+| 2026-12-09 | `aba98c7` | `v0.3.26` | `becf16f2246a9c38884f59c557f23217b7b8521880543ae9b7b605da0e6ddcce` (gz) | MATCH, 2026-12-09 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 48345165977](https://github.com/DrJesseGlass/ic-git/actions/runs/48345165977), identical hash; installed by git governor eba6u's proposal 4, and again by its successor b53er's proposal 1 |
 
 The pinned container built `28288c9`, the merge of #135, to
 `d5b5bba7...49a7` (gz; raw `f25d202c...98fd`) for the git canister;

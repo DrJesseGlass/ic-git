@@ -26,7 +26,7 @@
 // fails until VERSION and core/RELEASES say so (`--release`).
 const Verifier = (() => {
   'use strict';
-  const VERSION = '1.0.0';
+  const VERSION = '1.1.0';
   const te = new TextEncoder(), td = new TextDecoder();
   // The IC's DER wrapping of a 96-byte BLS12-381 G2 public key: a fixed
   // 37-byte prefix, the algorithm identifier, then the key.
@@ -53,12 +53,12 @@ const Verifier = (() => {
     freshMs: 5 * 60_000,
     now: null, // Date.now() unless a test says otherwise
     // ic-git's governor (docs/GOVERNOR.md): its only controller since
-    // 2026-11-29 (7kkwl before it, from 2026-10-14), a canister with no
-    // controllers whose module is pinned here as recorded in
-    // verified.json. Pinned rather than "any canister nobody controls": an
+    // 2026-12-09 (egbya before it, from 2026-11-29, and 7kkwl from
+    // 2026-10-14), a canister with no controllers whose module is pinned
+    // here as recorded in verified.json. Pinned rather than "any canister nobody controls": an
     // immutable controller is only as good as the code it runs. A
     // successor governor (a Handover vote) needs a new pin.
-    governor: { id: 'egbya-oiaaa-aaaab-ahgaq-cai', module: 'b404b94e83ba24198e9e0ee6aeee078181017bff7d94c743dcdaa972f1568a7d' },
+    governor: { id: 'kdnwp-tqaaa-aaaab-ahhaa-cai', module: 'a5e48260dc55535a076ea805e0e78cc6a1a35ddb58706ffe99422bc4ff70367c' },
     // The git canister (docs/CANISTER_SPLIT.md): after the cut it serves
     // the sites and holds the objects, and `canister` above keeps the
     // rest -- the registry's publisher, the app canisters' controller,
@@ -68,10 +68,10 @@ const Verifier = (() => {
     git: '34koz-jyaaa-aaaab-ahejq-cai',
     // The git canister's governor, pinned as `governor` is: a second
     // instance of the same module, the git canister's only controller
-    // since 2026-11-29 (3hps4 before it, from split step 15, 2026-11-16),
-    // with no controllers of its own; recorded in verified.json under
-    // git_canister.governor.
-    gitGovernor: { id: 'eba6u-dqaaa-aaaab-ahgaa-cai', module: 'b404b94e83ba24198e9e0ee6aeee078181017bff7d94c743dcdaa972f1568a7d' },
+    // since 2026-12-09 (eba6u before it, from 2026-11-29, and 3hps4 from
+    // split step 15, 2026-11-16), with no controllers of its own;
+    // recorded in verified.json under git_canister.governor.
+    gitGovernor: { id: 'b53er-iyaaa-aaaab-ahg7q-cai', module: 'a5e48260dc55535a076ea805e0e78cc6a1a35ddb58706ffe99422bc4ff70367c' },
     // The domains a site is served at as a whole origin (docs/TENANCY.md,
     // "Custom domains"), each with the repo whose site the git canister
     // serves there: pinned as the ids are, since whoever holds a domain's

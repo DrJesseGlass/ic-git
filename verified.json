@@ -2,26 +2,26 @@
   "canister": "umobs-yiaaa-aaaab-agyrq-cai",
   "note": "Machine-readable record of reproduced module hashes (REPRODUCIBLE_BUILD.md, 'The record'). Newest entry last; tools/check-module-hash.sh compares the live canister against the last entry. Human narrative in VERIFIED.md.",
   "governor": {
-    "id": "egbya-oiaaa-aaaab-ahgaq-cai",
-    "role": "ic-git's only controller since 2026-11-29 (docs/GOVERNOR.md), in place of 7kkwl (predecessors below), whose module has no ingress filter; it has no controllers itself, so this module is its code for good",
-    "tag": "v0.3.17",
-    "commit": "26eccedb7eb21ad56df001bf3d37124a28d72105",
-    "module_hash": "b404b94e83ba24198e9e0ee6aeee078181017bff7d94c743dcdaa972f1568a7d",
-    "wasm_sha256": "5e2b37e96486acd6a7a2dafa04c49758fb89976f5cf5edae9f0bba92f59e3db6",
-    "recipe": "Dockerfile.build, the same container run as ic-git v0.3.17 (governor.wasm.gz, gzip -9 -n)",
+    "id": "kdnwp-tqaaa-aaaab-ahhaa-cai",
+    "role": "ic-git's only controller since 2026-12-09 (docs/GOVERNOR.md), in place of egbya (predecessors below); ic-governor 0.2.0, which refuses a read sent as an update, holds each sender to a day's allowance and each proposer to two open proposals; it has no controllers itself, so this module is its code for good",
+    "tag": "v0.3.26",
+    "commit": "aba98c7a70a69b332d299885f6658a20e5a18399",
+    "module_hash": "a5e48260dc55535a076ea805e0e78cc6a1a35ddb58706ffe99422bc4ff70367c",
+    "wasm_sha256": "473aa33fe65533ed548ad20e686cc870ad8fd98f557e0391fab7285ee6c06e9f",
+    "recipe": "Dockerfile.build, the same container run as ic-git v0.3.26 (governor.wasm.gz, gzip -9 -n)",
     "builders": [
       {
         "who": "deployer (DrJesseGlass)",
         "lineage": "pinned-container",
         "host": "macOS arm64 (colima), linux/amd64 image under emulation",
-        "date": "2026-11-29",
-        "check": "built at 26ecced with ic-git v0.3.17: governor b404b94e...8a7d (raw 5e2b37e9...3db6)"
+        "date": "2026-12-09",
+        "check": "built at aba98c7 with ic-git v0.3.26: governor a5e48260...367c (raw 473aa33f...6e9f)"
       },
       {
         "who": "GitHub Actions (independent runner)",
         "lineage": "pinned-container",
-        "run": "https://github.com/DrJesseGlass/ic-git/actions/runs/46302078459",
-        "date": "2026-11-29",
+        "run": "https://github.com/DrJesseGlass/ic-git/actions/runs/48345165977",
+        "date": "2026-12-09",
         "check": "identical hash"
       }
     ],
@@ -31,40 +31,25 @@
         "3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe",
         "s72nn-dfy5r-qz2h5-x3fcc-zfdzo-jbpon-dt27i-nqchx-ey2nc-6iupn-6ae"
       ],
-      "threshold": 1
+      "threshold": 1,
+      "after_upgrade": "registry_publish_canister"
     },
     "history": [
       {
-        "date": "2026-11-29",
-        "what": "created on umobs' subnet with 2T cycles and installed from governor-26ecced.wasm.gz; certified module hash matched the build; info: target umobs, approvers 3kq6u and s72nn, threshold 1"
+        "date": "2026-12-09",
+        "what": "created on umobs' subnet with 2T cycles and installed from governor-aba98c7.wasm.gz; certified module hash matched the build; info: target umobs, approvers 3kq6u and s72nn, threshold 1, after_upgrade registry_publish_canister, version 0.2.0"
       },
       {
-        "date": "2026-11-29",
+        "date": "2026-12-09",
         "what": "its only controller removed; certified controllers []"
       },
       {
-        "date": "2026-11-29",
-        "what": "the predecessor 7kkwl's proposal 12 handed umobs to the operator's key 3kq6u, which added egbya as a second controller; egbya's proposal 1 upgraded umobs to the module it ran (d88726c3...480c, commit 26ecced) and published ic-git#canister (Sepolia tx 0x3359c138a3407531dde8f09ab7878d8361d35bbd71b8d67e8ed01f7a0ae97cfc, block 12240167)"
+        "date": "2026-12-09",
+        "what": "the predecessor egbya's proposal 9 handed umobs to the operator's key 3kq6u, which added kdnwp as a second controller; kdnwp's proposal 1 upgraded umobs to the module it ran (35b9fcfe...487c, commit aba98c7), staged in three chunks, and published ic-git#canister (Sepolia tx 0x8b6786339b908f3a9c4eb6da5df5fa33ab066185e36a1b3b6e897d017afd2058, block 12303708)"
       },
       {
-        "date": "2026-11-29",
-        "what": "handover: umobs controllers set to [egbya-oiaaa-aaaab-ahgaq-cai] by the operator's key, its last act as a controller; certified controllers of umobs [governor], of the governor []; feed_set_governor names it; cycle_balance 1,490.3 G. A propose from the anonymous principal traps in inspect_message, before the governor pays for it"
-      },
-      {
-        "date": "2026-12-02",
-        "what": "proposal 2, its first release, installed v0.3.19 into umobs (ed1b9af, b17498c3...19e7; audit item 7, #216: push charges bounded and limited to an hourly allowance, repo labels made by the authority) and published ic-git#canister (tx 0x1d13a243...3595, block 12257924)"
-      },
-      {
-        "date": "2026-12-03",
-        "what": "proposal 3 installed v0.3.20 into umobs (6492639, 10c77f4b...40e5; audit item 7, #219: a vote-gated repo deploys its approved commits in the order they were approved) and published ic-git#canister (tx 0xbd7d92f4...349e, block 12261289)"
-      },
-      {
-        "date": "2026-12-03",
-        "what": "proposal 4 installed v0.3.21 into umobs (fdfb282, 9832119e...a699; an audit medium, #221: the authority keeps the mark of the outbox items it took per git side) and published ic-git#canister (tx 0x475a7238...acb2, block 12264194)"
-      },
-      {
-        "date": "2026-12-04",
-        "what": "proposal 5 installed v0.3.22 into umobs (6f27989, 29e78fc3...8b84; an audit medium, #224: ic-git's own registry record is kept and tried again until it lands) and published ic-git#canister (tx 0xae53df79...6eea, block 12271251)"
+        "date": "2026-12-09",
+        "what": "handover: umobs controllers set to [kdnwp-tqaaa-aaaab-ahhaa-cai] by the operator's key, its last act as a controller; certified controllers of umobs [governor], of the governor []; feed_set_governor names it, and feed_poll_governor read its first 3 events by proposals_page; cycle_balance 1,491.9 G. A propose from the anonymous principal traps in inspect_message ('only an approver'), and info sent as an update ('is not an operator'), before the governor pays for either"
       }
     ],
     "policy": {
@@ -138,6 +123,96 @@
           ],
           "threshold": 1
         }
+      },
+      {
+        "id": "egbya-oiaaa-aaaab-ahgaq-cai",
+        "role": "ic-git's only controller from 2026-11-29 to 2026-12-09; handed over because its module (b404b94e...8a7d) takes a read sent as an update from anyone and pays some six million cycles for it, takes an approver's change of any size any number of times, and lets one approver keep every open slot (review of 2026-12-05); inert since, with no controllers",
+        "tag": "v0.3.17",
+        "commit": "26eccedb7eb21ad56df001bf3d37124a28d72105",
+        "module_hash": "b404b94e83ba24198e9e0ee6aeee078181017bff7d94c743dcdaa972f1568a7d",
+        "wasm_sha256": "5e2b37e96486acd6a7a2dafa04c49758fb89976f5cf5edae9f0bba92f59e3db6",
+        "recipe": "Dockerfile.build, the same container run as ic-git v0.3.17 (governor.wasm.gz, gzip -9 -n)",
+        "builders": [
+          {
+            "who": "deployer (DrJesseGlass)",
+            "lineage": "pinned-container",
+            "host": "macOS arm64 (colima), linux/amd64 image under emulation",
+            "date": "2026-11-29",
+            "check": "built at 26ecced with ic-git v0.3.17: governor b404b94e...8a7d (raw 5e2b37e9...3db6)"
+          },
+          {
+            "who": "GitHub Actions (independent runner)",
+            "lineage": "pinned-container",
+            "run": "https://github.com/DrJesseGlass/ic-git/actions/runs/46302078459",
+            "date": "2026-11-29",
+            "check": "identical hash"
+          }
+        ],
+        "init": {
+          "target": "umobs-yiaaa-aaaab-agyrq-cai",
+          "approvers": [
+            "3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe",
+            "s72nn-dfy5r-qz2h5-x3fcc-zfdzo-jbpon-dt27i-nqchx-ey2nc-6iupn-6ae"
+          ],
+          "threshold": 1
+        },
+        "history": [
+          {
+            "date": "2026-11-29",
+            "what": "created on umobs' subnet with 2T cycles and installed from governor-26ecced.wasm.gz; certified module hash matched the build; info: target umobs, approvers 3kq6u and s72nn, threshold 1"
+          },
+          {
+            "date": "2026-11-29",
+            "what": "its only controller removed; certified controllers []"
+          },
+          {
+            "date": "2026-11-29",
+            "what": "the predecessor 7kkwl's proposal 12 handed umobs to the operator's key 3kq6u, which added egbya as a second controller; egbya's proposal 1 upgraded umobs to the module it ran (d88726c3...480c, commit 26ecced) and published ic-git#canister (Sepolia tx 0x3359c138a3407531dde8f09ab7878d8361d35bbd71b8d67e8ed01f7a0ae97cfc, block 12240167)"
+          },
+          {
+            "date": "2026-11-29",
+            "what": "handover: umobs controllers set to [egbya-oiaaa-aaaab-ahgaq-cai] by the operator's key, its last act as a controller; certified controllers of umobs [governor], of the governor []; feed_set_governor names it; cycle_balance 1,490.3 G. A propose from the anonymous principal traps in inspect_message, before the governor pays for it"
+          },
+          {
+            "date": "2026-12-02",
+            "what": "proposal 2, its first release, installed v0.3.19 into umobs (ed1b9af, b17498c3...19e7; audit item 7, #216: push charges bounded and limited to an hourly allowance, repo labels made by the authority) and published ic-git#canister (tx 0x1d13a243...3595, block 12257924)"
+          },
+          {
+            "date": "2026-12-03",
+            "what": "proposal 3 installed v0.3.20 into umobs (6492639, 10c77f4b...40e5; audit item 7, #219: a vote-gated repo deploys its approved commits in the order they were approved) and published ic-git#canister (tx 0xbd7d92f4...349e, block 12261289)"
+          },
+          {
+            "date": "2026-12-03",
+            "what": "proposal 4 installed v0.3.21 into umobs (fdfb282, 9832119e...a699; an audit medium, #221: the authority keeps the mark of the outbox items it took per git side) and published ic-git#canister (tx 0x475a7238...acb2, block 12264194)"
+          },
+          {
+            "date": "2026-12-04",
+            "what": "proposal 5 installed v0.3.22 into umobs (6f27989, 29e78fc3...8b84; an audit medium, #224: ic-git's own registry record is kept and tried again until it lands) and published ic-git#canister (tx 0xae53df79...6eea, block 12271251)"
+          },
+          {
+            "date": "2026-12-06",
+            "what": "proposal 6 installed v0.3.24 into umobs (cabd3c9, 3ec25725...913e; an audit medium, #228: a domain is a site's only with its DNS proof) and published ic-git#canister (tx 0x5d68e05a...583f, block 12284349)"
+          },
+          {
+            "date": "2026-12-08",
+            "what": "proposal 7 installed v0.3.25 into umobs (0dda441, d921a11a...c2af; the authority's half of #229 to #253) and published ic-git#canister (tx 0x4accfd92...ba11, block 12296737)"
+          },
+          {
+            "date": "2026-12-09",
+            "what": "proposal 8 installed v0.3.26 into umobs (aba98c7, 35b9fcfe...487c; cycles-ledger deposits on the custody journal, #255, and the feed read by page, #256) and published ic-git#canister (tx 0x7c1c80ee...06e7, block 12303578)"
+          },
+          {
+            "date": "2026-12-09",
+            "what": "proposal 9: Handover of umobs to the operator's key 3kq6u, executed on one approval, the step before kdnwp took over; info since: handed_over_to 3kq6u, every change refused"
+          }
+        ],
+        "policy": {
+          "approvers": [
+            "3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe",
+            "s72nn-dfy5r-qz2h5-x3fcc-zfdzo-jbpon-dt27i-nqchx-ey2nc-6iupn-6ae"
+          ],
+          "threshold": 1
+        }
       }
     ]
   },
@@ -145,45 +220,38 @@
     "id": "34koz-jyaaa-aaaab-ahejq-cai",
     "role": "the git canister (docs/CANISTER_SPLIT.md): created empty on umobs' subnet 2026-11-15, installed at step 15 with umobs as its authority; since the cut (step 16, 2026-11-16) it holds the objects and serves every site, and umobs answers the old URLs with a redirect to it",
     "governor": {
-      "id": "eba6u-dqaaa-aaaab-ahgaa-cai",
-      "role": "the git canister's only controller since 2026-11-29 (docs/GOVERNOR.md, 'The second governor'), in place of 3hps4 (predecessors below); it has no controllers itself, so this module is its code for good",
-      "tag": "v0.3.17",
-      "commit": "26eccedb7eb21ad56df001bf3d37124a28d72105",
-      "module_hash": "b404b94e83ba24198e9e0ee6aeee078181017bff7d94c743dcdaa972f1568a7d",
-      "wasm_sha256": "5e2b37e96486acd6a7a2dafa04c49758fb89976f5cf5edae9f0bba92f59e3db6",
-      "recipe": "the top-level governor's artifact (target/reproducible/governor-26ecced.wasm.gz), the module egbya runs, installed again; its builders are recorded under the top-level governor",
+      "id": "b53er-iyaaa-aaaab-ahg7q-cai",
+      "role": "the git canister's only controller since 2026-12-09 (docs/GOVERNOR.md, 'The second governor'), in place of eba6u (predecessors below); a second instance of the module kdnwp runs; it has no controllers itself",
+      "tag": "v0.3.26",
+      "commit": "aba98c7a70a69b332d299885f6658a20e5a18399",
+      "module_hash": "a5e48260dc55535a076ea805e0e78cc6a1a35ddb58706ffe99422bc4ff70367c",
+      "wasm_sha256": "473aa33fe65533ed548ad20e686cc870ad8fd98f557e0391fab7285ee6c06e9f",
+      "recipe": "the top-level governor's artifact (target/reproducible/governor-aba98c7.wasm.gz), the module kdnwp runs, installed again; its builders are recorded under the top-level governor",
       "init": {
         "target": "34koz-jyaaa-aaaab-ahejq-cai",
         "approvers": [
           "3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe",
           "s72nn-dfy5r-qz2h5-x3fcc-zfdzo-jbpon-dt27i-nqchx-ey2nc-6iupn-6ae"
         ],
-        "threshold": 1
+        "threshold": 1,
+        "after_upgrade": "registry_publish_canister"
       },
       "history": [
         {
-          "date": "2026-11-29",
-          "what": "created on the git canister's subnet with 2T cycles and installed from governor-26ecced.wasm.gz; certified module hash matched the build; info: target 34koz, approvers 3kq6u and s72nn, threshold 1"
+          "date": "2026-12-09",
+          "what": "created on the git canister's subnet with 2T cycles and installed from governor-aba98c7.wasm.gz; certified module hash matched the build; info: target 34koz, approvers 3kq6u and s72nn, threshold 1, after_upgrade registry_publish_canister, version 0.2.0"
         },
         {
-          "date": "2026-11-29",
+          "date": "2026-12-09",
           "what": "its only controller removed; certified controllers []"
         },
         {
-          "date": "2026-11-29",
-          "what": "the predecessor 3hps4's proposal 9 handed the git canister to the operator's key 3kq6u, which added eba6u as a second controller; eba6u's proposal 1 upgraded the git canister to the module it ran (97851473...00cb, commit 26ecced) and published ic-git#git (Sepolia tx 0xc09ed9dc646149b24c6fb6bd4851fb4a190ae58e79282ed23d46b226472eb98e, block 12240136)"
+          "date": "2026-12-09",
+          "what": "the predecessor eba6u's proposal 5 handed the git canister to the operator's key 3kq6u, which added b53er as a second controller; b53er's proposal 1 upgraded the git canister to the module it ran (becf16f2...dcce, commit aba98c7), staged in one chunk; the authority answered its ask for ic-git#git with the transaction that had recorded this module that day (Sepolia tx 0x5bd217008fa053df4f410837bf66e0cf8c25d64a76d5dac4e4f11bf9ffc9b489, block 12303567) and sent nothing, as it does for a record it holds"
         },
         {
-          "date": "2026-11-29",
-          "what": "handover: the git canister's controllers set to [eba6u-dqaaa-aaaab-ahgaa-cai] by the operator's key, its last act as a controller; certified controllers of the git canister [governor], of the governor []; cycle_balance 1,494.4 G. A propose from the anonymous principal traps in inspect_message, before the governor pays for it"
-        },
-        {
-          "date": "2026-11-30",
-          "what": "proposal 2 installed v0.3.18 (e203942, 9b9b45a1...ca3f; every object stored with a stream deflated here and the restream_objects repair, #214, audit item 6) and published ic-git#git (tx 0xdc691edd...591d, block 12245176)"
-        },
-        {
-          "date": "2026-12-05",
-          "what": "proposal 3 installed v0.3.23 (248cb37, 0527b27c...b810; an audit medium, #226: only a push moves a ref, an operator's hand included) and published ic-git#git (tx 0xfa914e1c...2c19, block 12277424)"
+          "date": "2026-12-09",
+          "what": "handover: the git canister's controllers set to [b53er-iyaaa-aaaab-ahg7q-cai] by the operator's key, its last act as a controller; certified controllers of the git canister [governor], of the governor []; cycle_balance 1,494.1 G. A propose from the anonymous principal traps in inspect_message ('only an approver'), before the governor pays for it"
         }
       ],
       "policy": {
@@ -258,6 +326,64 @@
             {
               "date": "2026-11-29",
               "what": "proposal 9: Handover of the git canister to the operator's key 3kq6u, executed on one approval, the step before eba6u took over; info since: handed_over_to 3kq6u, every change refused"
+            }
+          ],
+          "policy": {
+            "approvers": [
+              "3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe",
+              "s72nn-dfy5r-qz2h5-x3fcc-zfdzo-jbpon-dt27i-nqchx-ey2nc-6iupn-6ae"
+            ],
+            "threshold": 1
+          }
+        },
+        {
+          "id": "eba6u-dqaaa-aaaab-ahgaa-cai",
+          "role": "the git canister's only controller from 2026-11-29 to 2026-12-09; handed over because its module (b404b94e...8a7d) takes a read sent as an update from anyone and pays some six million cycles for it, takes an approver's change of any size any number of times, and lets one approver keep every open slot (review of 2026-12-05); inert since, with no controllers",
+          "tag": "v0.3.17",
+          "commit": "26eccedb7eb21ad56df001bf3d37124a28d72105",
+          "module_hash": "b404b94e83ba24198e9e0ee6aeee078181017bff7d94c743dcdaa972f1568a7d",
+          "wasm_sha256": "5e2b37e96486acd6a7a2dafa04c49758fb89976f5cf5edae9f0bba92f59e3db6",
+          "recipe": "the top-level governor's artifact (target/reproducible/governor-26ecced.wasm.gz), the module egbya runs, installed again; its builders are recorded under the top-level governor",
+          "init": {
+            "target": "34koz-jyaaa-aaaab-ahejq-cai",
+            "approvers": [
+              "3kq6u-eptpm-egjdi-5qvjv-twk23-m4ymt-qqrcs-tdkvy-ob7zx-x6qq3-wqe",
+              "s72nn-dfy5r-qz2h5-x3fcc-zfdzo-jbpon-dt27i-nqchx-ey2nc-6iupn-6ae"
+            ],
+            "threshold": 1
+          },
+          "history": [
+            {
+              "date": "2026-11-29",
+              "what": "created on the git canister's subnet with 2T cycles and installed from governor-26ecced.wasm.gz; certified module hash matched the build; info: target 34koz, approvers 3kq6u and s72nn, threshold 1"
+            },
+            {
+              "date": "2026-11-29",
+              "what": "its only controller removed; certified controllers []"
+            },
+            {
+              "date": "2026-11-29",
+              "what": "the predecessor 3hps4's proposal 9 handed the git canister to the operator's key 3kq6u, which added eba6u as a second controller; eba6u's proposal 1 upgraded the git canister to the module it ran (97851473...00cb, commit 26ecced) and published ic-git#git (Sepolia tx 0xc09ed9dc646149b24c6fb6bd4851fb4a190ae58e79282ed23d46b226472eb98e, block 12240136)"
+            },
+            {
+              "date": "2026-11-29",
+              "what": "handover: the git canister's controllers set to [eba6u-dqaaa-aaaab-ahgaa-cai] by the operator's key, its last act as a controller; certified controllers of the git canister [governor], of the governor []; cycle_balance 1,494.4 G. A propose from the anonymous principal traps in inspect_message, before the governor pays for it"
+            },
+            {
+              "date": "2026-11-30",
+              "what": "proposal 2 installed v0.3.18 (e203942, 9b9b45a1...ca3f; every object stored with a stream deflated here and the restream_objects repair, #214, audit item 6) and published ic-git#git (tx 0xdc691edd...591d, block 12245176)"
+            },
+            {
+              "date": "2026-12-05",
+              "what": "proposal 3 installed v0.3.23 (248cb37, 0527b27c...b810; an audit medium, #226: only a push moves a ref, an operator's hand included) and published ic-git#git (tx 0xfa914e1c...2c19, block 12277424)"
+            },
+            {
+              "date": "2026-12-09",
+              "what": "proposal 4 installed v0.3.26 (aba98c7, becf16f2...dcce; the git side of everything since v0.3.23, #228 to #257, pull requests among it) and published ic-git#git (tx 0x5bd21700...b489, block 12303567)"
+            },
+            {
+              "date": "2026-12-09",
+              "what": "proposal 5: Handover of the git canister to the operator's key 3kq6u, executed on one approval, the step before b53er took over; info since: handed_over_to 3kq6u, every change refused"
             }
           ],
           "policy": {
@@ -650,6 +776,44 @@
           "note": "git governor eba6u's proposal 3 (921.5 G cycles read before), staged in one chunk, one approval executed it; the authority, umobs at v0.3.22, published ic-git#git (commit 248cb37, this module hash) on its first try in Sepolia tx 0xfa914e1cd4e9431ba2b4a78791dd1384622dcf56f823ad800a0519ededa42c19, block 12277424, status 1. Right after, cycle_balance read 913.9 G, and umobs' get_mirrors_pending and registry_pending_records were empty. What this module brings (an audit medium, #226): set_ref and put_object, the seeding calls from before push, are gone, so no operator moves a ref by hand (set_ref took any commit, with no fast-forward check, feed entry or deploy job); and a git canister that thaws after an import was started imports no more, so an operator cannot freeze it, import refs from a canister that named it as importer, and thaw. Its import_status still reads every page in from umobs (1,999 records, 9 pages, copied) and it is not frozen, so post_upgrade closed the import for good; no query reads the close: it shows only as an operator's import_start refused as importing no more, which the e2e checks at the cut's step 16.5. The authority, umobs, keeps v0.3.22. The e2e passed on #226's tree (4f37392, the tree 248cb37 is), each the first run: combined 455/0, with the upgrade from v0.3.22 and new checks that set_ref and put_object are calls the canister does not take and that the cut's copy, once thawed, imports no more; and split 349/0"
         },
         "wasm_sha256": "2152183f2e78b179bb2d238880fb7956ff77c84f43d250fce3cc553b8411b449"
+      },
+      {
+        "commit": "aba98c7a70a69b332d299885f6658a20e5a18399",
+        "tag": "v0.3.26",
+        "module_hash": "becf16f2246a9c38884f59c557f23217b7b8521880543ae9b7b605da0e6ddcce",
+        "recipe": {
+          "dockerfile": "Dockerfile.build",
+          "platform": "linux/amd64",
+          "rustc": "1.94.1",
+          "dfx": "0.31.0",
+          "base_image": "rust:1.94.1-slim-bookworm",
+          "base_image_digest": "sha256:cf9dd0ec73e75f827fe59123fff9dc65af1a1c8363c3c31ee8d7f8ad0b6a5fb2",
+          "artifact": "git_canister.wasm.gz (gzip -9 -n of the raw module; the on-chain hash is of the compressed bytes)"
+        },
+        "builders": [
+          {
+            "who": "deployer (DrJesseGlass)",
+            "lineage": "pinned-container",
+            "host": "macOS arm64 (colima), linux/amd64 image under emulation",
+            "date": "2026-12-09",
+            "check": "built at aba98c7, the merge of #257: authority 35b9fcfe...487c (raw 35495630...100e); git canister becf16f2...dcce (raw d0f0225b...992c); the governor a5e48260...367c (raw 473aa33f...6e9f), installed the same day as both successors; combined a50818ab...2e2d (raw d8bef094...ef07, the rollback artifact, not installed)"
+          },
+          {
+            "who": "GitHub Actions (independent runner)",
+            "lineage": "pinned-container",
+            "host": "ubuntu-24.04 x86_64 native, workflow reproducible-build.yml (tag push trigger)",
+            "run": "https://github.com/DrJesseGlass/ic-git/actions/runs/48345165977",
+            "date": "2026-12-09",
+            "check": "identical hashes for every module"
+          }
+        ],
+        "deployed": {
+          "date": "2026-12-09",
+          "on_chain_match": "match",
+          "checked_by": "dfx canister info after the install: Module hash 0xbecf16f2...dcce, Controllers eba6u-dqaaa-aaaab-ahgaa-cai",
+          "note": "git governor eba6u's proposal 4 (869.2 G cycles read before), staged in one chunk (836,346 bytes), one approval executed it; the authority, umobs at v0.3.25, published ic-git#git (commit aba98c7, this module hash) on its first try in Sepolia tx 0x5bd217008fa053df4f410837bf66e0cf8c25d64a76d5dac4e4f11bf9ffc9b489, block 12303567, status 1. The same day the git canister was handed to its successor governor b53er, whose proposal 1 installed this module again; the authority answered its record ask with that transaction and sent nothing. After: a clone of ic-git from the raw host fsck-clean (3,624 objects), /api/ic-git/pulls answering, the sites at ic-git.com, vote.jesse.glass and evm-test.jesse.glass served. What this module brings, the git side of everything merged since v0.3.23: the domain rules shared with the authority, which takes a name only with its DNS proof (#228), and a domain that moves between sites in one call (#248); a commit has one reading, git's, or none (#239); a domain no site holds is served nothing (#243); a site's tree walk is bounded by what it opens (#237); a push pays for the deploy job it hands over (#242); the outbox's half of no item wedging the authority's inbox (#241); every site page on the shared host is sandboxed (#249); nothing in the tree is declared uncertified, so the verifying gateway refuses /api and the git protocol at every host and the raw host serves them (#252); the ingress filter from ic-dev-kit-rs (#253); and pull requests, a stored request to merge one branch into another, marked merged by the push that brings it (#257). The e2e passed on aba98c7's tree (the merge of #257, run before the squash on 0a7b355, the same tree a03a9ddd), each the first run: combined 537/0 with the upgrade from v0.3.23 (the git canister's), combined 537/0 with the upgrade from v0.3.25 (the authority's), and split 422/0"
+        },
+        "wasm_sha256": "d0f0225b2fe9628b2774e063a0a14ea1ee47eb872dcce3820ff0886a6b6b992c"
       }
     ]
   },
@@ -1570,6 +1734,44 @@
         "note": "governor egbya's proposal 7 (1,611.6 G cycles read before), the module 2,163,552 bytes and so staged in three chunks, one approval executed it; the new code published ic-git#canister (commit 0dda441, this module hash) on its first try in Sepolia tx 0x4accfd921049ff261d95c751a6c97a5cae97b1c6f77217a4f6cd56dc2c06ba11, block 12296737, status 1. Right after, cycle_balance read 1,578.5 G, get_mirrors_pending was empty and registry_pending_records was empty. The authority goes first: #242 and #248 change both canisters, and a new authority beside the old git canister changes nothing (no job bytes are sent, so they read as 0; the old git side ignores the proven names and refuses every held name, as before). The git canister's release from this tag waits on ic-vote leaving the shared host (#249). What this module brings on the authority: the inbox no item wedges, app canisters following their owner, places per role (#241); a governed site's root as a vote, create_repo asking for the fee first, pending changes out of the repo record (#238); a cap on the submitted jobs a repo's owner is charged deploys for in a day, and the charge for the job a push hands over (#242); a domain moving between sites in one call with its proof (#248); ICP deposits, gas balances and holds on ic-custody, an unreadable receipt settled by gas_settle_hold (#229, #230, #247); the EVM signer as ic-evm-signer, with three audit fixes (#251); the ingress filter and ICRC-21 from ic-dev-kit-rs, and the voter's consent text (#253). The Candid interface gains the SiteRoot policy change, gas_settle_hold, and two fields on a pending ICP deposit. The e2e was not run for this record; each pull request's own runs are in its description"
       },
       "wasm_sha256": "45ac44b2a0945e3d4b31c91b26e95d291bce8343974d97b6541245a5e2915d8f"
+    },
+    {
+      "commit": "aba98c7a70a69b332d299885f6658a20e5a18399",
+      "tag": "v0.3.26",
+      "module_hash": "35b9fcfe8e0afe3e3ddb51e14ad850d8d2a974cdb1be1b3971b8d5c56955487c",
+      "recipe": {
+        "dockerfile": "Dockerfile.build",
+        "platform": "linux/amd64",
+        "rustc": "1.94.1",
+        "dfx": "0.31.0",
+        "base_image": "rust:1.94.1-slim-bookworm",
+        "base_image_digest": "sha256:cf9dd0ec73e75f827fe59123fff9dc65af1a1c8363c3c31ee8d7f8ad0b6a5fb2",
+        "artifact": "authority_canister.wasm.gz (gzip -9 -n of the raw module; the on-chain hash is of the compressed bytes)"
+      },
+      "builders": [
+        {
+          "who": "deployer (DrJesseGlass)",
+          "lineage": "pinned-container",
+          "host": "macOS arm64 (colima), linux/amd64 image under emulation",
+          "date": "2026-12-09",
+          "check": "built at aba98c7, the merge of #257: authority 35b9fcfe...487c (raw 35495630...100e); git canister becf16f2...dcce (raw d0f0225b...992c); the governor a5e48260...367c (raw 473aa33f...6e9f), installed the same day as both successors; combined a50818ab...2e2d (raw d8bef094...ef07, the rollback artifact, not installed)"
+        },
+        {
+          "who": "GitHub Actions (independent runner)",
+          "lineage": "pinned-container",
+          "host": "ubuntu-24.04 x86_64 native, workflow reproducible-build.yml (tag push trigger)",
+          "run": "https://github.com/DrJesseGlass/ic-git/actions/runs/48345165977",
+          "date": "2026-12-09",
+          "check": "identical hashes for every module"
+        }
+      ],
+      "deployed": {
+        "date": "2026-12-09",
+        "on_chain_match": "match",
+        "checked_by": "dfx canister info after the install: Module hash 0x35b9fcfe...487c, Controllers egbya-oiaaa-aaaab-ahgaq-cai",
+        "note": "governor egbya's proposal 8 (1,496.6 G cycles read before), the module 2,180,131 bytes and so staged in three chunks, one approval executed it; the new code published ic-git#canister (commit aba98c7, this module hash) on its first try in Sepolia tx 0x7c1c80ee919ced63f6560ec1d928c97aa1c86000fad4b0b91a021ba71a7706e7, block 12303578, status 1. The git canister went first (its proposal 4, below); umobs at v0.3.25 published ic-git#git for it. The same day umobs was handed to its successor governor kdnwp, whose proposal 1 installed this module again and published ic-git#canister again (tx 0x8b678633...2058, block 12303708); cycle_balance read 1,429.8 G after. What this module brings on the authority: cycles-ledger deposits on the custody journal, as ICP deposits are, and a gas refusal at the fallback fee that says so (#255); the governor feed reads open proposals by page (proposals_page), and by proposals from a governor that has none (#256). The e2e passed on aba98c7's tree (the merge of #257, run before the squash on 0a7b355, the same tree a03a9ddd), each the first run: combined 537/0 with the upgrade from v0.3.23 (the git canister's), combined 537/0 with the upgrade from v0.3.25 (the authority's), and split 422/0"
+      },
+      "wasm_sha256": "3549563043925a78adf63365d5b0ec37b4683d1c44af9850e79a6d8b6283100e"
     }
   ]
 }
