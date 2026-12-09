@@ -682,6 +682,19 @@ keyed by host and repo, and the git canister's governor pinned beside
 ic-git's (step 15); both packages ask for the git canister's host
 permission, which an update does not grant in Firefox until the user
 accepts it ("The git canister's host, on an update").
+0.4.0 carries the core as package 1.1.0 (core/RELEASES) and what the
+packages gained since 0.3.0: a site's page blocked at every host but the
+checked one (#160), and always HTML, OK only once written (#203); no
+site in a frame (#206); the console at `ic-git.com`, its first pinned
+domain (#208); the certified reader taking a hash tree only in the
+spec's shape (#231) and no script on either host but a checked page's
+(#240), both audit highs of 2026-12-05; every site page on the shared
+host sandboxed (#249); and the governors of 2026-12-09 pinned (kdnwp for
+ic-git, b53er for the git canister), where 0.3.0 still pins the first
+two and, since the handover of 2026-11-29, judges both canisters
+"ungoverned". It asks for three permissions more: the `ic-git.com` host
+and `browsingData` in both, and `declarativeNetRequest` in Firefox
+(docs/STORE.md).
 
 | Date | Package | Version | Commit | sha256 of SHA256SUMS | Registry tx | Chrome store id |
 |---|---|---|---|---|---|---|
@@ -715,7 +728,8 @@ accepts it ("The git canister's host, on an update").
   would lie about itself.
 - A successor governor (a Handover vote, docs/GOVERNOR.md) needs a new
   pin in the core and a package release; until then the old pin judges
-  ic-git "ungoverned", which is the safe direction.
+  ic-git "ungoverned", which is the safe direction. Twice so far: the
+  handovers of 2026-11-29 and 2026-12-09, both pinned by 0.4.0.
 - The K-of-N attestations (docs/ATTESTATION.md) behind the same stop page.
 - Safari (no `filterResponseData`; CSP injection unexamined), other
   hosting, and pages outside `/site/`.
