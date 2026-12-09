@@ -111,6 +111,11 @@ pub const STUCK_NS: u64 = 24 * 3600 * 1_000_000_000;
 /// limit.
 pub const LOG_PAGE_ENTRIES: usize = 100;
 const LOG_PAGE_BYTES: usize = 1 << 20;
+/// About the most one page of open proposals weighs. Every open proposal
+/// together can weigh more than one reply carries (MAX_OPEN install
+/// arguments of MAX_ARG_BYTES are 2 MiB), so a reader that must have them
+/// all asks by the page.
+const PROPOSAL_PAGE_BYTES: usize = 1 << 20;
 
 // --- types on the wire --------------------------------------------------------
 
@@ -178,6 +183,16 @@ pub struct ProposalView {
     pub count: Count,
     /// Why the last attempt to execute it failed, if one did.
     pub last_error: Option<String>,
+}
+
+#[derive(CandidType, Clone, Debug)]
+pub struct ProposalPage {
+    /// Open proposals from the requested id on, by id.
+    pub proposals: Vec<ProposalView>,
+    /// The id to ask from next, if there are more.
+    pub next: Option<u64>,
+    /// How many proposals are open.
+    pub total: u64,
 }
 
 #[derive(CandidType, Clone, Debug)]
@@ -463,8 +478,32 @@ impl State {
         }
     }
 
+    /// Every open proposal. With many large install arguments open this
+    /// is more than a reply carries; `views_page` always answers.
     pub fn views(&self) -> Vec<ProposalView> {
         self.proposals.values().map(|p| self.view(p)).collect()
+    }
+
+    /// The open proposals whose ids are `from` or later, by id: at most
+    /// `max`, at most MAX_OPEN, and about PROPOSAL_PAGE_BYTES (at least
+    /// one, if any remain). The position is an id, so a proposal closed
+    /// between two pages moves none of the others out of the second.
+    pub fn views_page(&self, from: u64, max: u32) -> ProposalPage {
+        let max = (max as usize).clamp(1, MAX_OPEN);
+        let mut proposals = Vec::new();
+        let mut bytes = 0;
+        let mut next = None;
+        for p in self.proposals.range(from..).map(|(_, p)| p) {
+            let v = self.view(p);
+            let size = view_size(&v);
+            if proposals.len() == max || (!proposals.is_empty() && bytes + size > PROPOSAL_PAGE_BYTES) {
+                next = Some(p.id);
+                break;
+            }
+            bytes += size;
+            proposals.push(v);
+        }
+        ProposalPage { proposals, next, total: self.proposals.len() as u64 }
     }
 
     /// One open proposal, for an approver about to vote on it (`review`).
@@ -828,15 +867,27 @@ impl State {
     }
 }
 
-/// A generous estimate of a log entry's encoded size.
-fn entry_size(e: &LogEntry) -> usize {
-    let change = match &e.change {
+/// A generous estimate of a change's encoded size.
+fn change_size(change: &Change) -> usize {
+    match change {
         Change::Upgrade { arg, .. } => arg.len(),
         Change::Policy { approvers, .. } => approvers.len() * 32,
         Change::Handover { .. } => 0,
-    };
-    let ballots: usize = e.ballots.iter().map(|b| 64 + b.reason.as_ref().map_or(0, |r| r.len())).sum();
-    256 + change + ballots + e.outcome.len()
+    }
+}
+
+fn ballots_size(ballots: &[Ballot]) -> usize {
+    ballots.iter().map(|b| 64 + b.reason.as_ref().map_or(0, |r| r.len())).sum()
+}
+
+/// A generous estimate of a log entry's encoded size.
+fn entry_size(e: &LogEntry) -> usize {
+    256 + change_size(&e.change) + ballots_size(&e.ballots) + e.outcome.len()
+}
+
+/// A generous estimate of an open proposal's encoded size.
+fn view_size(v: &ProposalView) -> usize {
+    512 + change_size(&v.change) + ballots_size(&v.ballots) + v.last_error.as_ref().map_or(0, |e| e.len())
 }
 
 /// What an execution did: a note for the log and, for a Policy change,
@@ -861,6 +912,7 @@ pub const RULES: &[(&str, Rule)] = &[
     ("review", Rule::Inspect),
     ("info", Rule::Operator),
     ("proposals", Rule::Operator),
+    ("proposals_page", Rule::Operator),
     ("log", Rule::Operator),
     ("cycle_balance", Rule::Operator),
 ];
@@ -1183,6 +1235,45 @@ mod tests {
         let page = s.log_page(250, 100);
         assert!(page.entries.len() < 40 && !page.entries.is_empty());
         assert_eq!(page.next, Some(250 + page.entries.len() as u64));
+    }
+
+    #[test]
+    fn open_proposals_are_paged_by_id_and_by_weight() {
+        let approvers: Vec<Principal> = (1..=MAX_APPROVERS as u8).map(p).collect();
+        let mut s = state(&approvers, 1);
+        let big = Change::Upgrade { commit: "ab".repeat(20), module_sha256: "00".repeat(32), arg: vec![0; MAX_ARG_BYTES] };
+        for a in &approvers {
+            for _ in 0..MAX_OPEN_EACH {
+                s.open(*a, big.clone(), 0).unwrap();
+            }
+        }
+        assert_eq!(s.proposals.len(), MAX_OPEN);
+        // Together they are over a reply; each page is under one.
+        let mut from = 0;
+        let mut ids = Vec::new();
+        let mut pages = 0;
+        loop {
+            let page = s.views_page(from, 1000);
+            assert!(!page.proposals.is_empty());
+            assert!(page.proposals.iter().map(view_size).sum::<usize>() <= PROPOSAL_PAGE_BYTES);
+            assert_eq!(page.total, MAX_OPEN as u64);
+            ids.extend(page.proposals.iter().map(|v| v.id));
+            pages += 1;
+            match page.next {
+                Some(n) => from = n,
+                None => break,
+            }
+        }
+        assert!(pages > 1);
+        assert_eq!(ids, s.proposals.keys().copied().collect::<Vec<_>>());
+        // A proposal closed between two pages moves no other out of the next.
+        let first = s.views_page(0, 3);
+        assert_eq!((first.proposals.len(), first.next), (3, Some(ids[3])));
+        s.withdraw(p(1), ids[0], 1).unwrap();
+        assert_eq!(s.views_page(ids[3], 2).proposals.iter().map(|v| v.id).collect::<Vec<_>>(), ids[3..5]);
+        // Past the last id there is nothing, and a count of none is one.
+        assert!(s.views_page(u64::MAX, 10).proposals.is_empty());
+        assert_eq!(s.views_page(0, 0).proposals.len(), 1);
     }
 
     #[test]

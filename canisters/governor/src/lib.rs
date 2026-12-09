@@ -13,8 +13,8 @@ use candid::{CandidType, Principal};
 use ic_cdk::call::Call;
 use ic_dev_kit_rs::ingress;
 use ic_governor::{
-    policy_of, Change, Decision, Executed, Info, Ingress, InitArgs, LogPage, Proposal, ProposalView, StageStatus,
-    State, VoteOutcome, CHUNK_BYTES,
+    policy_of, Change, Decision, Executed, Info, Ingress, InitArgs, LogPage, Proposal, ProposalPage, ProposalView,
+    StageStatus, State, VoteOutcome, CHUNK_BYTES,
 };
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -310,10 +310,21 @@ fn cycle_balance() -> u64 {
     u64::try_from(ic_cdk::api::canister_cycle_balance()).unwrap_or(u64::MAX)
 }
 
+/// Every open proposal. A governor with many large install arguments
+/// open holds more than one reply carries, and this then fails;
+/// `proposals_page` always answers.
 #[ic_cdk::query]
 fn proposals() -> Vec<ProposalView> {
     read("proposals");
     with(|s| s.views())
+}
+
+/// Open proposals whose ids are `from` or later, by id: at most `max` per
+/// call, and about 1 MiB; `next` is the id the following page starts at.
+#[ic_cdk::query]
+fn proposals_page(from: u64, max: u32) -> ProposalPage {
+    read("proposals_page");
+    with(|s| s.views_page(from, max))
 }
 
 /// Executed and withdrawn proposals with their ballots, oldest first, from

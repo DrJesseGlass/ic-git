@@ -49,10 +49,14 @@ installed before 2026-12); the proposer can withdraw one, and so can
 any approver once the approvers have turned it down (more of them
 reject or object than N - K, so the rest cannot reach K alone). So no
 one approver can hold the slots: the others always have their own, for
-the policy that drops the one. `info`, `proposals` and `log` (every
-executed or withdrawn proposal with its ballots, 100 at a time from a
-position) are public queries, and `review` gives an approver one open
-proposal by an update, a certified answer.
+the policy that drops the one. `info`, `proposals`, `proposals_page`
+and `log` (every executed or withdrawn proposal with its ballots, 100
+at a time from a position) are public queries, and `review` gives an
+approver one open proposal by an update, a certified answer.
+`proposals` answers with every open proposal at once, which 32 of them
+with large install arguments would be too much for (2 MiB of argument,
+where a reply carries 2 MiB in all); `proposals_page` gives them by id,
+about 1 MiB at a time, and always answers.
 
 The governor has no controllers. Its code and rules can never change;
 the way past them is a Handover, voted under them. It holds its own
@@ -92,7 +96,7 @@ ic-dev-kit-rs's filter), and from 2026-12 (`crates/governor`, version
   33 MiB of arguments heavier than a ballot (the largest module, staged
   once), counted by the UTC day.
 
-A read (`info`, `proposals`, `log`, `cycle_balance`) is a query, and as
+A read (`info`, `proposals`, `proposals_page`, `log`, `cycle_balance`) is a query, and as
 an update it is taken from no one; the refusal reads "is not an
 operator", the filter's word for a method only operators send, and the
 governor has none. An approver who wants a certified answer before a
@@ -173,7 +177,8 @@ ic-git serves one for it: `GET /feed` on ic-git's raw domain
 feed of every proposal opened, every ballot with its reason, each
 threshold reached, each execution or withdrawal, and the
 `ic-git#canister` record ic-git publishes after an upgrade. ic-git reads
-the governor's public `proposals` and `log` queries every five minutes
+the governor's public `proposals_page` and `log` queries (`proposals`,
+of a governor from before the pages) every five minutes
 and reports what changed since it last looked. A ballot replaced before
 the next poll is never seen (the governor keeps each approver's latest),
 so the feed shows the ballots that stood at each poll, not every ballot

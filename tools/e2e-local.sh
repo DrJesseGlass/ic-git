@@ -1574,6 +1574,7 @@ expect "an objection needs a reason" "$(gov "$V2" vote "($U2 : nat64, variant { 
 expect "an objection with a reason is counted" "$(flat "$(gov "$V2" vote "($U2 : nat64, variant { Object }, opt \"rebuild did not match yet\")")")" 'objections = 1'
 expect "  ...and a second approval does not outweigh it (2 - 1 < 2)" "$(flat "$(gov "$V1" vote "($U2 : nat64, variant { Approve }, null)")")" 'reached = false'
 expect "  ...the proposal lists the objection's reason" "$(gov "$OP" proposals --query)" 'rebuild did not match yet'
+expect "  ...and so does a page of the open proposals" "$(flat "$(gov "$OP" proposals_page '(0 : nat64, 10 : nat32)' --query)")" 'rebuild did not match yet.*next = null'
 # A poll now, while the objection stands: a ballot replaced before the
 # next poll is never seen, since the governor keeps only the latest.
 expect "a poll reports the governor's history so far" "$(call "$OP" ruled feed_poll_governor)" 'Ok = [0-9_]+ : nat64'
