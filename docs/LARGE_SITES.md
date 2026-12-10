@@ -379,7 +379,8 @@ The ceilings, nearest first:
 |---|---|---|---|
 | files in a site at the git canister | site.rs `SITE_FILE_CAP` | 2,000 | site hosts certify in steps, with no file cap but stable memory |
 | entries one message makes | 40B / 1.1M | about 36,000 | steps across messages, as certify.rs `rebuild` |
-| a push's walk of the repo's whole commit history | pack.rs `history_in`, within the read's 30 billion (`MAX_READ_INSTRUCTIONS`) | the benchmark's 20,217 commits at every push that sets a ref: to be measured in leg 1 | a persisted record of commits known whole, so a push walks only what it brings |
+| a push's walk of the repo's whole commit history | pack.rs `history_in`, within the read's 30 billion (`MAX_READ_INSTRUCTIONS`) | measured in leg 1 (PR #266): about 9.5 billion instructions a push for the benchmark's 19,990 commits, almost all of it the walk, so a history about three times as long cannot be pushed to | a persisted record of commits known whole, so a push walks only what it brings |
+| a clone or fetch of a whole history | the pack is built in one query, at most 5 billion instructions | measured in leg 1: a clone of the benchmark's history answers 503; no shallow fetch | a fetch over several requests, and shallow fetches |
 | one file | gateway, 1,000 range calls | about 1.9 GB | none at the verifying gateway |
 | one object in a push or upload | pack.rs `MAX_OBJECT` | 64 MiB | raise it with a chunked object read |
 | one canister's stable memory | resource-limits.mdx | 500 GiB | about 1,000 histories of the benchmark's size per git canister; more git canisters |
@@ -412,7 +413,13 @@ The work, each leg one pull request, each usable alone:
    release.
 5. **Domains and names on site hosts.** `set_site_domains` routed to the
    site host; ic-name-service resolving to site hosts.
-6. **Later.** Pre-compressed encodings (the benchmark is 2.7 times
+6. **History at scale**, found by leg 1's measurements: a persisted
+   record of the commits known whole, so a push walks only the commits
+   it brings; and fetches of a large history over several requests,
+   with shallow fetches, so a history of the benchmark's size can be
+   cloned and verified from the canister. The upload prices too: leg 1
+   charged 2.42T cycles for an upload that cost the canister 2.51T.
+7. **Later.** Pre-compressed encodings (the benchmark is 2.7 times
    smaller gzipped); a pull mirror over non-replicated outcalls once they
    are not experimental; more git canisters past a thousand large
    histories.
