@@ -68,7 +68,9 @@ deploys only once approved. docs/TENANCY.md, "Governed app canisters".
 
 Governance stays opt-in, because ungoverned use has real reasons (fast
 iteration, frontend provenance only, a backend governed by its own DAO).
-What keeps that honest is that users see the difference (section 4).
+What keeps that honest is that users see the difference (section 4). A
+DAO here is usually an SNS, which the clients do not yet tell from a
+single owner: docs/SNS.md.
 
 ## 3. Certified reads, and the deploy record
 
