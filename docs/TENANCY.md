@@ -1191,27 +1191,26 @@ boundary nodes may still route to the git canister -- every path
 answers 404 but `/.well-known/ic-domains` (site.rs `host_of`). Until
 2026-12 such a Host was the canister's own, and any site here, the
 index and the API were served on that domain's origin (an audit
-medium). The 404 passes the gateway
-where no host has an entry at its path more specific than the root
-wildcard; where one does (`/`, a site's URLs under `/site/`), the
-gateway finds the entry made for the canister host, refuses the 404,
-and shows an error page of its own: nothing of the canister either way.
+medium). No entry is made for such a Host, so the verifying gateway
+refuses the 404 and shows an error page of its own: nothing of the
+canister either way.
 
-Open (audit 2026-12-05, a medium): the entries made for the canister's
-own host certify the response alone and not the Host (certify.rs). So a
-replica or boundary node that lies can still pass, at a site's domain,
-an answer certified for the canister host at the same path: its index,
-its 404, or another repo's page at `/site/<repo>/...`, which carries the
-canister host's sandbox wherever it is shown. The honest canister serves
-none of them there. Closing it is the canister host's entries made, as a
-domain's are, with the Host covered, once for each of its own hosts
-(`<id>.icp0.io`, `<id>.ic0.app`, the local one). That multiplies them by
-its hosts and the two methods, against the instruction caps the entries
-are held to (`DOMAIN_ENTRY_CAP`, `CROSS_CAP`), and has to be measured as
-they were. Until 2026-12 the root wildcard also declared no
-certification, for every Host, so such a replica could pass anything at
-all at a domain's path that no entry covered more closely; nothing is
-declared now (below).
+The canister's own answers are certified for its own host alone. The
+entries made for it cover the request's Host and method, as a domain's
+do, for the one host a browser reaches it at, `<id>.icp0.io`
+(certify.rs `here`); `/.well-known/ic-domains` alone, the same answer
+on every host, covers the response and not the Host. So a replica or
+boundary node that lies cannot pass at a site's domain an answer
+certified for the canister host at the same path: its index, its 404,
+or another repo's page at `/site/<repo>/...`. Until 2026-12 those
+entries covered the response alone, at any Host, and it could (audit
+2026-12-05, a medium). A Host `here` does not name -- the canister's id
+under another gateway domain (`icp1.io`, `icp.net`) or with a prefix
+(`x--<id>`) -- has no entry, and the verifying gateway refuses what is
+served there; the raw host serves it all, as before. Until 2026-12 the
+root wildcard also declared no certification, for every Host, so such a
+replica could pass anything at all at a domain's path that no entry
+covered more closely; nothing is declared now (below).
 
 The owner pays a push's base fee for each call the git side takes, as
 for a push that stores nothing: like a push, it has the git canister
