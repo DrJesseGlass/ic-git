@@ -107,6 +107,13 @@ pub fn advertisement(repo: &str, service: Service, head_target: &str) -> Vec<u8>
         entries.insert(0, ("HEAD".to_string(), oid));
     }
 
+    // The tips an upload staged (upload.rs), offered to the repo's writers
+    // (this advertisement is theirs alone): git sends nothing they reach.
+    // A `.have` line may lead and carry the capabilities, as git's own
+    // receive-pack writes one for an alternate's ref.
+    if service == Service::ReceivePack {
+        entries.extend(crate::upload::staged_tips(repo).into_iter().map(|tip| (".have".to_string(), tip)));
+    }
     let mut body = pkt_line(format!("# service={}\n", service.name()).as_bytes());
     body.extend_from_slice(FLUSH_PKT);
     if entries.is_empty() {

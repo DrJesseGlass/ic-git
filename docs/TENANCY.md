@@ -823,6 +823,108 @@ came with the crate's 0.2.0; ballots recorded before it read as having no
 reason, which is what they had. A signed flavor of the same record type is
 what the module-hash attestations will use.
 
+## Large histories
+
+A push is one request: at most 2 MiB at the gateway, read in one
+message (above, "Reading a pack is paid for too"). A history larger than
+that -- a site's whole history, a large file -- is uploaded first, over
+as many requests as it takes, and then pushed with a push that sends
+nothing (docs/LARGE_SITES.md, section 3):
+
+    node tools/ic-upload.mjs https://ic:<token>@<canister>.raw.icp0.io/<repo>.git main
+
+The tool lists what the ref reaches beyond what the canister's refs do,
+asks which of those objects the canister lacks, sends them whole (no
+deltas) in batches of up to 1.8 MB, four requests at a time (`--jobs`),
+and an object too large for one request in parts. It then has the tip
+staged and runs `git push`. Run again after any failure, it sends only
+what is still missing. It waits when the owner's hourly allowance holds
+a charge back, and for up to an hour when the cover does not stretch to
+a request (`insufficient balance for push`); `--no-push` stops once the
+tip is staged.
+
+Every request is a receive-pack request (`POST /<repo>.git/git-receive-pack`)
+with no commands, so it is a push in all but moving a ref: the same
+token, the same writers, the same freeze, the ingress filter's size and
+cover checks, the read metered and held to the cover, and the charge (the
+push base and the larger of its bytes' price and its read's cost),
+refused or not. The bytes it stores count toward rent as a push's do.
+What each asks is its first pkt-line, followed by a flush and a payload:
+
+| First line | Payload | Answer (after `unpack ok`) |
+|---|---|---|
+| none (a flush) | a pack | none: the pack's objects are stored, no ref moves |
+| `ic-have` | up to 50,000 object ids, 20 bytes each | `ic-have <n> <hex>`: bit i (low bit first) is set when the store lacks the i-th |
+| `ic-part <oid> <type> <size> <offset>` | the object's content from `offset` | `ic-part <oid> held <n>`, or `stored` once the last part is in |
+| `ic-stage <tip>` | none | `ic-stage <tip> staged`, `walking <seen> <queued>`, or `missing <oid> ...` |
+
+A part follows the last one held, or starts the object afresh at offset
+0; any other offset is refused, naming what is held. The last part's
+content is hashed against the id it was sent under, a commit checked as
+a push's are, and the object deflated at zlib's fastest level, so an
+object of up to 64 MiB is read in one message: at most 250 instructions
+a byte to deflate and 40 to hash (store.rs), about 20 billion for 64
+MiB, inside the read's 30 billion, where the default level takes up to
+2,200 a byte. The parts are charged as
+they come, for their bytes; the last also for what the object stores
+beyond the parts before it.
+
+Staging shows a tip whole: every object it reaches, in the store. The
+walk starts from the history the repo's refs (and tips staged before)
+reach, which was whole when each was set, reads each commit, tag and tree
+it has not seen, and probes each blob for presence without reading it.
+It goes as far as about 20 billion instructions take it in one request
+and on from there at the next; when it meets objects the store lacks,
+it names up to 1,000 of them, the client sends them, and the walk goes
+on. A tip shown whole is staged for a day: the receive-pack
+advertisement, which only the repo's writers get, offers it as a
+`<tip> .have` line, so git sends none of what it reaches, and a push's
+connectivity check takes it as history the walk may stop at, as it does
+the refs. The ref moves by that push alone, with every check a push has:
+fast-forward, signing, the deploy branch, votes. A push that sets a ref
+to a staged tip unstages it.
+
+Caps: parts of at most 64 MiB a repo and 256 MiB in all; at most 8
+walks in progress, holding at most 4 million objects between them; at
+most 8 staged tips a repo (staging a ninth drops the oldest); parts and
+walks dropped after an hour without a request, staged tips after a day.
+All of it is heap state: an upgrade drops it, and the tool, run again,
+stages afresh and sends again the parts of an object not yet stored.
+Objects stored stay stored, as a push's do when its commands are
+refused, and are charged for as stored. An object larger than a reply
+can carry is copied with the rest when a git canister's store moves: the
+export carries it in slices (docs/CANISTER_SPLIT.md, step 13).
+
+A repo that requires signed pushes, and a token bound to a key, take
+none of these requests: a push certificate signs commands, and they
+have none (signed_push.rs refuses an unsigned request before it is
+read). Uploads to such a repo wait on a certificate for them.
+
+Each push still walks the repo's whole commit history: its connectivity
+check gathers every commit the refs reach before it walks what the push
+brings (receive.rs `Walk::connected`). That walk is part of the read the
+push pays for, and is held to the read's 30 billion instructions, which
+bounds how long a history a repo can take pushes to.
+
+Measured 2026-12-10 on a local replica, the split canisters, with the
+benchmark of docs/LARGE_SITES.md (curve-frontend's default branch:
+19,990 commits, 303,435 objects, 1.29 GB inflated):
+
+- The upload, with nothing there before: 435.3 MB sent in 1,712 s,
+  four requests at a time, then staged in 6 steps; 1,940 s in all. The
+  owner was charged 2.42T cycles, and the git canister spent 2.51T (the
+  authority 1.8B): at the default prices the charge for whole objects
+  is about what they cost the canister, a little under it here.
+- The push of nothing that followed, and each ordinary push after it
+  (one commit): 9.56B to 9.57B cycles charged, almost all of it the
+  read, about 9.5 billion instructions of which are the walk of 19,990
+  commits; 9 to 10 seconds each. A history about three times as long
+  takes the whole 30 billion, and no push to it is read.
+- A clone of the history is refused (HTTP 503): upload-pack builds the
+  pack in one query, and 303,435 objects take more than one query has.
+  No shallow fetch is offered either. Fetches of a history this size
+  wait on a later leg.
+
 ## Pull requests
 
 A pull request asks that one branch of a repo be merged into another

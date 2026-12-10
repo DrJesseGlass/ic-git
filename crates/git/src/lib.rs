@@ -34,6 +34,7 @@ pub mod to_authority;
 pub mod tokens;
 pub mod transfer;
 pub mod tree_walk;
+pub mod upload;
 
 // The shared crate, at the paths every module already names (crate::kv, ...).
 use ic_git_common::httpjson::git_response;

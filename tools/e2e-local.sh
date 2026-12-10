@@ -28,7 +28,9 @@
 # git refuses, stored with one git reads, cloned whole, and the store's
 # walk for such streams; the push-certificate nonce; signed
 # pushes (bound token unsigned, wrong key, unbound before and after
-# require_signed_push, GPG-signed with an unbound token); token listing and
+# require_signed_push, GPG-signed with an unbound token); a history too
+# large for one push, uploaded with tools/ic-upload.mjs (a 3 MB file in
+# parts, the tip staged, a push of nothing); token listing and
 # revoke by id; the operator guard on the EVM, Solana and seeding calls;
 # the approval-gated site (hidden until approved, rollback on a withdrawn
 # approval); an approval-gated deploy of a .wat app into the
@@ -112,7 +114,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for tool in dfx git ssh-keygen curl cargo python3; do
+for tool in dfx git ssh-keygen curl cargo python3 node; do
   command -v "$tool" >/dev/null || { echo "missing: $tool" >&2; exit 2; }
 done
 # Read the list first: grep -q closing the pipe early makes dfx abort.
@@ -518,6 +520,50 @@ expect "a stranger closes none" "$(ic "$V1" close_pull "(\"e2e-pulls\", $PULL2 :
 expect "a writer closes the other" "$(ic "$TEN" close_pull "(\"e2e-pulls\", $PULL2 : nat64)")" 'Ok'
 expect "  ...once" "$(ic "$TEN" close_pull "(\"e2e-pulls\", $PULL2 : nat64)")" 'pull request 2 is not open'
 expect "  ...and both are among the finished" "$(curl -s "http://$HOST/api/e2e-pulls/pulls?state=done")" '"state":"closed".*"state":"merged".*"total":2'
+
+section "large uploads"
+# A history too large for one push (crates/git/src/upload.rs; docs/TENANCY.md,
+# "Large histories"): its objects in batches, an object larger than a
+# request in parts, the tip shown whole in steps and staged, and then a
+# push of nothing, with every check a push has.
+ic "$TEN" create_repo '("e2e-big")' >/dev/null
+LT=$(ic "$TEN" create_push_token '("e2e-big", null, null)' | ok_text)
+LURL="http://ic:$LT@$HOST/e2e-big.git"
+LW=$WORK/big
+git init -q -b main "$LW"
+git -C "$LW" config user.name E2E
+git -C "$LW" config user.email e2e@local
+head -c 3000000 /dev/urandom >"$LW/big.bin"
+for i in $(seq 1 300); do echo "file $i" >"$LW/f$i.txt"; done
+git -C "$LW" add -A; git -C "$LW" commit -qm one
+echo two >>"$LW/f1.txt"; git -C "$LW" commit -qam two
+LTIP=$(git -C "$LW" rev-parse main)
+LN=$(git -C "$LW" rev-list --objects main | wc -l | tr -d ' ')
+expect "a plain push of a 3 MB file is too large for one request" "$(GIT_TERMINAL_PROMPT=0 git -C "$LW" push "$LURL" main 2>&1 || echo refused)" 'refused'
+BAL0=$(ten_balance)
+UP=$(cd "$ROOT" && node tools/ic-upload.mjs "$LURL" main --dir "$LW" --no-push 2>&1)
+expect "the tool sends what the canister lacks" "$UP" " $LN to send"
+expect "  ...all of it, the large file in parts" "$UP" "$LN/$LN objects"
+expect "  ...and stages the tip" "$UP" 'staged in [0-9]+ step'
+advertised() { curl -s "$1/info/refs?service=git-receive-pack" | tr -d '\0'; }
+expect "  ...offered to the writers as a have" "$(advertised "$LURL")" "$LTIP .have"
+expect "  ...and to nobody else" "$(curl -s -o /dev/null -w '%{http_code}' "http://$HOST/e2e-big.git/info/refs?service=git-receive-pack")" '^401$'
+refuse "  ...nor in what a clone is offered" "$(curl -s "http://$HOST/e2e-big.git/info/refs?service=git-upload-pack" | tr -d '\0')" '\.have'
+expect "the push sends nothing and moves the branch" "$(flat "$(GIT_TERMINAL_PROMPT=0 git -C "$LW" push --progress "$LURL" main 2>&1)")" 'Total 0 .*new branch'
+refuse "  ...and the tip is staged no more" "$(advertised "$LURL")" '\.have'
+git clone -q "http://$HOST/e2e-big.git" "$WORK/big-clone" 2>/dev/null
+expect "a clone is the history" "$(git -C "$WORK/big-clone" rev-parse HEAD)" "^$LTIP\$"
+expect "  ...git finds it whole" "$(git -C "$WORK/big-clone" fsck 2>&1; echo "fsck $?")" '^fsck 0$'
+expect "  ...the large file with it" "$(cmp "$LW/big.bin" "$WORK/big-clone/big.bin" && echo same)" '^same$'
+expect "the owner paid for it" "$([ "$(ten_balance)" -lt "$BAL0" ] && echo paid)" 'paid'
+echo three >>"$LW/f2.txt"; git -C "$LW" commit -qam three
+UP2=$(cd "$ROOT" && node tools/ic-upload.mjs "$LURL" main --dir "$LW" 2>&1)
+expect "on top of it: only what the commit adds is sent" "$UP2" ' 3 to send'
+expect "  ...and the tool pushes it, the commit it staged" "$UP2" "\\.\\.$(git -C "$LW" rev-parse --short main) +$(git -C "$LW" rev-parse main) -> main"
+expect "again: the canister has the tip, and nothing is sent" "$(flat "$(cd "$ROOT" && node tools/ic-upload.mjs "$LURL" main --dir "$LW" 2>&1)")" 'has the tip already.*up-to-date'
+LB=$(ic "$TEN" create_push_token "(\"e2e-big\", null, opt \"$(cat "$KEY.pub")\")" | ok_text)
+echo four >>"$LW/f3.txt"; git -C "$LW" commit -qam four
+expect "a token bound to a key uploads nothing: uploads carry no signed commands" "$(cd "$ROOT" && node tools/ic-upload.mjs "http://ic:$LB@$HOST/e2e-big.git" main --dir "$LW" 2>&1)" 'bound to the SSH key'
 
 section "a commit with two readings"
 # A parent line after the author is no parent to git, which reads only the

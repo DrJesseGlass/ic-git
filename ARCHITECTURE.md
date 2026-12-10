@@ -28,7 +28,7 @@ moves. `git clone` / `git push` work with an unmodified git client pointed at
 
 | Constraint | Value | Consequence |
 |---|---|---|
-| Max ingress payload | 2 MiB | A single `git push` packfile must fit in ~1.9 MiB. Large pushes need chunking (see the "Push size" section). |
+| Max ingress payload | 2 MiB | A single `git push` packfile must fit in ~1.9 MiB. Larger histories are uploaded first (see the "Push size" section). |
 | Max query response | 3 MiB (streamable) | Clone packfiles are served via the HTTP gateway's **streaming callback** - unlimited total size, ~2 MiB per chunk. |
 | Instructions per call | 5 B query / 40 B update (DTS) | zlib inflate/deflate of a few MiB per call is fine; pack generation for huge repos must be chunk-incremental (streaming naturally provides this). |
 | Certification on non-raw gateway | required | Serve on `*.raw.icp0.io` in v1. This is not the weak point it looks like - see the "Trust model" section. Integrity comes from signed tags (now) and certified ref advertisements + verifying clients (v2), not from which gateway domain we use. |
@@ -196,6 +196,14 @@ escalating answers:
 
 docs/LARGE_SITES.md (2026-12) weighs these against a history of 86.5 MiB
 with a 3 MB object in it, and proposes objects uploaded whole instead.
+What was built (its section 3): neither 1 nor 2. `tools/ic-upload.mjs`
+sends a history's objects whole, in receive-pack requests of their own,
+each a push in all but moving a ref, so every check a push has applies;
+an object too large for a request goes in parts. The canister then shows
+the tip whole in metered steps and offers it to the repo's writers as a
+`.have`, and an ordinary `git push` sends nothing and moves the ref
+(docs/TENANCY.md, "Large histories"). The helper of answer 3 can later
+run the tool behind `git push`.
 
 ### Deploy path (timer-driven, inter-canister)
 

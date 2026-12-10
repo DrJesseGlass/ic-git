@@ -1081,8 +1081,16 @@ The two canisters:
         them (an object's type code, length and zlib stream), so the copy
         is byte for byte the original. Operators read it, and the one
         importer an operator names (`set_importer`, `get_importer`); only
-        a frozen store is exported. A record over `MAX_RECORD` (1.5 MiB)
-        is refused by name rather than lost in a reply the system drops.
+        a frozen store is exported. An object over `MAX_RECORD` (1.5 MiB),
+        which an upload stores (docs/TENANCY.md, "Large histories"),
+        crosses in slices, a page each (`Record.part`, `Cursor.offset`),
+        and the importer puts it together before it applies it; an import
+        resumed after an upgrade, which drops the slices held, asks for
+        it from its first slice again. Until 2026-12 such a record was
+        refused by name, and a store holding one could not be copied. A
+        record of another kind that large is still refused by name rather
+        than lost in a reply the system drops. The digest takes every
+        record whole.
       - **The import.** On the git canister, `import_start(source)`
         (operators; the canister frozen, the source not itself) pulls the
         pages on a chain of zero-delay timers, one page a tick, each tick
