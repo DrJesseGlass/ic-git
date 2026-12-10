@@ -17,12 +17,9 @@
 #                crate that pins it.
 #   licenses     the allow list is what the graph carries now; a new licence
 #                is a decision, not a surprise.
-#   sources      crates.io only, and one repository by commit: a path
-#                dependency from outside the workspace cannot be reproduced
-#                from a Cargo.lock alone, and a git one only by the commit
-#                the lock names. ic-dev-kit-rs 0.4.3 comes from its
-#                repository (the root Cargo.toml's [patch.crates-io]) until
-#                it is published; then the allowance goes.
+#   sources      crates.io only: a path dependency from outside the
+#                workspace cannot be reproduced from a Cargo.lock alone,
+#                and a git one only by the commit the lock names.
 #
 # Locally: `cargo deny check` (brew install cargo-deny, or cargo install).
 
@@ -76,4 +73,3 @@ skip-tree = []
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = ["https://github.com/DrJesseGlass/ic-dev-kit-rs"]

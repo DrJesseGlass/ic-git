@@ -310,9 +310,7 @@ alone serves.
 ## Implementation notes
 
 - **Crates**: `ic-dev-kit-rs` 0.4.3, its ingress filter and ICRC-21
-  consent messages included (until 0.4.3 is on crates.io, from its
-  repository at one commit: the root Cargo.toml's `[patch.crates-io]`),
-  pinned to its versions: `ic-cdk 0.20`,
+  consent messages included, pinned to its versions: `ic-cdk 0.20`,
   `candid 0.10`, `ic-stable-structures 0.7`. Plus `ic-cdk-timers` (deploy
   queue), `flate2` (rust-backend/miniz_oxide - pure Rust, wasm-clean),
   `sha1`, `sha2`, `hex`.
