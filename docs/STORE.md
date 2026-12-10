@@ -8,7 +8,11 @@ committed. Build it from git, not from the working tree, so nothing local
 V=$(git show main:extension/manifest.json | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).version')
 git archive --format=zip -o ic-git-verifier-chrome-$V.zip main:extension
 git archive --format=zip -o ic-git-verifier-firefox-$V.zip main:extension-firefox
+git archive --format=zip -o ic-git-verifier-firefox-$V-source.zip main extension-firefox core tools/vendor-bls.mjs store/README-SOURCE.txt
 ```
+
+The third zip is the Firefox source upload ("Firefox source code",
+below). Its comment is the commit it was taken from (`unzip -z`).
 
 Order, every release: the package's record is published on chain first
 (docs/EXTENSION.md, "Publishing a release"), then the zip is submitted,
@@ -171,7 +175,21 @@ page may call, go to `icp-api.io` and the two RPC endpoints. Firefox
 shows this at install. Nothing else is sent, so no other category is
 declared.
 
-**Firefox source code:** not needed -- nothing is minified or built.
+**Firefox source code:** asked for, because one file is generated: the
+question whether the extension uses code generators, minifiers or tools
+that combine files is answered **yes**. `bls12-381.js` is `@noble/curves`
+and `@noble/hashes` bundled into one unminified script by esbuild
+(`tools/vendor-bls.mjs`, at pinned versions); `verifier.js` is
+`core/verifier.js` copied whole; every other file is hand-written.
+Upload `ic-git-verifier-firefox-$V-source.zip` (above).
+`store/README-SOURCE.txt`, in it, tells the reviewer which file is
+generated and how to rebuild and compare it (`node tools/vendor-bls.mjs
+--check`, then `cmp` against the package). Where the form asks for
+build instructions apart from the upload: "bls12-381.js is
+@noble/curves + @noble/hashes bundled unminified by esbuild
+(tools/vendor-bls.mjs); run node tools/vendor-bls.mjs --check (Node 20+
+and npm), then cmp core/bls12-381.js extension-firefox/bls12-381.js. All
+other files are hand-written; see store/README-SOURCE.txt."
 
 **Firefox: listed or unlisted.** Listed puts it on addons.mozilla.org
 after review. Unlisted gets a signed `.xpi` back, usually within minutes,
