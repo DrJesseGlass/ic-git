@@ -326,18 +326,33 @@ pub async fn turn_on(repo: &str, cycles: u64) -> Result<Principal, String> {
     // Over messages the cycles came with the call, and are taken now,
     // before the first await; in one canister none came, and the
     // creation is paid from its own.
-    if crate::peer::AUTHORITY.get().is_some() && accept(cycles) < cycles {
+    let authority = crate::peer::AUTHORITY.get();
+    if authority.is_some() && accept(cycles) < cycles {
         return Err(format!("a site host is created with {cycles} cycles, sent with the call"));
     }
     let me = ic_cdk::api::canister_self();
-    let created: Created = ic_dev_kit_rs::intercanister::call_with_payment(
+    let created: Result<Created, String> = ic_dev_kit_rs::intercanister::call_with_payment(
         management(),
         "create_canister",
         (CreateArgs { settings: Some(Settings { controllers: Some(vec![me]) }) },),
         cycles as u128,
     )
-    .await
-    .map_err(|e| format!("create_canister: {e}"))?;
+    .await;
+    let created = match created {
+        Ok(c) => c,
+        Err(e) => {
+            // The IC refused the creation and its cycles came back here:
+            // they go back to the authority, which refunds the owner.
+            if let Some(a) = authority {
+                let back: Result<(), String> =
+                    ic_dev_kit_rs::intercanister::call_with_payment(management(), "deposit_cycles", (Id { canister_id: a },), cycles as u128).await;
+                if let Err(b) = back {
+                    ic_cdk::println!("site host for {repo}: {cycles} cycles kept here, not sent back ({b})");
+                }
+            }
+            return Err(format!("create_canister: {e}"));
+        }
+    };
     let id = created.canister_id;
     let mut h = SiteHost { canister: id, module: String::new(), commit: None, manifest: None, error: None, sent_blobs: 0, sent_bytes: 0, instructions: 0 };
     save(repo, &h);

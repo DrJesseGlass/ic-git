@@ -77,7 +77,7 @@ fn commit(c: Commit) -> Result<bool, String> {
     commit_staged(ic_cdk::api::msg_caller(), c)
 }
 
-/// Send this canister's cycles, but what the call costs, to `to`: the
+/// Send this canister's cycles, but what the call keeps back, to `to`: the
 /// git canister does before it deletes this one, so they are not lost
 /// with it.
 #[ic_cdk::update]
@@ -87,7 +87,10 @@ async fn drain(to: Principal) -> Result<u128, String> {
     struct CanisterIdRecord {
         canister_id: Principal,
     }
-    const MARGIN: u128 = 1_000_000_000;
+    // What the call keeps back: its fee and the cost of running its
+    // answer, which the IC reserves until the answer comes. About 41
+    // billion, measured on a local replica; a margin over that.
+    const MARGIN: u128 = 100_000_000_000;
     let amount = ic_cdk::api::canister_liquid_cycle_balance().saturating_sub(MARGIN);
     if amount == 0 {
         return Ok(0);
