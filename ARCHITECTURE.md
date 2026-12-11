@@ -194,6 +194,9 @@ escalating answers:
 3. **v2:** the `git-remote-ic` helper makes this transparent behind
    `git push`.
 
+docs/LARGE_SITES.md (2026-12) weighs these against a history of 86.5 MiB
+with a 3 MB object in it, and proposes objects uploaded whole instead.
+
 ### Deploy path (timer-driven, inter-canister)
 
 Runs from the timer, not inside the push call - pushes stay fast and the 40 B
