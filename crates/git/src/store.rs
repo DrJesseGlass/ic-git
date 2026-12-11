@@ -165,10 +165,23 @@ pub fn oid_of_metered(object_type: ObjectType, content: &[u8], work: &mut Work) 
 /// guessed before (a delta's object of a megabyte may deflate to a few
 /// kilobytes, or not at all).
 pub fn stored_value_metered(object_type: ObjectType, content: &[u8], work: &mut Work, storing: &std::cell::Cell<u64>) -> Result<Vec<u8>, String> {
+    stored_value_metered_at(object_type, content, Compression::default(), work, storing)
+}
+
+/// `stored_value_metered` at the fastest level: for an object too large
+/// for one request (upload.rs), whose deflate at the default level could
+/// take more of its message than its size allows (up to about 2,200
+/// instructions a byte, against at most about 250 here; measured
+/// 2026-11-30 with canbench).
+pub fn stored_value_fast_metered(object_type: ObjectType, content: &[u8], work: &mut Work) -> Result<Vec<u8>, String> {
+    stored_value_metered_at(object_type, content, Compression::fast(), work, &std::cell::Cell::new(0))
+}
+
+fn stored_value_metered_at(object_type: ObjectType, content: &[u8], level: Compression, work: &mut Work, storing: &std::cell::Cell<u64>) -> Result<Vec<u8>, String> {
     let mut value = Vec::with_capacity(5 + content.len() / 2);
     value.push(object_type as u8);
     value.extend_from_slice(&(content.len() as u32).to_le_bytes());
-    let mut enc = ZlibEncoder::new(value, Compression::default());
+    let mut enc = ZlibEncoder::new(value, level);
     for chunk in content.chunks(WORK_CHUNK) {
         storing.set(enc.get_ref().len() as u64);
         work(chunk.len())?;
@@ -576,6 +589,12 @@ pub fn export_refs(after: Option<&String>, budget: usize) -> Vec<(String, Oid)> 
 
 pub fn export_objects(after: Option<&Oid>, budget: usize) -> Vec<(Oid, Vec<u8>)> {
     OBJECTS.with(|o| page(&o.borrow(), from(after), budget, |_| true, |_, v| 20 + v.len()))
+}
+
+/// One object's stored value as the export carries it: for the slices of
+/// one too large for a page (transfer.rs).
+pub fn export_object(oid: &Oid) -> Option<Vec<u8>> {
+    OBJECTS.with(|o| o.borrow().get(oid))
 }
 
 pub fn export_tokens(after: Option<&String>, budget: usize) -> Vec<(String, String)> {

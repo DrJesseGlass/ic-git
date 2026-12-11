@@ -85,10 +85,14 @@ pub const PAGE_BYTES: usize = 1 << 20;
 /// against reading, so a step takes more than a page.
 pub const DIGEST_BYTES: usize = 4 << 20;
 
-/// The largest record a page can carry and still be replied: one object
-/// could in principle outgrow it (deltas resolved at ingest can make an
-/// object larger than any one pushed pack), and such a record is refused
-/// by name rather than lost in a reply the system drops.
+/// The largest record a page carries whole and can still be replied. An
+/// object larger than that (an upload's, upload.rs, of up to 64 MiB; or
+/// one deltas resolved at ingest made larger than any pushed pack) crosses
+/// in slices, a page each (`Part`), and the importer puts it together
+/// before it is applied. Until 2026-12 such a record was refused by name,
+/// and a canister holding one could not be copied. Any other kind's
+/// record that large is refused by name rather than lost in a reply the
+/// system drops.
 pub const MAX_RECORD: usize = 3 << 19;
 
 // --- the freeze --------------------------------------------------------------
@@ -274,31 +278,55 @@ impl Kind {
                     .collect()
             }
         };
-        if let Some((k, v)) = out.iter().find(|(k, v)| k.len() + v.len() > MAX_RECORD) {
-            return Err(format!(
-                "the {self:?} record {} is {} bytes, over the {MAX_RECORD} a page can carry",
-                hex::encode(k),
-                k.len() + v.len()
-            ));
-        }
         Ok(out)
     }
+
+    /// One record's value by its key: the record a slice is of. Only an
+    /// object is carried in slices.
+    fn value_of(self, key: &[u8]) -> Result<Vec<u8>, String> {
+        let oid = match self {
+            Kind::Objects if key.len() == 20 => ic_git_types::oid::Oid::try_from(key).unwrap(),
+            Kind::Objects => return Err("the cursor is not an oid".to_string()),
+            _ => return Err(format!("a {self:?} record is not carried in slices")),
+        };
+        store::export_object(&oid).ok_or_else(|| format!("the object {} the cursor is in is not here", hex::encode(key)))
+    }
+}
+
+/// Refused by name: a record a page cannot carry, of a kind not carried in
+/// slices.
+fn too_large(kind: Kind, key: &[u8], len: usize) -> String {
+    format!("the {kind:?} record {} is {len} bytes, over the {MAX_RECORD} a page can carry", hex::encode(key))
 }
 
 /// Where a page starts: the records of `kind` after the key `after`, or
 /// its first when `after` is none. No cursor at all means the beginning.
+/// With `offset`, the page is the next slice of the record at `after`
+/// itself, from that byte of its value.
 #[derive(CandidType, Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Cursor {
     pub kind: Kind,
     pub after: Option<Vec<u8>>,
+    #[serde(default)]
+    pub offset: Option<u64>,
 }
 
-/// One record, as its map holds it.
+/// One record, as its map holds it; or, with `part`, a slice of one too
+/// large for a page.
 #[derive(CandidType, Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Record {
     pub kind: Kind,
     pub key: Vec<u8>,
     pub value: Vec<u8>,
+    #[serde(default)]
+    pub part: Option<Part>,
+}
+
+/// Where a slice is in its record's value, and the value's whole length.
+#[derive(CandidType, Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Part {
+    pub offset: u64,
+    pub total: u64,
 }
 
 /// A page of the walk: its records, and where the next page starts, or
@@ -310,10 +338,18 @@ pub struct Page {
 }
 
 /// The walk from `cursor`, within `budget` bytes of keys and values; a
-/// kind that runs out within the budget is followed by the next.
-fn walk(cursor: Option<Cursor>, budget: usize) -> Result<Page, String> {
+/// kind that runs out within the budget is followed by the next. For a
+/// reply (`sliced`), a record over `MAX_RECORD` is carried in slices, a
+/// page each; the digest, which replies with none of it, takes every
+/// record whole.
+fn walk(cursor: Option<Cursor>, budget: usize, sliced: bool) -> Result<Page, String> {
     let (mut kind, mut after) = match cursor {
         None => (Kind::Repos, None),
+        Some(Cursor { kind, after: Some(key), offset: Some(offset) }) if sliced => {
+            let value = kind.value_of(&key)?;
+            return slice(kind, key, &value, offset, budget);
+        }
+        Some(Cursor { offset: Some(_), .. }) => return Err("a cursor into a record names the record, and only a page is sliced".to_string()),
         Some(c) => (c.kind, c.after),
     };
     let mut records = Vec::new();
@@ -324,8 +360,16 @@ fn walk(cursor: Option<Cursor>, budget: usize) -> Result<Page, String> {
         // A kind's page always carries one record, so the one that did not
         // fit the last batch comes back here alone: it waits for the next
         // page unless this one is empty.
-        if !records.is_empty() && entries.first().is_some_and(|(k, v)| k.len() + v.len() > room) {
-            return Ok(Page { records, next: Some(Cursor { kind, after }) });
+        if let Some((k, v)) = entries.first().filter(|(k, v)| k.len() + v.len() > room) {
+            if !records.is_empty() {
+                return Ok(Page { records, next: Some(Cursor { kind, after, offset: None }) });
+            }
+            if sliced && k.len() + v.len() > MAX_RECORD {
+                if kind != Kind::Objects {
+                    return Err(too_large(kind, k, k.len() + v.len()));
+                }
+                return slice(kind, k.clone(), v, 0, budget);
+            }
         }
         let Some((last, _)) = entries.last() else {
             match kind.next() {
@@ -340,12 +384,22 @@ fn walk(cursor: Option<Cursor>, budget: usize) -> Result<Page, String> {
         after = Some(last.clone());
         for (key, value) in entries {
             used += key.len() + value.len();
-            records.push(Record { kind, key, value });
+            records.push(Record { kind, key, value, part: None });
         }
         if used >= budget {
-            return Ok(Page { records, next: Some(Cursor { kind, after }) });
+            return Ok(Page { records, next: Some(Cursor { kind, after, offset: None }) });
         }
     }
+}
+
+/// A page of one slice of a record, from `offset` of its value: the next
+/// page is the slice after it, or, the record done, the records after it.
+fn slice(kind: Kind, key: Vec<u8>, value: &[u8], offset: u64, budget: usize) -> Result<Page, String> {
+    let start = usize::try_from(offset).ok().filter(|o| *o < value.len()).ok_or_else(|| format!("the cursor's offset {offset} is past the record's {} bytes", value.len()))?;
+    let end = value.len().min(start + budget.saturating_sub(key.len()).max(1));
+    let part = Part { offset, total: value.len() as u64 };
+    let next = Cursor { kind, after: Some(key.clone()), offset: (end < value.len()).then_some(end as u64) };
+    Ok(Page { records: vec![Record { kind, key, value: value[start..end].to_vec(), part: Some(part) }], next: Some(next) })
 }
 
 /// A page of the export (operators and the importer; the canister checks
@@ -353,7 +407,7 @@ fn walk(cursor: Option<Cursor>, budget: usize) -> Result<Page, String> {
 /// last page said.
 pub fn export_page(cursor: Option<Cursor>) -> Result<Page, String> {
     check_frozen()?;
-    walk(cursor, PAGE_BYTES)
+    walk(cursor, PAGE_BYTES, true)
 }
 
 /// Take one exported record in. Each kind's write checks what it can:
@@ -465,7 +519,7 @@ fn digest_step_with(budget: usize) -> Result<Digest, String> {
     if st.done {
         return Ok(report(&st));
     }
-    let page = walk(st.next.clone(), budget)?;
+    let page = walk(st.next.clone(), budget, false)?;
     let mut acc: [u8; 32] = hex::decode(&st.acc)
         .ok()
         .and_then(|a| a.try_into().ok())
@@ -523,6 +577,54 @@ thread_local! {
     /// state: an upgrade clears it, and an operator starts the import
     /// again, which resumes.
     static IMPORTING: Cell<bool> = const { Cell::new(false) };
+
+    /// The slices of a record taken so far (`Part`), until its last: its
+    /// kind, key and whole length, and its value so far. Heap state too:
+    /// an import resumed after an upgrade asks for the record from its
+    /// first slice again (`import_step`).
+    static SLICES: std::cell::RefCell<Option<Slices>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A record's kind, key and whole length, and its value so far.
+type Slices = (Kind, Vec<u8>, u64, Vec<u8>);
+
+/// The most a record's slices may claim to come to: an object of the
+/// largest size, deflated, which incompressible content leaves a little
+/// larger, and its header.
+const MAX_SLICED: u64 = 2 * crate::pack::MAX_OBJECT;
+
+/// Does this canister hold the slices of the record at `key` up to
+/// `offset`?
+fn holds_slices(kind: Kind, key: &[u8], offset: u64) -> bool {
+    SLICES.with(|s| s.borrow().as_ref().is_some_and(|(k, held, _, value)| *k == kind && held == key && value.len() as u64 == offset))
+}
+
+/// A slice taken in, after the ones before it: the whole record once its
+/// last slice is in.
+fn take_slice(r: &Record, part: Part) -> Result<Option<Record>, String> {
+    let key = hex::encode(&r.key);
+    if part.total > MAX_SLICED {
+        return Err(format!("the {:?} record {key} is said to be {} bytes, more than any record here", r.kind, part.total));
+    }
+    if part.offset == 0 {
+        SLICES.with(|s| *s.borrow_mut() = Some((r.kind, r.key.clone(), part.total, Vec::new())));
+    }
+    if !holds_slices(r.kind, &r.key, part.offset) {
+        return Err(format!("a slice of the {:?} record {key} at {} does not follow the slices taken", r.kind, part.offset));
+    }
+    SLICES.with(|s| {
+        let mut s = s.borrow_mut();
+        let (_, _, total, value) = s.as_mut().expect("held, above");
+        if *total != part.total || (value.len() + r.value.len()) as u64 > *total || r.value.is_empty() {
+            return Err(format!("a slice of the {:?} record {key} at {} is not of a record of {} bytes", r.kind, part.offset, total));
+        }
+        value.extend_from_slice(&r.value);
+        if (value.len() as u64) < *total {
+            return Ok(None);
+        }
+        let (kind, key, _, value) = s.take().expect("held, above");
+        Ok(Some(Record { kind, key, value, part: None }))
+    })
 }
 
 fn import_running() -> bool {
@@ -631,21 +733,40 @@ async fn import_step(fetch: impl AsyncFn(Principal, Option<Cursor>) -> Result<Pa
         return Ok(!digest_step()?.done);
     }
     let source = Principal::from_text(&st.source).map_err(|e| format!("the source on record does not parse: {e}"))?;
-    let cursor = st.next.clone();
-    let page = fetch(source, cursor.clone()).await?;
+    let sent = st.next.clone();
+    // Into a record whose slices before this one are not held here (an
+    // upgrade dropped them): the record again, from its first.
+    let cursor = match sent.clone() {
+        Some(Cursor { kind, after: Some(key), offset: Some(offset) }) if !holds_slices(kind, &key, offset) => Some(Cursor { kind, after: Some(key), offset: Some(0) }),
+        c => c,
+    };
+    let page = fetch(source, cursor).await?;
     // Reset while the page was on its way: the page is not for this import.
     let Some(mut st) = import_state() else {
         return Ok(false);
     };
-    if st.copied || st.next != cursor {
+    if st.copied || st.next != sent {
         return Ok(false);
     }
+    // A record is applied whole: a slice once the last of its record is in.
     for r in &page.records {
-        apply(r)?;
+        let bytes = match r.part {
+            None => {
+                apply(r)?;
+                r.key.len() + r.value.len()
+            }
+            Some(part) => match take_slice(r, part)? {
+                Some(whole) => {
+                    apply(&whole)?;
+                    whole.key.len() + whole.value.len()
+                }
+                None => continue,
+            },
+        };
+        st.records += 1;
+        st.bytes += bytes as u64;
     }
     st.pages += 1;
-    st.records += page.records.len() as u64;
-    st.bytes += page.records.iter().map(|r| (r.key.len() + r.value.len()) as u64).sum::<u64>();
     st.copied = page.next.is_none();
     st.next = page.next;
     if st.copied {
@@ -768,7 +889,7 @@ mod tests {
         let mut cursor = None;
         let mut out = Vec::new();
         loop {
-            let page = walk(cursor, budget).unwrap();
+            let page = walk(cursor, budget, true).unwrap();
             out.extend(page.records);
             match page.next {
                 Some(c) => cursor = Some(c),
@@ -848,20 +969,20 @@ mod tests {
         // says where the next starts.
         let first = export_page(None).unwrap();
         assert!(first.next.is_none(), "everything fits in one real page");
-        let small = walk(None, 1).unwrap();
+        let small = walk(None, 1, true).unwrap();
         assert_eq!(small.records.len(), 1);
-        assert_eq!(small.next, Some(Cursor { kind: Kind::Repos, after: Some(b"Other.App".to_vec()) }));
-        assert!(walk(Some(Cursor { kind: Kind::Objects, after: Some(vec![1, 2, 3]) }), 1).unwrap_err().contains("not an oid"));
-        assert!(walk(Some(Cursor { kind: Kind::Repos, after: Some(vec![0xff]) }), 1).unwrap_err().contains("not a key"));
-        assert!(walk(Some(Cursor { kind: Kind::Labels, after: Some(b"a".to_vec()) }), 1).unwrap_err().contains("label:"));
-        assert!(walk(Some(Cursor { kind: Kind::Sites, after: Some(b"label:x".to_vec()) }), 1).unwrap_err().contains("site:"));
+        assert_eq!(small.next, Some(Cursor { kind: Kind::Repos, after: Some(b"Other.App".to_vec()), offset: None }));
+        assert!(walk(Some(Cursor { kind: Kind::Objects, after: Some(vec![1, 2, 3]), offset: None }), 1, true).unwrap_err().contains("not an oid"));
+        assert!(walk(Some(Cursor { kind: Kind::Repos, after: Some(vec![0xff]), offset: None }), 1, true).unwrap_err().contains("not a key"));
+        assert!(walk(Some(Cursor { kind: Kind::Labels, after: Some(b"a".to_vec()), offset: None }), 1, true).unwrap_err().contains("label:"));
+        assert!(walk(Some(Cursor { kind: Kind::Sites, after: Some(b"label:x".to_vec()), offset: None }), 1, true).unwrap_err().contains("site:"));
         // A page never takes a second record that would put it over the
         // budget: with the 3000-byte blob among records of a few dozen
         // bytes, no page of 3100 holds more than that blob and what fit
         // before it.
         let mut cursor = None;
         loop {
-            let page = walk(cursor, 3100).unwrap();
+            let page = walk(cursor, 3100, true).unwrap();
             let bytes: usize = page.records.iter().map(|r| r.key.len() + r.value.len()).sum();
             assert!(bytes <= 3100 || page.records.len() == 1, "{bytes} bytes in {} records", page.records.len());
             match page.next {
@@ -992,7 +1113,7 @@ mod tests {
         assert!(early.done && early.records == 0);
         import_start(other(), me()).unwrap();
         let one = Page {
-            records: vec![Record { kind: Kind::Repos, key: b"r".to_vec(), value: b"refs/heads/main".to_vec() }],
+            records: vec![Record { kind: Kind::Repos, key: b"r".to_vec(), value: b"refs/heads/main".to_vec(), part: None }],
             next: None,
         };
         while block_on(import_tick(async |_, _| Ok(one.clone()))) {}
@@ -1017,7 +1138,7 @@ mod tests {
         value.extend_from_slice(&1000u32.to_le_bytes());
         value.extend_from_slice(&stream);
         let key = [3u8; 20];
-        let err = apply(&Record { kind: Kind::Objects, key: key.to_vec(), value }).unwrap_err();
+        let err = apply(&Record { kind: Kind::Objects, key: key.to_vec(), value, part: None }).unwrap_err();
         assert!(err.contains("1001 bytes, 1000 stated"), "{err}");
     }
 
@@ -1066,7 +1187,7 @@ mod tests {
             let mut cursor = None;
             let mut pages = Vec::new();
             loop {
-                let page = walk(cursor.clone(), budget).unwrap();
+                let page = walk(cursor.clone(), budget, true).unwrap();
                 let next = page.next.clone();
                 pages.push((cursor, page));
                 match next {
@@ -1181,49 +1302,104 @@ mod tests {
         let value = store::export_objects(None, usize::MAX).into_iter().find(|(k, _)| *k == blob).unwrap().1;
         let mut wrong_key = [0u8; 20];
         wrong_key[0] = 1;
-        let err = apply(&Record { kind: Kind::Objects, key: wrong_key.to_vec(), value: value.clone() }).unwrap_err();
+        let err = apply(&Record { kind: Kind::Objects, key: wrong_key.to_vec(), value: value.clone(), part: None }).unwrap_err();
         assert!(err.contains("hashes to something else"), "{err}");
         assert!(!store::has_object(&ic_git_types::oid::Oid::try_from(&wrong_key[..]).unwrap()));
         let mut bad_type = value.clone();
         bad_type[0] = 9;
-        assert!(apply(&Record { kind: Kind::Objects, key: wrong_key.to_vec(), value: bad_type }).unwrap_err().contains("type code"));
+        assert!(apply(&Record { kind: Kind::Objects, key: wrong_key.to_vec(), value: bad_type, part: None }).unwrap_err().contains("type code"));
         let mut short_len = value.clone();
         short_len[1] = 3;
-        assert!(apply(&Record { kind: Kind::Objects, key: wrong_key.to_vec(), value: short_len }).unwrap_err().contains("stated"));
-        assert!(apply(&Record { kind: Kind::Objects, key: vec![1, 2], value }).unwrap_err().contains("20 bytes"));
-        assert!(apply(&Record { kind: Kind::Labels, key: b"auth".to_vec(), value: b"x".to_vec() }).unwrap_err().contains("label:"));
-        assert!(apply(&Record { kind: Kind::Sites, key: b"label:x".to_vec(), value: b"x".to_vec() }).unwrap_err().contains("site:"));
+        assert!(apply(&Record { kind: Kind::Objects, key: wrong_key.to_vec(), value: short_len, part: None }).unwrap_err().contains("stated"));
+        assert!(apply(&Record { kind: Kind::Objects, key: vec![1, 2], value, part: None }).unwrap_err().contains("20 bytes"));
+        assert!(apply(&Record { kind: Kind::Labels, key: b"auth".to_vec(), value: b"x".to_vec(), part: None }).unwrap_err().contains("label:"));
+        assert!(apply(&Record { kind: Kind::Sites, key: b"label:x".to_vec(), value: b"x".to_vec(), part: None }).unwrap_err().contains("site:"));
         assert_eq!(kv::get_bytes("auth"), None);
-        assert!(apply(&Record { kind: Kind::Refs, key: b"r\0refs/heads/main".to_vec(), value: vec![1, 2, 3] }).unwrap_err().contains("20 bytes"));
-        assert!(apply(&Record { kind: Kind::Refs, key: b"no-nul".to_vec(), value: vec![0; 20] }).unwrap_err().contains("names a repo"));
-        assert!(apply(&Record { kind: Kind::Repos, key: vec![0xff], value: b"refs/heads/main".to_vec() }).unwrap_err().contains("not text"));
+        assert!(apply(&Record { kind: Kind::Refs, key: b"r\0refs/heads/main".to_vec(), value: vec![1, 2, 3], part: None }).unwrap_err().contains("20 bytes"));
+        assert!(apply(&Record { kind: Kind::Refs, key: b"no-nul".to_vec(), value: vec![0; 20], part: None }).unwrap_err().contains("names a repo"));
+        assert!(apply(&Record { kind: Kind::Repos, key: vec![0xff], value: b"refs/heads/main".to_vec(), part: None }).unwrap_err().contains("not text"));
         // A page with such a record stops the import there, on record.
         freeze().unwrap();
         import_start(other(), me()).unwrap();
-        let bad = Page { records: vec![Record { kind: Kind::Labels, key: b"auth".to_vec(), value: vec![] }], next: None };
+        let bad = Page { records: vec![Record { kind: Kind::Labels, key: b"auth".to_vec(), value: vec![], part: None }], next: None };
         assert!(!block_on(import_tick(async |_, _| Ok(bad.clone()))));
         let st = import_status().unwrap();
         assert!(st.error.unwrap().contains("label:"));
         assert!(!st.copied);
     }
 
-    /// A record too large for a page is refused by name, not lost in a
-    /// reply the system would drop.
+    /// An object too large for a page crosses in slices, a page each, and
+    /// the import puts it together: a page past its first that fails
+    /// resumes where it was; an import that lost the slices it held (an
+    /// upgrade) asks for the object from its first slice again; and the
+    /// copy digests as the original. Until 2026-12 such a record was
+    /// refused by name, and the store could not be copied.
     #[test]
-    fn an_oversize_record_is_refused_by_name() {
-        // Bytes zlib cannot shrink, so the stored value is as large as the
-        // content.
-        let mut x: u64 = 7;
-        let noise: Vec<u8> = (0..MAX_RECORD + 1)
-            .map(|_| {
-                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                (x >> 33) as u8
-            })
-            .collect();
-        let big = store::put_object(ObjectType::Blob, &noise);
+    fn an_object_too_large_for_a_page_crosses_in_slices() {
+        seed();
+        let big = store::put_object(ObjectType::Blob, &noise(2 * PAGE_BYTES + MAX_RECORD, 9));
         freeze().unwrap();
-        let err = export_page(None).unwrap_err();
-        assert!(err.contains(&store::oid_hex(&big)) && err.contains("over the"), "{err}");
+        let expected = digest_step_with(usize::MAX).unwrap();
+        let mut pages = Pages::of(PAGE_BYTES);
+        let sliced: Vec<usize> = pages.pages.iter().enumerate().filter(|(_, (_, p))| p.records.iter().any(|r| r.part.is_some())).map(|(i, _)| i).collect();
+        assert_eq!(sliced.len(), 4, "3.5 MiB in pages of 1 MiB");
+        for (i, (_, page)) in pages.pages.iter().enumerate() {
+            assert!(page.records.iter().map(|r| r.key.len() + r.value.len()).sum::<usize>() <= MAX_RECORD, "page {i}");
+            if sliced.contains(&i) {
+                assert_eq!(page.records.len(), 1, "a slice is a page of its own");
+                assert_eq!(page.records[0].key, big.as_slice().to_vec());
+            }
+        }
+        // The first slice again, as an importer that lost the ones it held
+        // asks for it.
+        let restart = Some(Cursor { kind: Kind::Objects, after: Some(big.as_slice().to_vec()), offset: Some(0) });
+        let first = walk(restart.clone(), PAGE_BYTES, true).unwrap();
+        assert_eq!(first, pages.pages[sliced[0]].1);
+        pages.pages.push((restart, first));
+        // The digest takes the object whole, in a step of its own.
+        assert!(digest_step_with(PAGE_BYTES).is_ok());
+        // Only an object is sliced; a cursor into a record is for a page.
+        assert!(walk(Some(Cursor { kind: Kind::Repos, after: Some(b"mover".to_vec()), offset: Some(0) }), PAGE_BYTES, true).unwrap_err().contains("not carried in slices"));
+        assert!(walk(Some(Cursor { kind: Kind::Objects, after: Some(big.as_slice().to_vec()), offset: Some(0) }), PAGE_BYTES, false).is_err());
+        let past = Some(Cursor { kind: Kind::Objects, after: Some(big.as_slice().to_vec()), offset: Some(1 << 30) });
+        assert!(walk(past, PAGE_BYTES, true).unwrap_err().contains("past the record"));
+        let (pages_data, third) = (pages.pages, sliced[2]);
+        std::thread::spawn(move || {
+            let pages = Pages { pages: pages_data, fail_at: RefCell::new(Some(third)), asked: RefCell::new(Vec::new()) };
+            freeze().unwrap();
+            import_start(other(), me()).unwrap();
+            block_on(pages.run());
+            assert!(import_status().unwrap().error.unwrap().contains("away"));
+            // Resumed: the third slice follows the two held.
+            *pages.fail_at.borrow_mut() = None;
+            import_start(other(), me()).unwrap();
+            block_on(pages.run());
+            let st = import_status().unwrap();
+            assert!(st.copied && st.error.is_none(), "{st:?}");
+            assert_eq!(st.records, expected.records, "the object counted once, whole");
+            assert_eq!(st.digest, Some(expected.clone()), "the copy digests as the original");
+            assert!(store::has_object(&big));
+            // Again, the slices held lost on the way, as an upgrade loses
+            // them: the object is asked for from its first slice.
+            import_start(other(), me()).unwrap();
+            *pages.fail_at.borrow_mut() = Some(third);
+            block_on(pages.run());
+            SLICES.with(|s| *s.borrow_mut() = None);
+            *pages.fail_at.borrow_mut() = None;
+            pages.asked.borrow_mut().clear();
+            import_start(other(), me()).unwrap();
+            block_on(pages.run());
+            assert_eq!(pages.asked.borrow()[0].as_ref().and_then(|c| c.offset), Some(0), "{:?}", pages.asked.borrow()[0]);
+            assert_eq!(import_status().unwrap().digest, Some(expected));
+            // A slice that does not follow the ones held is refused.
+            let r = Record { kind: Kind::Objects, key: big.as_slice().to_vec(), value: vec![1], part: Some(Part { offset: 5, total: 10 }) };
+            assert!(take_slice(&r, Part { offset: 5, total: 10 }).unwrap_err().contains("does not follow"));
+            let huge = Part { offset: 0, total: MAX_SLICED + 1 };
+            assert!(take_slice(&Record { part: Some(huge), ..r }, huge).unwrap_err().contains("more than any record"));
+            unfreeze().unwrap();
+        })
+        .join()
+        .unwrap();
     }
 
     /// Bytes zlib cannot shrink, so a blob's stored value is as large as
@@ -1251,7 +1427,7 @@ mod tests {
         let mut cursor = None;
         let mut pages = 0;
         loop {
-            let page = walk(cursor, budget).unwrap();
+            let page = walk(cursor, budget, true).unwrap();
             let bytes: usize = page.records.iter().map(|r| r.key.len() + r.value.len()).sum();
             assert!(bytes <= budget || page.records.len() == 1, "a page of {bytes} bytes in {} records", page.records.len());
             pages += 1;

@@ -22,6 +22,7 @@ use crate::pack;
 use crate::signed_push::{self, PushCert};
 use crate::smart_http::{parse_pkt_lines, pkt_line, FLUSH_PKT, ZERO_OID};
 use crate::store::{self, ObjectType, Oid};
+use crate::upload;
 use std::collections::BTreeSet;
 
 struct Command {
@@ -31,15 +32,26 @@ struct Command {
 }
 
 /// A parsed receive-pack request: the commands to run, the certificate
-/// they came in if the push was signed, and where the packfile starts.
+/// they came in if the push was signed, and where the packfile starts; or
+/// what an upload asks (upload.rs), with its payload where a pack would
+/// be. A request of no commands at all is an upload's batch: its pack is
+/// stored and no ref moves.
 pub struct Request {
     commands: Vec<Command>,
     pub cert: Option<PushCert>,
     pack_start: usize,
+    op: Option<upload::Op>,
 }
 
 pub fn parse_request(body: &[u8]) -> Result<Request, String> {
     let (lines, pack_start) = parse_pkt_lines(body)?;
+    if let Some(op) = lines.first().and_then(|l| upload::parse_op(l)) {
+        // One line, then the flush the payload follows.
+        if lines.len() != 2 || !lines[1].is_empty() {
+            return Err("a request of uploads is one line and a flush".to_string());
+        }
+        return Ok(Request { commands: Vec::new(), cert: None, pack_start, op: Some(op?) });
+    }
     let signed = lines
         .first()
         .is_some_and(|l| l.starts_with(b"push-cert\0") || l.as_slice() == b"push-cert\n");
@@ -54,7 +66,7 @@ pub fn parse_request(body: &[u8]) -> Result<Request, String> {
             let line = line.split_once('\0').map_or(line, |(cmd, _caps)| cmd);
             commands.push(parse_command(line)?);
         }
-        return Ok(Request { commands, cert: None, pack_start });
+        return Ok(Request { commands, cert: None, pack_start, op: None });
     }
     // The certificate's lines run from after `push-cert` to `push-cert-end`.
     let end = lines
@@ -67,7 +79,7 @@ pub fn parse_request(body: &[u8]) -> Result<Request, String> {
         .iter()
         .map(|l| parse_command(l))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Request { commands, cert: Some(cert), pack_start })
+    Ok(Request { commands, cert: Some(cert), pack_start, op: None })
 }
 
 fn parse_command(line: &str) -> Result<Command, String> {
@@ -147,7 +159,9 @@ impl<'a> Walk<'a> {
     /// walk (pack::connected_in).
     fn connected(&mut self, new: &Oid, work: &mut store::Work) -> Result<Result<(), String>, String> {
         if self.known.is_none() {
-            let tips: Vec<Oid> = store::list_refs(self.repo).into_iter().map(|(_, o)| o).collect();
+            // The refs, and the tips staged for the repo (upload.rs), which
+            // were shown whole as a ref's tip is when it is set.
+            let tips: Vec<Oid> = store::list_refs(self.repo).into_iter().map(|(_, o)| o).chain(upload::staged_tips(self.repo)).collect();
             self.known = Some(pack::history_in(self.objects, &tips, work)?);
         }
         let known = self.known.as_mut().expect("read above");
@@ -327,6 +341,10 @@ pub fn prepare(repo: &str, request: &Request, body: &[u8], check: &mut dyn FnMut
 
 fn read_and_check(repo: &str, request: &Request, body: &[u8], meter: &mut pack::Meter) -> Result<Checked, String> {
     let pack_bytes = body.get(request.pack_start..).unwrap_or(&[]);
+    if let Some(op) = &request.op {
+        let done = upload::prepare(repo, op, pack_bytes, meter)?;
+        return Ok(Checked { pack: None, verdicts: Vec::new(), job: 0, instructions: meter.instructions(), op: Some(done) });
+    }
     let pack = match pack_bytes.is_empty() {
         true => None,
         false => Some(pack::read(pack_bytes, meter)?),
@@ -346,7 +364,7 @@ fn read_and_check(repo: &str, request: &Request, body: &[u8], meter: &mut pack::
         Some(tip) => jobs::carried_bytes(repo, &tip, |oid| objects.get(oid), &mut work)?,
         None => 0,
     };
-    Ok(Checked { pack, verdicts, job, instructions: meter.instructions() })
+    Ok(Checked { pack, verdicts, job, instructions: meter.instructions(), op: None })
 }
 
 /// A push read and checked (`prepare`), to be charged and then applied
@@ -357,6 +375,8 @@ pub struct Checked {
     verdicts: Vec<Result<(), String>>,
     job: u64,
     instructions: u64,
+    /// An upload's request, read (upload.rs).
+    op: Option<upload::Done>,
 }
 
 impl Checked {
@@ -396,7 +416,8 @@ fn deploy_tip(repo: &str, request: &Request, verdicts: &[Result<(), String>]) ->
 /// The bytes a push is charged for and its repo's rent counts: what its
 /// pack adds to the store, and never less than the request's own bytes.
 pub fn billed_bytes(body: &[u8], checked: &Checked) -> u64 {
-    (body.len() as u64).max(checked.pack.as_ref().map_or(0, pack::Prepared::stored_bytes))
+    let stored = checked.pack.as_ref().map_or(0, pack::Prepared::stored_bytes) + checked.op.as_ref().map_or(0, upload::Done::stored_bytes);
+    (body.len() as u64).max(stored)
 }
 
 /// What reading a push's pack cost, in cycles (`Cover::charge`).
@@ -415,7 +436,10 @@ pub fn handle(repo: &str, request: Request, checked: Checked) -> Outcome {
     let mut report = Vec::new();
     let mut deploy_commit = None;
     let commands = request.commands;
-    let Checked { pack, verdicts, .. } = checked;
+    let Checked { pack, verdicts, op, .. } = checked;
+    if let Some(done) = op {
+        return Outcome { report: upload::handle(done), deploy_commit: None };
+    }
     if let Some(pack) = pack {
         pack.store();
     }
@@ -450,6 +474,9 @@ pub fn handle(repo: &str, request: Request, checked: Checked) -> Outcome {
         match applied {
             Ok(set) => {
                 moved.push(cmd.refname.clone());
+                if let Some(tip) = set {
+                    upload::landed(repo, &[tip]);
+                }
                 // If this push moved the deploy branch and a deploy is
                 // configured, hand the tip back for the caller to build
                 // and install (first slice of m4), unless votes are
@@ -588,7 +615,7 @@ mod tests {
             Command { old: None, new: Some(tip), refname: "HEAD".into() },
             Command { old: None, new: Some(tip), refname: "refs/tags/v1".into() },
         ];
-        let out = apply("ref-outside", Request { commands, cert: None, pack_start: 0 }, &[]);
+        let out = apply("ref-outside", Request { commands, cert: None, pack_start: 0, op: None }, &[]);
         let report = String::from_utf8(out.report).unwrap();
         assert!(report.contains("ng HEAD refname must start with refs/"), "{report}");
         assert!(report.contains("ok refs/tags/v1"), "{report}");
@@ -618,7 +645,7 @@ mod tests {
         store::set_ref(repo, &branch, c1).unwrap();
         let push = |old: Oid, new: Oid| {
             let commands = vec![Command { old: Some(old), new: Some(new), refname: branch.clone() }];
-            apply(repo, Request { commands, cert: None, pack_start: 0 }, &[]).deploy_commit
+            apply(repo, Request { commands, cert: None, pack_start: 0, op: None }, &[]).deploy_commit
         };
         assert_eq!(push(c1, c2), Some(c2), "no votes required: the tip deploys");
         assert!(crate::mirror::set_approved(repo, 1, Some(Vec::new())));
@@ -652,7 +679,7 @@ mod tests {
             let body = format!("tree {tree}\nparent {}\n\n{}\n", store::oid_hex(&c1), "m".repeat(MESSAGE));
             let c2 = store::put_object(ObjectType::Commit, body.as_bytes());
             let commands = vec![Command { old: Some(c1), new: Some(c2), refname: branch }];
-            prepare(repo, &Request { commands, cert: None, pack_start: 0 }, &[], check)
+            prepare(repo, &Request { commands, cert: None, pack_start: 0, op: None }, &[], check)
                 .map(|checked| checked.instructions())
                 .map_err(|(report, _)| String::from_utf8_lossy(&report).into_owned())
         };
@@ -684,7 +711,7 @@ mod tests {
         };
         let cmd = |old: Option<Oid>, new: Option<Oid>, name: &str| Command { old, new, refname: name.into() };
         let push = |commands: Vec<Command>| {
-            String::from_utf8(apply("ff-rule", Request { commands, cert: None, pack_start: 0 }, &[]).report).unwrap()
+            String::from_utf8(apply("ff-rule", Request { commands, cert: None, pack_start: 0, op: None }, &[]).report).unwrap()
         };
         // The rule itself.
         let report = push(vec![cmd(Some(c2), Some(other), &branch)]);
@@ -729,7 +756,7 @@ mod tests {
         let (t, p1, p2) = (store::oid_hex(&tree), store::oid_hex(&c1), store::oid_hex(&c2));
         let forged = store::put_object(ObjectType::Commit, format!("tree {t}\nparent {p1}\nauthor a <a@a> 0 +0000\nparent {p2}\n\nback\n").as_bytes());
         let commands = vec![Command { old: Some(c2), new: Some(forged), refname: branch.clone() }];
-        let report = String::from_utf8(apply("late-parent", Request { commands, cert: None, pack_start: 0 }, &[]).report).unwrap();
+        let report = String::from_utf8(apply("late-parent", Request { commands, cert: None, pack_start: 0, op: None }, &[]).report).unwrap();
         assert!(report.contains(&format!("ng {branch}")), "{report}");
         assert_eq!(store::get_ref("late-parent", &branch), Some(c2));
     }

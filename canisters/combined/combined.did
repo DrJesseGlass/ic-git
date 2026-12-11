@@ -433,8 +433,12 @@ type SiteConfig = record { root : text; domains : vec text };
 // git-side record, in a fixed order, a page at a time, and the digest
 // each side computes over its copy.
 type Kind = variant { Repos; Refs; Objects; Tokens; Labels; Sites };
-type Cursor = record { kind : Kind; after : opt blob };
-type Record = record { kind : Kind; key : blob; value : blob };
+// With offset: the next slice of the record at after, from that byte of
+// its value. An object too large for a page crosses in slices, a page
+// each (part: where the slice starts, and the value's whole length).
+type Cursor = record { kind : Kind; after : opt blob; offset : opt nat64 };
+type Part = record { offset : nat64; total : nat64 };
+type Record = record { kind : Kind; key : blob; value : blob; part : opt Part };
 type Page = record { records : vec Record; next : opt Cursor };
 type ResultPage = variant { Ok : Page; Err : text };
 type Restreamed = record {
@@ -519,6 +523,9 @@ service : {
   icrc21_canister_call_consent_message : (icrc21_consent_message_request) -> (icrc21_consent_message_response);
 
   // git smart-HTTP surface (called by the HTTP gateway)
+  // A push too large for one request is uploaded through git-receive-pack
+  // first, in requests of its own (no new method; docs/TENANCY.md, "Large
+  // histories"; tools/ic-upload.mjs)
   http_request : (HttpRequest) -> (HttpResponse) query;
   http_request_update : (HttpRequest) -> (HttpResponse);
   http_request_streaming_callback : (StreamingCallbackToken) -> (StreamingCallbackHttpResponse) query;
