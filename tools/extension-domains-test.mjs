@@ -162,7 +162,7 @@ const TYPES = ['main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font
   const answers = pages.match(/return \{[^;]*\};/g) || [];
   for (const r of answers) assert.ok(/^return \{ cancel: true \};$/.test(r) || /keep\(d\.responseHeaders\)|responseHeaders: headers/.test(r), 'Firefox: the page listener answers ' + r + ' unstripped');
   assert.match(pages, /const headers = keep\(d\.responseHeaders\)/, 'Firefox pages keep the headers');
-  assert.match(ff, /return \{ responseHeaders: keep\(d\.responseHeaders\) \};\n\}, DOMAIN_FILTER, \['blocking', 'responseHeaders'\]\);/, 'Firefox: no strip on a domain\'s other responses');
+  assert.match(ff, /return domainAt\(d\.url\) \? \{ responseHeaders: keep\(d\.responseHeaders\) \} : \{\};\n\}, DOMAIN_FILTER, \['blocking', 'responseHeaders'\]\);/, 'Firefox: no strip on a domain\'s other responses');
   console.log('PASS  both packages strip ' + STRIP.join(', ') + ' from every covered page and every response at each domain');
 }
 
@@ -174,7 +174,9 @@ const TYPES = ['main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font
     const src = read(file);
     const a = src.indexOf('const HOSTS'), b = src.indexOf(end);
     assert.ok(a >= 0 && b > a, file + ': the definitions');
-    return new Function('Verifier', 'chrome', 'browser', src.slice(a, b) + '\nreturn { ' + names.join(', ') + ' };')(Verifier, {}, { permissions: { contains: async () => true, onAdded: { addListener() {} }, onRemoved: { addListener() {} } }, action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} } });
+    // After site-hosts.js, which both workers load first; it knows no site
+    // host here.
+    return new Function('Verifier', 'chrome', 'browser', read('../extension/site-hosts.js') + '\n' + src.slice(a, b) + '\nreturn { ' + names.join(', ') + ' };')(Verifier, {}, { permissions: { contains: async () => true, onAdded: { addListener() {} }, onRemoved: { addListener() {} } }, action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} }, storage: { local: { get: async () => ({}), set: async () => {} } } });
   };
   const chrome = run('../extension/background.js', '// Session rule ids: one per site', ['siteOf', 'entryRegex']);
   const firefox = run('../extension-firefox/background.js', '// --- state', ['siteOf', 'FILTER']);

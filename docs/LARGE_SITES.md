@@ -177,25 +177,39 @@ Considered and set aside:
   and saves about $0.10 a year per site of the benchmark's size. Not worth
   the coupling.
 
-### What the verifier needs
+### The verifier
 
-core/verifier.js judges a page's backends today (`judge`: system,
-approved, governed, immutable, ungoverned, unreadable). A site host is
-judged as the page's own canister:
+Built 2026-12-11, in core 1.2.0 and extensions 0.5.0 (docs/EXTENSION.md,
+"Site hosts"). A site host is read as one, and its page checked, in
+three steps:
 
 1. `read_state` (certified): its only controller is the pinned git
-   canister, and its module hash is the site host module a registry
-   record names (`ic-git#site-host`, one per release, written as
-   `ic-git#git` is). Otherwise it is not an ic-git site.
-2. `/.well-known/ic-git-site` (certified by the gateway, served by that
-   module): the repo and commit it serves.
-3. The `<repo>#site` record names that commit, and the bytes served are
-   the blobs of that commit, as the checks compare them today.
+   canister. Otherwise it is not an ic-git site host (`readSiteHost`,
+   check H1).
+2. `/.well-known/ic-git-site`: the repo and commit it serves, and the
+   git canister that copied them, which must be the pinned one (H2).
+   The core checks this answer's IC-Certificate itself (HTTP
+   certification v2, against the IC's root key), rather than taking the
+   gateway's word. A lying gateway could otherwise run one recorded site
+   at another site's host, on that host's origin.
+3. The `<repo>#site` record, and the page the host serves, checked as at
+   any host: the page must be the record's. If the host serves another
+   commit, whose page is the same, the check says so (a copy under way
+   after a push). The page's objects are read from the git canister.
 
-The core gains a function, not a changed one: a minor release by
-core/RELEASES, and an extension release after it. No new pin: the
-module hashes come from records, so a site host release needs no
-extension release.
+Its module is judged with the site's backends (`judge`). A canister the
+git canister alone controls is a site host: approved when it runs the
+module the `ic-git#site-host` record names, governed (warned) otherwise.
+A release under way therefore warns rather than stops. The core gained
+functions, not changed ones: a minor release. No new pin: the module
+hashes come from records, so a site host release needs no extension
+release.
+
+The extensions learn which canisters are site hosts: a page at an icp0.io
+host that says it is an ic-git site is held or runs no script until its
+canister is read, and a site host found so is covered from then on.
+Nothing in the loader changed: it runs a page on its own origin, which a
+site host exists to give up.
 
 ## 2. Bodies past the reply limit
 
@@ -485,9 +499,11 @@ The work, each leg one pull request, each usable alone:
    code (`crates/serve`); create, copy, commit, upgrade and delete from
    the git canister; cycles from the owner; the `ic-git#site-host`
    record from the release.
-4. **The verifier.** `judge` for site hosts, `/.well-known/ic-git-site`,
-   the loader and both extensions; a core minor release and an extension
-   release.
+4. **The verifier.** Built 2026-12-11: `readSiteHost` and `verify` with
+   `siteHost`, which check `/.well-known/ic-git-site`'s certificate in
+   the core, and `judge` for site hosts (core 1.2.0); both extensions
+   learn site hosts and cover them as pinned domains (0.5.0, to be
+   released). The loader needed nothing.
 5. **Domains and names on site hosts.** `set_site_domains` routed to the
    site host; ic-name-service resolving to site hosts.
 6. **History at scale**, found by leg 1's measurements: a persisted

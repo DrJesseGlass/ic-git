@@ -154,7 +154,9 @@ const lastBadge = (log, tabId) => {
 };
 const load = (file, names, store = {}, extra = {}) => {
   const log = [];
-  const src = read(file);
+  // Each worker loads site-hosts.js first (Chrome's importScripts, the
+  // Firefox manifest's background scripts).
+  const src = read(file.replace(/[^/]+$/, 'site-hosts.js')) + '\n' + read(file);
   const ret = '\nreturn { ' + names.map(n => n + ': typeof ' + n + ' === "undefined" ? undefined : ' + n).join(', ') + ' };';
   const w = new Function('Verifier', 'chrome', 'browser', 'importScripts', src + ret)(Verifier, api(log, store, extra), api(log, store, extra), () => {});
   return { w, log, store };

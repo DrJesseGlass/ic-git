@@ -1,5 +1,6 @@
-// ic-git verifier -- content script, at document_start on /site/ pages
-// and on every page of a domain the core pins.
+// ic-git verifier -- content script, at document_start on /site/ pages,
+// on every page of a domain the core pins, and on every page of a site
+// host the background has found (registered by site-hosts.js).
 // Shared by the Chrome and Firefox extensions (tools/sync-core.mjs copies
 // it into extension-firefox/); what differs is who replaces the page.
 //

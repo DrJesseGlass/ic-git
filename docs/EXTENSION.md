@@ -15,9 +15,11 @@ origin, cannot offer. This is the F2 rung of VISION.md.
 
 Scope: pages under `/site/` on `umobs-yiaaa-aaaab-agyrq-cai.raw.icp0.io`
 (ic-git) and `34koz-jyaaa-aaaab-ahejq-cai.raw.icp0.io` (its git canister),
-which covers the console (`ic-git`) and ic-vote, and every page at the
-domains the core pins: `ic-git.com`, the console's home. Nothing to do
-when a page verifies; an unmissable stop when it does not.
+which covers the console (`ic-git`) and ic-vote, every page at the
+domains the core pins (`ic-git.com`, the console's home), and every page
+of a site host, a site's own canister at `<id>.icp0.io` (below, "Site
+hosts"). Nothing to do when a page verifies; an unmissable stop when it
+does not.
 
 Two hosts because of the canister split (docs/CANISTER_SPLIT.md): ic-git
 serves the sites until the cut, the git canister after, and ic-git then
@@ -81,6 +83,77 @@ A domain that is not pinned is not covered: nothing of the extension
 runs there. Adding one takes a package release (the manifest's host
 permission and content scripts, and the static rules below, which
 `tools/extension-domains-test.mjs` holds to the core's list).
+
+## Site hosts
+
+A site may also have a site host (docs/LARGE_SITES.md, section 1). This
+is a canister of its own that the git canister creates, installs and
+alone controls. It serves the site at `https://<id>.icp0.io`, an origin
+of its own with no sandbox, as an app needs. Any site may have one, so
+site hosts are not pinned: each extension learns them, from 0.5.0
+(`site-hosts.js`, shared by both workers).
+
+- **Found.** Every page a site host serves says what it is
+  (`X-Ic-Git-Repo`). A page or frame that says so, at an icp0.io host
+  the extension does not know, runs no script and keeps no header that
+  acts. In Chrome this is static rule 18, a rule on a response header
+  (Chrome 128 and later); in Firefox, the first header listener. Its
+  canister is then read with the core's `readSiteHost`. It is a site
+  host only if a certified `read_state` shows the pinned git canister as
+  its only controller, and its own answer at `/.well-known/ic-git-site`
+  names a repo, a commit and that git canister. The core checks that
+  answer's certificate itself, so a gateway cannot pass one site off at
+  another's host.
+- **Covered.** A site host found so is known from then on, across
+  restarts (`storage.local`), and covered as a pinned domain is:
+  - its root (`/` or `/index.html`) is its repo's entrypoint, and every
+    other page there runs no script;
+  - it gets the same stripped headers, and its service workers (and, in
+    Chrome, their caches) are cleared;
+  - there is no "open anyway".
+
+  But the page is checked where it is: `verify` with `siteHost` reads
+  the repo from the host's certified answer, the page from the host,
+  and its objects from the git canister. Its pinned policy carries no
+  sandbox, so the page keeps its origin.
+
+  Its cookies are cleared when it is found: until then only its pages
+  and frames lose the headers that act, not what they load (a favicon's
+  cookie stays), and once it is covered no response of it may set one. Its other spellings are stopped, as the two hosts' are: the raw
+  host, another gateway domain, a prefix, a trailing dot, a port. Frames
+  of it are stopped too, and plain http is asked for over https. These
+  are dynamic rules in both browsers, and its content scripts are
+  registered (`scripting`).
+
+  The tab it was found in loads it again, covered. Chrome reloads the
+  tab. Firefox holds the first answer and asks for the same address
+  again, so nothing of that answer reaches the tab.
+- **Not one.** A canister that says it is an ic-git site but is not a
+  site host (another controller, or no certified answer) keeps running
+  nothing, with a "!" badge. A canister another controller holds is not
+  read again for an hour; one that could not be read is read at the
+  next page.
+- **Gone.** The ten-minute refresh reads the known ones again. It
+  forgets one the git canister no longer controls alone (the host was
+  deleted, or its site's host turned off).
+
+What this cannot catch: a page whose header was stripped on the way, at
+a site host this browser has never seen. Nothing marks it, so it loads
+as any page does. Once a host is known, it is covered whatever its pages
+say.
+
+A site host's backends are judged as any site's ("What the page talks
+to"), with the site host among them. `judge` calls a canister that the
+git canister alone controls a site host. It is approved when it runs the
+module the `ic-git#site-host` record names, and governed, with a warning,
+otherwise (a release under way). The module hashes come from records, so
+a site host release needs no extension release.
+
+Permissions: from 0.5.0 Chrome asks for `https://*.icp0.io/*`,
+`webRequest` (to hear a page's header) and `scripting`, so the update
+asks the user to approve it again. Firefox has asked for `*.icp0.io`
+since 0.2.0, and asks for `scripting` from 0.5.0. Where `*.icp0.io` is
+not granted, Firefox's badge says that no site host is checked.
 
 ## What it checks
 
@@ -466,6 +539,39 @@ decoded as other text.
   pages and on every other response at each domain; each
   worker's own `siteOf`, run against Chrome's entrypoint rule; and the
   console's home to the domain pinned to `ic-git`.
+- `node tools/extension-site-hosts-test.mjs` holds both packages to
+  what they promise about site hosts, offline. It covers:
+  - which URLs are a site host's, and which its entrypoint;
+  - Chrome's rule 18, on every page and frame that says it is an ic-git
+    site, and on nothing else;
+  - the dynamic rules for a known host, against each spelling of it,
+    with and without Chrome's header rules;
+  - learning one, over stubbed browser APIs: stored, its rules and
+    content scripts made, its workers and cookies cleared, one read for
+    two pages; one that is not a site host not read again for an hour,
+    and an unreadable one read again;
+  - reading the known ones again, which forgets one the git canister no
+    longer controls alone;
+  - each worker's own reading of a site host's URLs, and Firefox's
+    claims listener coming first;
+  - and the manifests.
+- `tools/e2e-local.sh`, section "site hosts", reads the local site host
+  that the git canister made with the core's `readSiteHost`, against
+  the replica's root key. The core takes it for a site host of that git
+  canister, and of no other.
+- No site host is live on mainnet yet, so the browser suites have no
+  site host case. Each step was checked by hand on 2026-12-11, in Chrome
+  for Testing 159 and Firefox 162, headless, with a local server answering
+  for a mainnet canister that is not a site host, the ICP ledger
+  (`ryjl3-tyaaa-aaaaa-aaaba-cai`):
+  - its page, claiming the header, ran no script, and the canister was
+    read and refused;
+  - marked known, its root was checked and stopped, its other pages were
+    covered, its raw host was stopped, and http was upgraded;
+  - with `readSiteHost` stubbed, it was learned, and the tab loaded it
+    again, covered, with no cookie kept;
+  - with `verify` stubbed too, the written page ran its pinned script at
+    its own origin (not `null`), and Chrome's badge said OK.
 - `node tools/extension-hosts-test.mjs` holds both packages to the two
   hosts, offline: the no-script policy on every page and frame of each,
   at every path, with or without a user name in the URL, and HTML typing
@@ -584,6 +690,25 @@ Measured on 2026-11-25, in Chrome for Testing 158.0.8127.88 and Firefox 160.0.1:
     another charset keeps it through `document.open()`: the checked page
     was written into an ISO-2022-JP document.
 
+Measured on 2026-12-11, in Chrome for Testing 159.0.8154.59 and Firefox
+162, headless, with a local server answering for a canister's icp0.io
+host:
+
+17. A static rule with a `responseHeaders` condition (Chrome 128 and
+    later) acts on a main frame's response: rule 18 set the no-script
+    policy and stripped the page's `Set-Cookie`, though not a cookie on
+    the page's favicon, which it does not cover.
+18. In Firefox, a blocking `onHeadersReceived` listener that answers
+    `redirectUrl` drops its own header changes, and those of every
+    listener heard after it. The response's cookie is still stored.
+    Header changes from a listener heard before it do apply (Firefox's
+    `WebRequest.sys.mjs`, `applyChanges`, which applies results in
+    listener order and returns at a redirect). Hence the claims listener
+    comes first.
+19. `scripting.registerContentScripts` with `persistAcrossSessions`, and
+    dynamic `declarativeNetRequest` rules with `requestDomains`,
+    `excludedRequestDomains` and `regexFilter`, work in both.
+
 ## The extension's own package, on chain
 
 Each package is checked against the chain the way the loader is: its file
@@ -695,6 +820,9 @@ where 0.3.0 still pins the first two and, since the handover of
 2026-11-29, judges both canisters "ungoverned". It asks for three
 permissions more: the `ic-git.com` host and `browsingData` in both, and
 `declarativeNetRequest` in Firefox (docs/STORE.md).
+0.5.0, not yet published, carries the core as package 1.2.0 and learns
+site hosts ("Site hosts"). It asks for `scripting` in both, and in Chrome
+for `webRequest` and the `*.icp0.io` host, and needs Chrome 128.
 
 | Date | Package | Version | Commit | sha256 of SHA256SUMS | Registry tx | Chrome store id |
 |---|---|---|---|---|---|---|
@@ -732,6 +860,11 @@ permissions more: the `ic-git.com` host and `browsingData` in both, and
   pin in the core and a package release; until then the old pin judges
   ic-git "ungoverned", which is the safe direction. Twice so far: the
   handovers of 2026-11-29 and 2026-12-09, both pinned by 0.4.0.
+- Browser cases at a site host, in `tools/extension-test.mjs` and
+  `tools/extension-firefox-test.mjs`, once one is live on mainnet: found
+  on a first visit, the tab loaded again covered, the page run at its own
+  origin with a wallet, tampering stopped, and its other spellings
+  stopped. Until then the steps were checked by hand (Testing).
 - The K-of-N attestations (docs/ATTESTATION.md) behind the same stop page.
 - Safari (no `filterResponseData`; CSP injection unexamined), other
   hosting, and pages outside `/site/`.

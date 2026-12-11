@@ -80,12 +80,14 @@ jobs:
       - name: Offline tests
         run: |
           node tools/certified-test.mjs
+          node tools/site-host-test.mjs
           node tools/core-releases-test.mjs
           node tools/cycles-watch-test.mjs
           node tools/loader-test.mjs --offline
           node tools/extension-sums-test.mjs
           node tools/extension-domains-test.mjs
           node tools/extension-hosts-test.mjs
+          node tools/extension-site-hosts-test.mjs
           node tools/console-routes-test.mjs
           node tools/browser-diff-test.mjs
           node tools/verify-test.mjs

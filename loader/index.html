@@ -4230,9 +4230,13 @@ var NobleBls = (() => {
 // scripts and styles (docs/EXTENSION.md), and
 // Verifier.readCanisterState(canisterId, options) -> a canister's module
 // hash and controllers out of a certificate the IC signed (docs/CERTIFIED.md),
-// and Verifier.checkBackends(repo, options) -> which canisters a verified
-// page may call, judged from those reads (docs/GOVERNANCE.md, section 4).
-// The last two need core/bls12-381.js loaded first (a vendored verifier,
+// Verifier.readSiteHost(canisterId, options) -> whether a canister is a site
+// host of the git canister, and which repo and commit it serves, from its
+// certified state and its own certified answer (docs/LARGE_SITES.md,
+// section 1), and Verifier.checkBackends(repo, options) -> which canisters
+// a verified page may call, judged from those reads (docs/GOVERNANCE.md,
+// section 4). verify({ siteHost }) checks a site where its site host
+// serves it. The last three need core/bls12-381.js loaded first (a vendored verifier,
 // tools/vendor-bls.mjs); without it a certificate is reported unverified,
 // never trusted.
 //
@@ -4252,7 +4256,7 @@ var NobleBls = (() => {
 // fails until VERSION and core/RELEASES say so (`--release`).
 const Verifier = (() => {
   'use strict';
-  const VERSION = '1.1.0';
+  const VERSION = '1.2.0';
   const te = new TextEncoder(), td = new TextDecoder();
   // The IC's DER wrapping of a 96-byte BLS12-381 G2 public key: a fixed
   // 37-byte prefix, the algorithm identifier, then the key.
@@ -4313,6 +4317,8 @@ const Verifier = (() => {
   const APP_SUFFIX = '#app'; // provenance.rs::APP_KEY_SUFFIX: (commit, sha256 of the installed module)
   const CANISTER_KEY = 'ic-git#canister'; // provenance.rs::CANISTER_KEY: what ic-git itself runs
   const GIT_KEY = 'ic-git#git'; // keys.rs::GIT_CANISTER_KEY: what the git canister runs
+  const SITE_HOST_KEY = 'ic-git#site-host'; // keys.rs::SITE_HOST_KEY: the module the git canister installs in a site host
+  const WELL_KNOWN = '/.well-known/ic-git-site'; // ic_git_serve::host::WELL_KNOWN: what a site host says it serves
   // The NNS root canister: the one controller of the system canisters a page
   // may call (the ledgers, the cycles minting canister).
   const NNS_ROOT = 'r7inp-6aaaa-aaaaa-aaabq-cai';
@@ -4793,8 +4799,28 @@ function unverifiableSubresource(servedPath, body) {
   }
   const uleb = n => { const o = []; do { let b = n & 0x7f; n = Math.floor(n / 128); if (n) b |= 0x80; o.push(b); } while (n); return o; };
   const textArg = s => { const u = te.encode(s); return Uint8Array.from([...te.encode('DIDL'), 0, 1, 0x71, ...uleb(u.length), ...u]); };
-  // Candid replies: opt, vec, record over text and nat8 -- all get_object
-  // and get_site return. A record decodes to its field values in id order.
+  // A Candid field's id: the hash of its name.
+  const idlHash = s => { let h = 0; for (const c of te.encode(s)) h = (Math.imul(h, 223) + c) >>> 0; return h; };
+  // The argument of http_request for a GET of `url` with no headers or
+  // body: record { method : text; url : text; headers : vec record { text;
+  // text }; body : blob }, its fields in id order.
+  function httpGet(url) {
+    const text = s => { const u = te.encode(s); return [...uleb(u.length), ...u]; };
+    const fields = [['method', [0x71], text('GET')], ['url', [0x71], text(url)], ['headers', [2], [0]], ['body', [1], [0]]]
+      .map(([name, type, value]) => ({ id: idlHash(name), type, value })).sort((a, b) => a.id - b.id);
+    return Uint8Array.from([...te.encode('DIDL'), 4,
+      0x6c, fields.length, ...fields.flatMap(f => [...uleb(f.id), ...f.type]), // 0: the record
+      0x6d, 0x7b, // 1: vec nat8
+      0x6d, 3, // 2: vec of 3
+      0x6c, 2, 0, 0x71, 1, 0x71, // 3: record { text; text }
+      1, 0, ...fields.flatMap(f => f.value)]);
+  }
+  // Candid replies: opt, vec, record and variant over text, nat8, nat16,
+  // nat and bool -- what get_object, get_site and http_request return -- with
+  // func types in the table so long as no value of one is read (an
+  // HttpResponse's streaming strategy, absent here). A record decodes to
+  // its field values in id order, with `ids` naming each (field() reads one
+  // by name); a variant to { index, value }.
   function candid(b) {
     if (td.decode(b.subarray(0, 4)) !== 'DIDL') throw new Error('reply is not candid');
     let p = 4;
@@ -4803,21 +4829,36 @@ function unverifiableSubresource(servedPath, body) {
     for (let n = leb(); n--;) {
       const op = leb(true);
       if (op === -18 || op === -19) table.push({ op, of: leb(true) });
-      else if (op === -20) { const f = []; for (let m = leb(); m--;) f.push([leb(), leb(true)]); table.push({ op, f }); }
-      else throw new Error('candid: unsupported type ' + op);
+      else if (op === -20 || op === -21) { const f = []; for (let m = leb(); m--;) f.push([leb(), leb(true)]); table.push({ op, f }); }
+      else if (op === -22) {
+        // func: its argument and result types, then its annotations.
+        for (let k = 0; k < 2; k++) for (let m = leb(); m--;) leb(true);
+        const notes = leb();
+        p += notes;
+        table.push({ op });
+      } else throw new Error('candid: unsupported type ' + op);
     }
     const types = []; for (let n = leb(); n--;) types.push(leb(true));
     const val = t => {
       if (t === -15) { const l = leb(), s = td.decode(b.subarray(p, p + l)); p += l; return s; }
       if (t === -5) return b[p++];
+      if (t === -6) { const v = b[p] | (b[p + 1] << 8); p += 2; return v; }
+      if (t === -3) return leb();
+      if (t === -2) { const v = b[p++]; if (v > 1) throw new Error('candid: bad bool'); return v === 1; }
       const e = table[t];
       if (e && e.op === -18) return b[p++] ? val(e.of) : null;
       if (e && e.op === -19) { const l = leb(); if (e.of === -5) { const r = b.slice(p, p + l); p += l; return r; } return Array.from({ length: l }, () => val(e.of)); }
-      if (e && e.op === -20) return e.f.map(([, ft]) => val(ft));
+      if (e && e.op === -20) { const r = e.f.map(([, ft]) => val(ft)); r.ids = e.f.map(([id]) => id); return r; }
+      if (e && e.op === -21) { const i = leb(); if (i >= e.f.length) throw new Error('candid: bad variant'); return { index: i, value: val(e.f[i][1]) }; }
       throw new Error('candid: cannot read type ' + t);
     };
     return types.map(val);
   }
+  const field = (rec, name) => {
+    const i = Array.isArray(rec) && rec.ids ? rec.ids.indexOf(idlHash(name)) : -1;
+    if (i < 0) throw new Error('candid: no field ' + name);
+    return rec[i];
+  };
   function cborEnc(v) {
     const out = [0xd9, 0xd9, 0xf7];
     const head = (mt, n) => { n = BigInt(n); if (n < 24n) out.push((mt << 5) | Number(n)); else { const w = n < 256n ? 1 : n < 65536n ? 2 : n < 4294967296n ? 4 : 8; out.push((mt << 5) | { 1: 24, 2: 25, 4: 26, 8: 27 }[w]); for (let i = w - 1; i >= 0; i--) out.push(Number((n >> BigInt(8 * i)) & 255n)); } };
@@ -4851,10 +4892,10 @@ function unverifiableSubresource(servedPath, body) {
     };
     return item();
   }
-  // Asked of the canister that serves the site (`host`, set by verify).
-  async function query(o, method, arg) {
-    const id = o.host || o.canister;
-    const content = { request_type: 'query', sender: Uint8Array.of(4), canister_id: principalBytes(id), method_name: method, arg: textArg(arg), ingress_expiry: BigInt(Date.now() + 240_000) * 1_000_000n };
+  // Asked of the canister that serves the site (`host`, set by verify), or
+  // of `id`. `arg` is text, or a Candid argument already encoded.
+  async function query(o, method, arg, id = o.host || o.canister) {
+    const content = { request_type: 'query', sender: Uint8Array.of(4), canister_id: principalBytes(id), method_name: method, arg: typeof arg === 'string' ? textArg(arg) : arg, ingress_expiry: BigInt(Date.now() + 240_000) * 1_000_000n };
     const r = await o.fetch(o.icApi + '/api/v2/canister/' + id + '/query', { method: 'POST', headers: { 'content-type': 'application/cbor' }, body: cborEnc({ content }), signal: AbortSignal.timeout(TIMEOUT_MS) });
     if (!r.ok) throw new Error(method + ': HTTP ' + r.status);
     const res = cbor(new Uint8Array(await r.arrayBuffer()));
@@ -4946,6 +4987,34 @@ function unverifiableSubresource(servedPath, body) {
     try { return NobleBls.shortSignatures.verify(sig, NobleBls.shortSignatures.hash(msg), key); } catch { return false; }
   }
 
+  // The key that must have signed a certificate about canister `cid`. A
+  // canister on an application subnet comes with a delegation: a
+  // certificate signed by the root key that names the subnet's key and the
+  // canister ranges it speaks for. One without (an NNS canister) is signed
+  // by the root key itself. Either way the chain ends at the pinned key and
+  // nowhere else. { key, subnet }, or it throws.
+  async function delegatedKey(cert, cid, o) {
+    let key = blsKey(unhex(o.rootKey)), subnet = null;
+    if (cert.delegation) {
+      const d = cert.delegation;
+      if (!(d.subnet_id instanceof Uint8Array) || !(d.certificate instanceof Uint8Array)) throw new Error('delegation is malformed');
+      const dc = cbor(d.certificate);
+      if (dc.delegation) throw new Error('delegation certificate carries a delegation of its own, which the spec forbids');
+      if (!await signedRoot(dc.tree, dc.signature, key)) throw new Error('delegation certificate is not signed by the NNS root key');
+      const pk = lookup(dc.tree, ['subnet', d.subnet_id, 'public_key']);
+      if (pk.status !== 'found') throw new Error('delegation certificate shows no public key for the subnet');
+      const ranges = lookup(dc.tree, ['subnet', d.subnet_id, 'canister_ranges']);
+      if (ranges.status !== 'found') throw new Error('delegation certificate shows no canister ranges for the subnet');
+      const list = cbor(ranges.value);
+      if (!Array.isArray(list) || !list.every(r => Array.isArray(r) && r.length === 2 && isBytes(r[0]) && isBytes(r[1]))) throw new Error('delegation certificate\'s canister ranges are not pairs of byte strings');
+      const inRange = list.some(([lo, hi]) => cmpBytes(lo, cid) <= 0 && cmpBytes(cid, hi) <= 0);
+      if (!inRange) throw new Error('the canister is outside the ranges the subnet is delegated');
+      key = blsKey(pk.value);
+      subnet = principalText(d.subnet_id);
+    }
+    return { key, subnet };
+  }
+
   async function readCanisterState(canisterId, options) {
     const o = { ...DEFAULTS, ...options };
     o.fetch = o.fetch || globalThis.fetch.bind(globalThis);
@@ -4972,31 +5041,11 @@ function unverifiableSubresource(servedPath, body) {
     }
     check('C1', true, 'read the canister\'s certified state', 'read_state at ' + new URL(o.icApi).host);
 
-    // The key that must have signed this certificate. A canister on an
-    // application subnet comes with a delegation: a certificate signed by
-    // the root key that names the subnet's key and the canister ranges it
-    // speaks for. One without (an NNS canister) is signed by the root key
-    // itself. Either way the chain ends at the pinned key and nowhere else.
     let key;
     try {
-      key = blsKey(unhex(o.rootKey));
-      if (cert.delegation) {
-        const d = cert.delegation;
-        if (!(d.subnet_id instanceof Uint8Array) || !(d.certificate instanceof Uint8Array)) throw new Error('delegation is malformed');
-        const dc = cbor(d.certificate);
-        if (dc.delegation) throw new Error('delegation certificate carries a delegation of its own, which the spec forbids');
-        if (!await signedRoot(dc.tree, dc.signature, key)) throw new Error('delegation certificate is not signed by the NNS root key');
-        const pk = lookup(dc.tree, ['subnet', d.subnet_id, 'public_key']);
-        if (pk.status !== 'found') throw new Error('delegation certificate shows no public key for the subnet');
-        const ranges = lookup(dc.tree, ['subnet', d.subnet_id, 'canister_ranges']);
-        if (ranges.status !== 'found') throw new Error('delegation certificate shows no canister ranges for the subnet');
-        const list = cbor(ranges.value);
-        if (!Array.isArray(list) || !list.every(r => Array.isArray(r) && r.length === 2 && isBytes(r[0]) && isBytes(r[1]))) throw new Error('delegation certificate\'s canister ranges are not pairs of byte strings');
-        const inRange = list.some(([lo, hi]) => cmpBytes(lo, cid) <= 0 && cmpBytes(cid, hi) <= 0);
-        if (!inRange) throw new Error('the canister is outside the ranges the subnet is delegated');
-        key = blsKey(pk.value);
-        out.subnet = principalText(d.subnet_id);
-      }
+      const k = await delegatedKey(cert, cid, o);
+      key = k.key;
+      out.subnet = k.subnet;
     } catch (e) {
       return fail('C2', 'the signing key is delegated by the NNS root key', e.message);
     }
@@ -5033,6 +5082,115 @@ function unverifiableSubresource(servedPath, body) {
     return out;
   }
 
+  // --- site hosts (docs/LARGE_SITES.md, section 1): a canister of one site,
+  // at an origin of its own (<id>.icp0.io), which the git canister created,
+  // installed its site host module in, alone controls, and copies the
+  // site's served commit to. Which repo it serves is read from its own
+  // answer at /.well-known/ic-git-site, and believed only with the
+  // certificate that answer carries -- never on a gateway's word, which
+  // could name another repo, whose recorded page would then run verified
+  // at this host's origin, beside its site's storage.
+  //
+  // HTTP certification v2 (ic-http-certification), for the one answer read:
+  // the canister's certified data is the root hash of its certification
+  // tree, the IC-Certificate header carries the IC's certificate of that
+  // data and a witness of the tree, and the answer is certified at
+  // http_expr / <path segments> / "<$>" / sha256(expression) / "" /
+  // sha256(headers hash, body hash), where the expression (the
+  // IC-CertificateExpression header) names the headers the hash covers.
+  // Only the response-only expression the site host uses is taken, and only
+  // at the exact path, never a wildcard's entry.
+  const CEL_RESPONSE_ONLY = /^default_certification\(ValidationArgs\{certification:Certification\{no_request_certification:Empty\{\},response_certification:ResponseCertification\{certified_response_headers:ResponseHeaderList\{headers:\[((?:"[^"]*"(?:,"[^"]*")*)?)\]\}\}\}\}\)$/;
+  const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  // The representation-independent hash of a map of text keys to text or
+  // number values (ic-representation-independent-hash): each key's and
+  // value's sha256 side by side, sorted, and hashed whole.
+  async function rih(pairs) {
+    const each = await Promise.all(pairs.map(async ([k, v]) => concat(await sha256(te.encode(k)), await sha256(typeof v === 'number' ? Uint8Array.from(uleb(v)) : te.encode(v)))));
+    each.sort(cmpBytes);
+    return sha256(concat(...each));
+  }
+  // The site host's answer at /.well-known/ic-git-site, asked of it as a
+  // query and taken only as its certificate covers it.
+  async function wellKnown(o, canisterId) {
+    const cid = principalBytes(canisterId);
+    const [res] = await query(o, 'http_request', httpGet(WELL_KNOWN), canisterId);
+    const status = field(res, 'status_code'), headers = field(res, 'headers'), body = field(res, 'body');
+    if (!Array.isArray(headers) || !headers.every(h => Array.isArray(h) && typeof h[0] === 'string' && typeof h[1] === 'string') || !isBytes(body)) throw new Error('its answer is malformed');
+    const one = name => { const h = headers.filter(([k]) => k.toLowerCase() === name); return h.length === 1 ? h[0][1] : null; };
+    const header = one('ic-certificate');
+    if (!header) throw new Error('its answer carries no certificate');
+    const part = k => {
+      const m = new RegExp('(?:^|,)\\s*' + k + '=:([A-Za-z0-9+/]*={0,2}):').exec(header);
+      if (!m) throw new Error('its certificate header has no ' + k);
+      return cbor(unb64(m[1]));
+    };
+    const version = /(?:^|,)\s*version=([0-9]+)/.exec(header);
+    if (!version || version[1] !== '2') throw new Error('its certificate is not of version 2');
+    const cert = part('certificate');
+    if (!Array.isArray(cert.tree) || !isBytes(cert.signature)) throw new Error('its certificate is malformed');
+    const { key } = await delegatedKey(cert, cid, o);
+    if (!await signedRoot(cert.tree, cert.signature, key)) throw new Error('its certificate is not signed by its subnet\'s key');
+    const t = lookup(cert.tree, ['time']);
+    if (t.status !== 'found') throw new Error('its certificate is not dated');
+    const time = Number(unleb(t.value) / 1_000_000n);
+    const data = lookup(cert.tree, ['canister', cid, 'certified_data']);
+    if (data.status !== 'found') throw new Error('its certificate shows no certified data for it');
+    const witness = part('tree');
+    if (!equal(await treeHash(witness), data.value)) throw new Error('the witness in its answer is not of its certified data');
+    const expr = one('ic-certificateexpression');
+    const m = expr && CEL_RESPONSE_ONLY.exec(expr);
+    if (!m) throw new Error('its answer is certified under an expression this reader does not take');
+    const named = (m[1] ? m[1].slice(1, -1).split('","') : []).map(h => h.toLowerCase());
+    const covered = headers.map(([k, v]) => [k.toLowerCase(), v])
+      .filter(([k]) => k !== 'ic-certificate' && (k === 'ic-certificateexpression' || named.includes(k)));
+    const hash = await sha256(concat(await rih([...covered, [':ic-cert-status', status]]), await sha256(body)));
+    const at = lookup(witness, ['http_expr', ...WELL_KNOWN.split('/').filter(Boolean), '<$>', await sha256(te.encode(expr)), '', hash]);
+    if (at.status !== 'found') throw new Error(status === 404 ? 'it serves no commit' : 'its answer is not the one its certificate covers');
+    if (status !== 200) throw new Error('its certified answer is ' + status);
+    let info;
+    try { info = JSON.parse(td.decode(body)); } catch (_) { throw new Error('its certified answer is not JSON'); }
+    return { repo: info.repo, commit: info.commit, gitCanister: info.git_canister, time };
+  }
+
+  // Whether `canisterId` is a site host of the pinned git canister, and the
+  // repo and commit it serves: { canister, siteHost, repo, commit,
+  // moduleHash, controllers, stale, checks }. H1: its certified state shows
+  // the git canister its only controller. H2: its certified answer at
+  // /.well-known/ic-git-site names a repo and commit, and that same git
+  // canister. The second binds the first: the module sets the name it
+  // reports from whoever installs it or sends it a commit, and only a
+  // controller can do either, so a canister someone else made and then
+  // handed to the git canister names its maker, not the git canister.
+  // What module it runs is the backend check's (judge), which holds it to
+  // the ic-git#site-host record.
+  async function readSiteHost(canisterId, options) {
+    const o = { ...DEFAULTS, ...options };
+    o.fetch = o.fetch || globalThis.fetch.bind(globalThis);
+    const checks = [];
+    const check = (id, ok, label, detail) => { checks.push({ id, ok, label, detail: detail || '' }); return ok; };
+    const out = { canister: canisterId, siteHost: false, repo: null, commit: null, moduleHash: null, controllers: null, stale: false, checks };
+    const H1 = 'the git canister alone controls it (a site host)', H2 = 'its certified /.well-known/ic-git-site names the site it serves';
+    const st = await readCanisterState(canisterId, o);
+    Object.assign(out, { moduleHash: st.moduleHash, controllers: st.controllers, stale: st.stale });
+    if (!st.certified) {
+      const bad = st.checks.find(c => !c.ok);
+      check('H1', false, H1, 'its state could not be certified: ' + (bad ? bad.detail || bad.label : 'unknown'));
+      return out;
+    }
+    const ctl = st.controllers;
+    if (!check('H1', ctl.length === 1 && ctl[0] === o.git, H1, ctl.length === 1 && ctl[0] === o.git
+      ? 'certified ' + new Date(st.time).toISOString() + (st.stale ? ' (STALE)' : '') + '; module ' + (st.moduleHash || 'none').slice(0, 16) + '...'
+      : 'controlled by ' + (ctl.length ? ctl.join(', ') : 'nobody') + ': it is no site host of the git canister ' + o.git)) return out;
+    let wk;
+    try { wk = await wellKnown(o, canisterId); } catch (e) { check('H2', false, H2, e.message || String(e)); return out; }
+    if (wk.gitCanister !== o.git) { check('H2', false, H2, 'it names ' + wk.gitCanister + ' as the git canister that copied it, not ' + o.git); return out; }
+    if (typeof wk.repo !== 'string' || !wk.repo || typeof wk.commit !== 'string' || !/^[0-9a-f]{40}$/.test(wk.commit)) { check('H2', false, H2, 'it names no repo and commit'); return out; }
+    if (Math.abs((o.now ?? Date.now()) - wk.time) > o.freshMs) out.stale = true;
+    check('H2', true, H2, wk.repo + ' at ' + wk.commit.slice(0, 12));
+    return Object.assign(out, { siteHost: true, repo: wk.repo, commit: wk.commit });
+  }
+
   // --- backends: which canisters a verified page may call (docs/GOVERNANCE.md,
   // section 4). A page's code is verified; what it talks to is not, unless
   // that is judged too. Every judgment below rests on a certified read, so
@@ -5050,10 +5208,16 @@ function unverifiableSubresource(servedPath, body) {
   //               certified module hash the ic-git#canister record. Or
   //               the git canister, likewise under its own pinned
   //               governor, with ic-git#git.
+  //               Or a site host: controlled by exactly the git canister,
+  //               running the module the ic-git#site-host record names.
   //   governed    ic-git (or the git canister) under its governor as above, but running a module
   //               the record does not name yet (the record follows each
   //               upgrade by a block or two, and a failed publish leaves
   //               it behind). Allowed, warned: the change was still voted.
+  //               Or a site host running a module the record does not
+  //               name: the git canister installs only the module it
+  //               carries, so this is a release under way (the hosts are
+  //               upgraded one at a time after it, and the record follows).
   //   blocked     controllers are exactly ic-git but no record approves the
   //               module it runs -- the one case a verified page must not
   //               reach, since governance promised otherwise.
@@ -5093,6 +5257,22 @@ function unverifiableSubresource(servedPath, body) {
       Object.assign(b, await judgeGoverned(o, st, o.governor, CANISTER_KEY));
     } else if (canisterId === o.git && ctl.length === 1 && o.gitGovernor && ctl[0] === o.gitGovernor.id) {
       Object.assign(b, await judgeGoverned(o, st, o.gitGovernor, GIT_KEY));
+    } else if (canisterId !== o.git && ctl.length === 1 && ctl[0] === o.git) {
+      // A site host: whatever it runs, the git canister installed, and the
+      // git canister is judged on its own. The record says which module
+      // that is meant to be.
+      const host = 'an ic-git site host, controlled by the git canister alone';
+      let rec;
+      try { rec = decodeGet((await readRecord(o, SITE_HOST_KEY)).ret); } catch (e) {
+        Object.assign(b, { kind: 'governed', ok: true, warn: true, detail: host + '; its ' + SITE_HOST_KEY + ' record could not be read: ' + e.message });
+        rec = null;
+      }
+      if (rec && rec.present && st.moduleHash === rec.bundleHash) {
+        Object.assign(b, { kind: 'approved', ok: true, detail: host + '; runs the site host module of commit ' + rec.commit.slice(0, 12) });
+      } else if (rec) {
+        Object.assign(b, { kind: 'governed', ok: true, warn: true, detail: host + '; but runs module ' + (st.moduleHash || 'none').slice(0, 16) + '...'
+          + (rec.present ? ', where ' + SITE_HOST_KEY + ' records ' + rec.bundleHash.slice(0, 16) + '... (commit ' + rec.commit.slice(0, 12) + '): a release under way' : ', and the registry holds no ' + SITE_HOST_KEY + ' record') });
+      }
     } else if (ctl.length === 0) {
       Object.assign(b, { kind: 'immutable', ok: true, detail: 'controlled by nobody: its code can never change' });
     } else {
@@ -5134,7 +5314,8 @@ function unverifiableSubresource(servedPath, body) {
 
   // The canisters a verified page of `repo` may call, judged one by one:
   // ic-git itself (every page reads it), the git canister when it is the
-  // one serving the site (`host`, as verify found it), the system canisters the console
+  // one serving the site (`host`, as verify found it), the site host the
+  // page is at (`siteHost`), the system canisters the console
   // and wallets use, and the repo's app canister if it has one (asked of
   // ic-git's API, which may lie about the id -- the judgment of that id is
   // certified, so the worst a lie buys is a different canister allowed on
@@ -5149,7 +5330,7 @@ function unverifiableSubresource(servedPath, body) {
     let ids = o.canisters;
     let note = '';
     if (!ids) {
-      ids = [o.canister, ...(o.host && o.host !== o.canister ? [o.host] : []), ...Object.keys(SYSTEM)];
+      ids = [o.canister, ...(o.host && o.host !== o.canister ? [o.host] : []), ...(o.siteHost ? [o.siteHost] : []), ...Object.keys(SYSTEM)];
       try {
         const r = await o.fetch('https://' + o.canister + '.raw.icp0.io/api/' + encodeURIComponent(repo) + '/info', { cache: 'no-store', signal: AbortSignal.timeout(TIMEOUT_MS) });
         if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -5249,6 +5430,9 @@ function unverifiableSubresource(servedPath, body) {
   const siteUrl = (id, repo) => 'https://' + id + '.raw.icp0.io/site/' + encodeURIComponent(repo) + '/';
   // The canister a raw gateway URL is served by, or null.
   const hostOf = href => { try { const m = /^([a-z0-9-]+)\.raw\.icp0\.io$/.exec(new URL(href).hostname); return m ? m[1] : null; } catch (_) { return null; } };
+  // A site host's page: at the root of its own origin, on the gateway that
+  // checks its certification.
+  const siteHostUrl = id => 'https://' + id + '.icp0.io/';
 
   // Verify a repo's site as `host` serves it (`git` or `canister`), and
   // only as it serves it: a redirect elsewhere fails. With no host, the
@@ -5256,14 +5440,30 @@ function unverifiableSubresource(servedPath, body) {
   // redirects to the git canister after, and the host is the canister
   // that answered -- one of the two pinned ids, or the check fails. The
   // page's objects are then read from that host.
+  //
+  // Or, with `siteHost`, the site its site host serves, at the root of the
+  // host's own origin (the option `siteHostUrl` in place of the gateway's,
+  // for a replica): readSiteHost's checks first, which say the repo (`repo`, if
+  // given, must be the one); then the same checks of its page, whose
+  // objects are read from the git canister that copied it there.
   async function verify(options) {
     const o = { ...DEFAULTS, ...options };
     o.fetch = o.fetch || globalThis.fetch.bind(globalThis);
-    const key = o.repo + SITE_SUFFIX;
     const checks = [];
     const check = (id, ok, label, detail) => { checks.push({ id, ok, label, detail: detail || '' }); return ok; };
-    const out = { repo: o.repo, key, url: siteUrl(o.host || o.canister, o.repo), checks, verified: false };
-    if (o.host && o.host !== o.canister && o.host !== o.git) { check('S', false, 'fetch the served page', o.host + ' is not an ic-git canister'); return out; }
+    const out = { repo: o.repo, key: o.repo + SITE_SUFFIX, url: siteUrl(o.host || o.canister, o.repo), checks, verified: false };
+    if (o.siteHost) {
+      Object.assign(out, { siteHost: o.siteHost, url: o.siteHostUrl || siteHostUrl(o.siteHost), host: undefined });
+      const sh = await readSiteHost(o.siteHost, o);
+      checks.push(...sh.checks);
+      if (!sh.siteHost) return out;
+      if (o.repo && o.repo !== sh.repo) { check('H3', false, 'it serves the site asked for', 'it serves ' + sh.repo + ', not ' + o.repo); return out; }
+      o.repo = out.repo = sh.repo;
+      out.key = o.repo + SITE_SUFFIX;
+      out.served = sh.commit;
+      o.host = out.host = o.git;
+    } else if (o.host && o.host !== o.canister && o.host !== o.git) { check('S', false, 'fetch the served page', o.host + ' is not an ic-git canister'); return out; }
+    const key = out.key;
 
     const [reg, res] = await Promise.all([
       readRecord(o, key).catch(e => e),
@@ -5273,13 +5473,18 @@ function unverifiableSubresource(servedPath, body) {
     Object.assign(out, { via: reg.via, note: reg.note, record: decodeGet(reg.ret) });
     if (!check('R', out.record.present, 'the registry holds "' + key + '"', out.record.present ? '' : 'no record at ' + o.registry)) return out;
     if (res instanceof Error || !res.ok) { check('S', false, 'fetch the served page', res instanceof Error ? res.message : 'HTTP ' + res.status); return out; }
-    // Where the page came from, after any redirect: a fetch that was not
-    // redirected (or a test's, which says nothing) came from where it went.
-    const landed = res.redirected && res.url ? hostOf(res.url) : (o.host || o.canister);
-    if (landed !== o.canister && landed !== o.git) { check('S', false, 'fetch the served page', 'it was served from ' + (res.url || 'an unknown host') + ', which is no ic-git canister'); return out; }
-    if (o.host && landed !== o.host) { check('S', false, 'fetch the served page', 'it was redirected to ' + res.url + ': ' + o.host + ' no longer serves it'); return out; }
-    o.host = out.host = landed;
-    out.url = siteUrl(landed, o.repo);
+    if (o.siteHost) {
+      // A site host serves its page where it is; it never sends it on.
+      if (res.redirected) { check('S', false, 'fetch the served page', 'it was redirected to ' + (res.url || 'another address') + ': a site host serves its page at its own root'); return out; }
+    } else {
+      // Where the page came from, after any redirect: a fetch that was not
+      // redirected (or a test's, which says nothing) came from where it went.
+      const landed = res.redirected && res.url ? hostOf(res.url) : (o.host || o.canister);
+      if (landed !== o.canister && landed !== o.git) { check('S', false, 'fetch the served page', 'it was served from ' + (res.url || 'an unknown host') + ', which is no ic-git canister'); return out; }
+      if (o.host && landed !== o.host) { check('S', false, 'fetch the served page', 'it was redirected to ' + res.url + ': ' + o.host + ' no longer serves it'); return out; }
+      o.host = out.host = landed;
+      out.url = siteUrl(landed, o.repo);
+    }
     const site = await query(o, 'get_site', o.repo).catch(e => e);
     const served = new Uint8Array(await res.arrayBuffer());
     out.bytes = served;
@@ -5294,7 +5499,12 @@ function unverifiableSubresource(servedPath, body) {
       const e = await entrypoint(o, out.record.commit, site[0][0]);
       path = e.path;
       const same = equal(e.bytes, served);
-      check('D', same, 'the served page is ' + path + ' at the recorded commit', same ? 'every object on the way checked against its SHA-1' : 'the attested file differs from what was served');
+      // A site host copies each commit the site serves after the git
+      // canister has it, so for a moment it may serve the one before (or
+      // the record may follow its copy). The page checked is the recorded
+      // commit's either way; that its host is at another is said.
+      const lag = same && out.served && out.served !== out.record.commit ? '; the site host serves commit ' + out.served.slice(0, 12) + ', whose page is the same' : '';
+      check('D', same, 'the served page is ' + path + ' at the recorded commit', same ? 'every object on the way checked against its SHA-1' + lag : 'the attested file differs from what was served');
     } catch (e) {
       check('D', false, 'the served page is the recorded commit\'s entrypoint', e.message);
     }
@@ -5317,7 +5527,7 @@ function unverifiableSubresource(servedPath, body) {
     return out;
   }
 
-  return { verify, derivePolicy, readCanisterState, checkBackends, DEFAULTS, VERSION };
+  return { verify, derivePolicy, readCanisterState, readSiteHost, checkBackends, DEFAULTS, VERSION };
 })();
 // === end core ===
 </script>
