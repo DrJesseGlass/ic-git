@@ -28,6 +28,13 @@ import { deflateSync } from "node:zlib";
 
 const TYPES = { commit: 1, tree: 2, blob: 3, tag: 4 };
 const HAVE_MAX = 50_000;
+// The most a batch's objects come to inflated. The canister reads a
+// request's pack whole, inflating, hashing and storing each object within
+// one message's budget, and refuses a pack past 256 MiB inflated
+// (crates/git/src/pack.rs MAX_PACK_INFLATED): a batch of compressible
+// objects is cut here, well inside both, and any one object (at most
+// MAX_OBJECT, 64 MiB) still fits a batch of its own.
+const BATCH_INFLATED = 64 << 20;
 
 function usage(msg) {
   if (msg) console.error(`ic-upload: ${msg}`);
@@ -275,6 +282,8 @@ async function sendParts(remote, obj, batch) {
       line = `held ${at[1]}`;
     }
     if (line.endsWith(" stored")) return;
+    const refused = /^ic-part \S+ refused: (.*)$/.exec(line);
+    if (refused) throw new Error(refused[1]);
     const held = /held (\d+)/.exec(line);
     if (!held) throw new Error(`ic-part: an answer not understood: ${line}`);
     offset = parseInt(held[1], 10);
@@ -298,6 +307,7 @@ async function upload(remote, dir, oids, opts) {
   };
   let entries = [];
   let size = 12 + 20 + 4;
+  let inflated = 0;
   let count = 0;
   const flush = async () => {
     if (!entries.length) return;
@@ -305,6 +315,7 @@ async function upload(remote, dir, oids, opts) {
     const n = count;
     entries = [];
     size = 12 + 20 + 4;
+    inflated = 0;
     count = 0;
     await go(async () => {
       await remote.send(null, pack);
@@ -326,9 +337,10 @@ async function upload(remote, dir, oids, opts) {
       report();
       continue;
     }
-    if (size + entry.length > opts.batch) await flush();
+    if (size + entry.length > opts.batch || inflated + obj.content.length > BATCH_INFLATED) await flush();
     entries.push(entry);
     size += entry.length;
+    inflated += obj.content.length;
     count += 1;
   }
   await flush();

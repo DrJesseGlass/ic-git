@@ -294,20 +294,7 @@ fn part(repo: &str, oid: Oid, object_type: ObjectType, size: u64, offset: u64, p
             (_, Some(h)) => return Err(format!("ic-part {hex}: held {} bytes, not {offset}", h.bytes.len())),
             (_, None) => return Err(format!("ic-part {hex}: held 0 bytes, not {offset}")),
         };
-        // Room, beside what the other objects' parts hold.
-        let held_by = |of: Option<&str>| -> u64 {
-            s.parts
-                .iter()
-                .filter(|((r, o), _)| !(r == repo && *o == oid) && of.is_none_or(|of| r == of))
-                .map(|(_, h)| h.bytes.len() as u64)
-                .sum()
-        };
-        if held_by(Some(repo)) + end > PARTS_PER_REPO {
-            return Err(format!("ic-part {hex}: the repo's uploads would hold more than {PARTS_PER_REPO} bytes of parts; send one object's parts at a time"));
-        }
-        if held_by(None) + end > PARTS_HELD {
-            return Err(format!("ic-part {hex}: the canister holds {PARTS_HELD} bytes of parts already; try again within the hour"));
-        }
+        room(&s.parts, repo, &oid, end)?;
         Ok((before, generation))
     })?;
     meter.work(payload.len(), 0)?;
@@ -329,6 +316,28 @@ fn part(repo: &str, oid: Oid, object_type: ObjectType, size: u64, offset: u64, p
         None
     };
     Ok(Done::Part { repo_key, object_type, size, offset, payload: payload.to_vec(), generation, stored, already: false })
+}
+
+/// Whether an object's parts may come to `end` bytes beside what the
+/// other objects' parts hold, the repo's and the canister's. Asked when a
+/// part is read and again when it is applied: the charge between them is
+/// awaited, and other parts may take the room meanwhile.
+fn room(parts: &BTreeMap<(String, Oid), Held>, repo: &str, oid: &Oid, end: u64) -> Result<(), String> {
+    let hex = store::oid_hex(oid);
+    let held_by = |of: Option<&str>| -> u64 {
+        parts
+            .iter()
+            .filter(|((r, o), _)| !(r == repo && o == oid) && of.is_none_or(|of| r == of))
+            .map(|(_, h)| h.bytes.len() as u64)
+            .sum()
+    };
+    if held_by(Some(repo)) + end > PARTS_PER_REPO {
+        return Err(format!("ic-part {hex}: the repo's uploads would hold more than {PARTS_PER_REPO} bytes of parts; send one object's parts at a time"));
+    }
+    if held_by(None) + end > PARTS_HELD {
+        return Err(format!("ic-part {hex}: the canister holds {PARTS_HELD} bytes of parts already; try again within the hour"));
+    }
+    Ok(())
 }
 
 fn stage(repo: &str, tip: Oid, meter: &mut pack::Meter) -> Result<Done, String> {
@@ -380,7 +389,9 @@ fn stage(repo: &str, tip: Oid, meter: &mut pack::Meter) -> Result<Done, String> 
         }
         meter.work(0, 0)?;
         let Some(stored) = store::get_object_stored(&oid) else {
-            walk.missing.push(oid);
+            if !walk.missing.contains(&oid) {
+                walk.missing.push(oid);
+            }
             continue;
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -402,24 +413,17 @@ fn stage(repo: &str, tip: Oid, meter: &mut pack::Meter) -> Result<Done, String> 
             }
             ObjectType::Tag => walk.queue.push(object::tag_target(&content).map_err(|e| format!("tag {hex}: {e}"))?),
             ObjectType::Tree => {
-                // A tree is walked whole once begun: its blobs are probed
-                // here (an id the store has, and no more is read), its
-                // trees queued. A submodule's commit is not this repo's
-                // (pack.rs `children`).
+                // Every entry is queued and read by the type it is stored
+                // as, whatever its mode says: a blob's mode on a stored
+                // tree or commit is that object, whose own objects must be
+                // here too, as a push's check and a clone follow them
+                // (pack.rs `children`). A submodule's commit is not this
+                // repo's.
                 for entry in object::tree_entries(&content).map_err(|e| format!("tree {hex}: {e}"))? {
                     if object::is_gitlink_mode(&entry.mode) || walk.seen.contains(&entry.oid) {
                         continue;
                     }
-                    if object::is_tree_mode(&entry.mode) {
-                        walk.queue.push(entry.oid);
-                        continue;
-                    }
-                    meter.work(0, 0)?;
-                    if store::has_object(&entry.oid) {
-                        walk.seen.insert(entry.oid);
-                    } else if !walk.missing.contains(&entry.oid) {
-                        walk.missing.push(entry.oid);
-                    }
+                    walk.queue.push(entry.oid);
                 }
             }
             ObjectType::Blob => {}
@@ -459,6 +463,9 @@ pub fn handle(done: Done) -> Vec<u8> {
                     format!("ic-part {hex} stored")
                 }
                 None => {
+                    if let Err(e) = room(&s.parts, &repo_key.0, &repo_key.1, offset + payload.len() as u64) {
+                        return format!("ic-part {hex} refused: {e}");
+                    }
                     let h = s.parts.entry(repo_key).or_insert(Held { object_type, size, bytes: Vec::new(), at_ns: now, generation });
                     if offset == 0 {
                         h.bytes.clear();
@@ -790,9 +797,10 @@ mod tests {
         store::set_ref("onto", "refs/heads/main", h.first).unwrap();
         let hex = store::oid_hex(&h.tip);
         set_step_objects_for_tests(1);
-        // A step reads one object: the tip, its tree (whose blobs are
-        // probed with it), and the subtree its tree names. The first
-        // commit is where it stops: its tree is not read.
+        // A step reads one object: the tip, its tree, and each object the
+        // tree names, read by its own type (the subtree and its file, the
+        // large file, the changed file). The first commit is where it
+        // stops: it and its parents are not read.
         let mut steps = 0;
         loop {
             steps += 1;
@@ -800,7 +808,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(steps, 3);
+        assert_eq!(steps, 6);
     }
 
     /// Two requests read against one state: the second to be applied finds
@@ -820,6 +828,53 @@ mod tests {
         let b = String::from_utf8(receive::handle("race", two, second).report).unwrap();
         assert!(a.contains("walking"), "{a}");
         assert!(b.contains("moved"), "{b}");
+    }
+
+    /// Two parts read against the same room, before either is applied (the
+    /// charge between reading and applying is awaited): the one applied
+    /// second is refused, and the parts held stay within the repo's bound.
+    #[test]
+    fn parts_read_against_the_same_room_hold_no_more_than_it() {
+        fresh("room");
+        let half = (PARTS_PER_REPO / 2 + 1) as usize;
+        let payload = vec![0u8; half];
+        let body = |name: &[u8]| {
+            let hex = store::oid_hex(&oid(ObjectType::Blob, name));
+            request(Some(&format!("ic-part {hex} blob {PARTS_PER_REPO} 0")), &payload)
+        };
+        let (b1, b2) = (body(b"one"), body(b"two"));
+        let (r1, r2) = (receive::parse_request(&b1).unwrap(), receive::parse_request(&b2).unwrap());
+        let first = receive::prepare("room", &r1, &b1, &mut |_| Ok(())).ok().unwrap();
+        let second = receive::prepare("room", &r2, &b2, &mut |_| Ok(())).ok().unwrap();
+        let a = String::from_utf8(receive::handle("room", r1, first).report).unwrap();
+        let b = String::from_utf8(receive::handle("room", r2, second).report).unwrap();
+        assert!(a.contains(&format!("held {half}")), "{a}");
+        assert!(b.contains(" refused: ") && b.contains("would hold more than"), "{b}");
+        let held: u64 = STATE.with(|s| s.borrow().parts.values().map(|h| h.bytes.len() as u64).sum());
+        assert_eq!(held, half as u64);
+    }
+
+    /// A tree's entry is read as the object it is stored as, whatever its
+    /// mode says: a stored tree under a blob's mode, whose own blob is
+    /// missing, keeps the tip from being staged until that blob comes, as
+    /// a push's check and a clone would follow it.
+    #[test]
+    fn a_tree_under_a_blobs_mode_is_walked_as_a_tree() {
+        fresh("mode");
+        let lost = b"never sent\n".to_vec();
+        let lost_oid = oid(ObjectType::Blob, &lost);
+        let inner = tree(&[("100644", "lost.txt", &lost_oid)]);
+        let inner_oid = oid(ObjectType::Tree, &inner);
+        let top = tree(&[("100644", "looks-like-a-file", &inner_oid)]);
+        let top_oid = oid(ObjectType::Tree, &top);
+        let c = commit(&top_oid, None, "mode");
+        let tip = oid(ObjectType::Commit, &c);
+        send("mode", &batch(&[(ObjectType::Tree, inner), (ObjectType::Tree, top), (ObjectType::Commit, c)]));
+        let hex = store::oid_hex(&tip);
+        let stage = || line_of(&send("mode", &request(Some(&format!("ic-stage {hex}")), b""))).to_string();
+        assert_eq!(stage(), format!("ic-stage {hex} missing {}", store::oid_hex(&lost_oid)));
+        send("mode", &batch(&[(ObjectType::Blob, lost)]));
+        assert_eq!(stage(), format!("ic-stage {hex} staged"));
     }
 
     /// A staged tip is kept a day, and no repo holds more than
