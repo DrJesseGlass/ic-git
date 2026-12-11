@@ -535,6 +535,50 @@ All 2026-12-10, on this machine.
   likewise with curl; a deep path answered `200.html`. The app then
   stopped at its first `localStorage` read, which the sandbox of the
   canister host refuses: it needs an origin of its own (leg 3).
+- Leg 3, 2026-12-11, a local replica (dfx 0.31, the combined canister
+  of the site-hosts branch, whose creation fee there is the 13-node
+  subnet's 500 billion). Each build committed whole in one commit,
+  uploaded with `tools/ic-upload.mjs`, served with `set_site`, then
+  given a site host with `set_site_host`:
+  - Curve's upstream build at d01f521e6b with no overlay (rebuilt, byte
+    for byte the earlier upstream build): 762 files, 57.8 MB with its
+    source maps, one chunk 2.41 MB; a `200.html` copied from
+    `index.html` beside them. Uploaded in 45 s. Of the 1.5 trillion
+    charged, the creation and install took 504 billion (the host held
+    995.6 billion after). The copy, 762 blobs and 57.8 MB, was served 62
+    s after `set_site_host`: 10.6 billion instructions and about 73
+    billion cycles at the git canister, 21.8 billion at the host (its
+    puts and the certification of 764 URLs, in steps). Memory 93.7 MB:
+    about 350 billion cycles a year.
+  - Gitcoin's grant-explorer build at cfa37381 (`mirror-build.sh`), with
+    its source maps: 300 files, 63.2 MB, the largest the 22.2 MB map of
+    the 9.96 MB `main.js`. Uploaded in 98 s; creation and install 502
+    billion; the copy, 295 blobs, served 72 s after: 12.6 billion
+    instructions and about 78 billion cycles at the git canister, 19.7
+    billion at the host. Memory 105 MB: about 392 billion cycles a year.
+  - Each loaded at `<host>.localhost`, through the local verifying
+    gateway, in Chrome for Testing, with canarytokens.com, sentry.io,
+    the telemetry hosts (Datadog, PostHog, Intercom, Google Tag Manager
+    and Analytics, New Relic) and WalletConnect's resolved to nowhere.
+    Curve: `/` went to `/dex/ethereum/swap` ("Swap - Curve") with live
+    figures from Curve's own APIs (prices.curve.finance,
+    api2.curve.finance, an Ethereum RPC). All 185 requests to the host
+    answered 200, the 2.41 MB chunk whole, `localStorage` worked, and no
+    exception was thrown. A deep link, `/dex/ethereum/pools`, loaded the
+    pool list from `200.html`. The clone banner shows, and its beacon
+    request to canarytokens.com found no host. The swap form's quote
+    fails: `/api/router` is a server route (section 5), answered with
+    `200.html`. No wallet was tried. Gitcoin: "Gitcoin | Explorer"
+    rendered its home page; all 16 requests to the host answered 200,
+    `main.js` and the 8.8 MB wasm module whole, and `localStorage`
+    worked, where leg 2 stopped. Rounds and projects stay empty: its
+    indexer (beta.indexer.gitcoin.co) no longer resolves. The 2.41 MB
+    chunk, `main.js` and the 22.2 MB map, fetched through the gateway
+    with curl, are the builds' bytes.
+  - The e2e's site, a 6 MB script and two small pages: the copy took
+    1.42 billion instructions at the git canister and about 8 billion
+    cycles besides the 1.5 trillion it attached; a push that changed two
+    small files sent those two blobs alone (3.3 million instructions).
 - The router's origin rule: a GET of
   `https://www.curve.finance/api/router/v1/tokens?chainId=1` with an
   `Origin` header of another site, and one without, both answered 403
