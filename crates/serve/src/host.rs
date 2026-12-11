@@ -78,6 +78,8 @@ pub struct Status {
     pub cycles: u128,
     /// Its memory, heap and stable, in bytes: what the IC charges it for.
     pub memory: u64,
+    /// When its module was installed or last upgraded, in ns since 1970.
+    pub installed: u64,
 }
 
 /// The hash a commit names its pages by: SHA-256 over each page's URL,

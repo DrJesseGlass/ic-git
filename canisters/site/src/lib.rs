@@ -29,14 +29,22 @@ fn controller() -> Result<(), String> {
     }
 }
 
+thread_local! {
+    /// When this module was installed or last upgraded, in ns: heap
+    /// state, so each install sets it anew.
+    static INSTALLED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 #[ic_cdk::init]
 fn init() {
     store::save(&store::State { git_canister: Some(ic_cdk::api::msg_caller()), ..Default::default() });
+    INSTALLED.with(|i| i.set(ic_cdk::api::time()));
     serve::restart();
 }
 
 #[ic_cdk::post_upgrade]
 fn post_upgrade() {
+    INSTALLED.with(|i| i.set(ic_cdk::api::time()));
     serve::restart();
 }
 
@@ -109,6 +117,7 @@ async fn drain(to: Principal) -> Result<u128, String> {
 fn status() -> Status {
     let mut s = status_now();
     s.cycles = ic_cdk::api::canister_cycle_balance();
+    s.installed = INSTALLED.with(|i| i.get());
     #[cfg(target_arch = "wasm32")]
     {
         let heap = core::arch::wasm32::memory_size(0) as u64;
@@ -175,6 +184,7 @@ pub fn status_now() -> Status {
         error: s.error,
         cycles: 0,
         memory: 0,
+        installed: 0,
     }
 }
 
