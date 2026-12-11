@@ -175,6 +175,20 @@ impl<T: Transport> GitSide for Git<T> {
         Box::pin(send(&self.transport, wire::SetSiteDomains { repo: repo.into(), domains, proven: Some(proven) }))
     }
 
+    /// With the cycles of its creation attached, when on.
+    fn set_site_host<'a>(&'a self, repo: &'a str, on: bool, cycles: u64) -> Fut<'a, Reply<Result<ic_git_types::git_side::SiteHostChange, String>>> {
+        let m = wire::SetSiteHost { repo: repo.into(), on, cycles };
+        if on {
+            Box::pin(wire::send_paid(&self.transport, m, cycles))
+        } else {
+            Box::pin(send(&self.transport, m))
+        }
+    }
+
+    fn site_hosts<'a>(&'a self) -> Fut<'a, Reply<Vec<ic_git_types::git_side::SiteHostOf>>> {
+        Box::pin(send(&self.transport, wire::SiteHosts {}))
+    }
+
     /// The git canister's public `get_site` query, called as a message: not
     /// a wire message, so a git canister from before this read answers it.
     fn site_domains<'a>(&'a self, repo: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>> {

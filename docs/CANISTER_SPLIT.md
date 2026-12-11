@@ -126,7 +126,14 @@ deploy configs, since a job's config names the canister it installs
 into).
 
 Properties: large, hostile input, changes often, **holds no keys and
-controls nothing**. A second instance of the governor module governs it.
+controls nothing** but the site hosts it makes (docs/LARGE_SITES.md,
+section 1, since 2026-12). A site host serves a copy of what the git
+canister already serves at `/site/<repo>/`, so controlling one gives it
+no power it did not have: it chooses what a site serves either way, and
+a site's commit is still the one the authority's ballots approve. The
+cycles a site host is made with are the owner's, charged by the
+authority and attached to its call; the git canister spends nothing of
+its own on one. A second instance of the governor module governs it.
 For a repo with no votes required it decides what deploys (the tip); for
 any other repo it can only propose, and the authority checks.
 

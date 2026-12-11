@@ -48,7 +48,9 @@ flowchart LR
         G -->|"objects, refs, sites (stable memory)"| S[(StableBTreeMap store)]
         G <-->|"jobs with proofs; mirrors of its decisions"| A[authority umobs]
         A -->|install_code| APP[app canisters]
+        G -->|"create, copy, upgrade, delete"| SH[site hosts]
     end
+    users -->|"<site-host>.icp0.io/"| SH
     A -->|site, app and canister records| REG[registry on Sepolia]
 ```
 
@@ -70,6 +72,13 @@ flowchart LR
   uploads, see the "Push size" section) and `telemetry`. Streamed clone
   responses use the dev kit's `StreamingStrategy`/`StreamingCallbackToken`
   types (in the dev kit since v0.3.0).
+- **Site hosts** (`canisters/site`, since 2026-12; docs/LARGE_SITES.md,
+  section 1): a canister per site that asks for one, serving that site
+  alone at an origin of its own. The git canister carries the module,
+  creates each host with itself as the only controller, and copies each
+  served commit there; the serving and certification code is shared with
+  the git canister's `/site/` (`crates/serve`). The owner pays its cycles
+  (docs/TENANCY.md, "Site hosts").
 - **asset canister**: the stock certified-assets canister from the SDK
   (`dfx`'s frontend canister). the canister's principal is granted `Commit`
   permission so it can upload. Zero custom code here.

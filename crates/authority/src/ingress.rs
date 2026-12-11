@@ -107,6 +107,7 @@ pub const RULES: &[(&str, Rule)] = &[
     ("set_evm_deploy", MEMBER),
     ("set_site", MEMBER),
     ("set_site_domains", MEMBER),
+    ("set_site_host", MEMBER),
     ("evm_registry_publish", MEMBER),
     ("evm_registry_publish_site", MEMBER),
     // What a wallet asks before it signs.

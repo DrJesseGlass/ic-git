@@ -717,6 +717,8 @@ fn next_step(_chain: u64) {}
 /// not reached is certified here, as far as the message's budget goes,
 /// and waits no longer than that (`site_entries`).
 pub fn site_changed(repo: &str) {
+    // Its site host, if it has one, is copied to (site_hosts.rs).
+    crate::site_hosts::changed(repo);
     // A repo with no site, before and after, has nothing here: a push to
     // it recomputes nothing.
     if site_entries(repo) {

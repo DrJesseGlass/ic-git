@@ -35,7 +35,7 @@ jobs:
       - name: Unit tests
         run: cargo test --locked -q -p combined_canister -p authority_canister -p git_canister -p governor_canister -p ic-governor -p ic-git-authority -p ic-git-git -p ic-git-common -p ic-git-types -p ic-git-compiler -p ic-custody -p ic-evm-signer -p ic-git-serve -p site_canister
       - name: Wasm build
-        run: cargo build --locked -q --target wasm32-unknown-unknown --release -p combined_canister -p authority_canister -p git_canister -p governor_canister
+        run: ./tools/build-site-host.sh && cargo build --locked -q --target wasm32-unknown-unknown --release -p combined_canister -p authority_canister -p git_canister -p governor_canister
 
   # The dependency gate: RustSec advisories, one version of each crate,
   # licences, crates.io only. deny.toml says why each check is there and

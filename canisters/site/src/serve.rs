@@ -135,9 +135,10 @@ impl Served {
     }
 }
 
-/// The answer before any commit is served.
+/// The answer while no commit is served: before the first, and after
+/// the git canister cleared the host (`clear`).
 fn no_commit() -> HttpResponse {
-    let mut res = ic_git_serve::response(404, "text/plain", b"this site host serves no commit yet\n".to_vec());
+    let mut res = ic_git_serve::response(404, "text/plain", b"this site host serves no commit\n".to_vec());
     cert::set_expression(&mut res, cel_text());
     res
 }
@@ -282,6 +283,18 @@ pub fn restart() {
         begin_next();
     }
     run(IN_UPGRADE);
+}
+
+/// Serve nothing: the tree of no commit, and any build dropped, its
+/// timer with it.
+pub fn serve_nothing() {
+    CHAIN.with(|c| c.set(c.get() + 1));
+    BUILD.with(|b| *b.borrow_mut() = None);
+    LIVE.with(|l| *l.borrow_mut() = None);
+    let mut tree = HttpCertificationTree::default();
+    insert_fixed(&mut tree, None);
+    TREE.with(|t| *t.borrow_mut() = tree);
+    publish();
 }
 
 fn begin_next() {

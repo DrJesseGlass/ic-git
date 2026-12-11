@@ -28,6 +28,7 @@ pub mod pulls;
 pub mod receive;
 pub mod signed_push;
 pub mod site;
+pub mod site_hosts;
 pub mod smart_http;
 pub mod store;
 pub mod to_authority;

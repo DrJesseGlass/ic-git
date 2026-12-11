@@ -88,6 +88,9 @@ fn post_upgrade() {
     // The certification tree is heap state: from stable memory again,
     // as far as this message's budget goes, and the rest in their own.
     certify::rebuild(certify::IN_UPGRADE);
+    // Each site host runs the module this build carries, and has the
+    // copy of its site it is due: in timer steps.
+    ic_git_git::site_hosts::resume();
 }
 
 #[ic_cdk::query]
@@ -194,6 +197,35 @@ async fn set_site(m: wire::SetSite) -> Result<(), String> {
 #[ic_cdk::update(guard = "from_authority")]
 async fn set_site_domains(m: wire::SetSiteDomains) -> Result<(), String> {
     answered(GIT.set_site_domains(&m.repo, m.domains, m.proven.unwrap_or_default()).await)
+}
+
+/// `GitSide::set_site_host`: turn the site's host on, with the cycles
+/// sent with the call, or off, its cycles sent back; the authority
+/// decided who may, and charged for it.
+#[ic_cdk::update(guard = "from_authority")]
+async fn set_site_host(m: wire::SetSiteHost) -> Result<ic_git_types::git_side::SiteHostChange, String> {
+    answered(GIT.set_site_host(&m.repo, m.on, m.cycles).await)
+}
+
+/// `GitSide::site_hosts`: every site host, which the authority tops up.
+#[ic_cdk::update(guard = "from_authority")]
+async fn site_hosts(_m: wire::SiteHosts) -> Vec<ic_git_types::git_side::SiteHostOf> {
+    answered(GIT.site_hosts().await)
+}
+
+/// A repo's site host, if it has one: its canister, the module and
+/// commit it runs and serves, and how the last copy went.
+#[ic_cdk::query]
+fn get_site_host(repo: String) -> Option<ic_git_git::site_hosts::SiteHost> {
+    ic_git_git::site_hosts::get(&repo)
+}
+
+/// The SHA-256 of the site host module this canister carries and
+/// installs: every site host it made runs it (docs/LARGE_SITES.md,
+/// section 1). `None` in a build without one.
+#[ic_cdk::query]
+fn site_host_module() -> Option<String> {
+    ic_git_git::site_hosts::module_hash()
 }
 
 /// `GitSide::check_new_repo`: would the repo be created? Its label.

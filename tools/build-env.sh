@@ -30,6 +30,6 @@
 # (crates/authority/src/dns_proof.rs). So is IC_GIT_LOCAL_HOSTS, the local
 # gateway's hosts, for which a build certifies the canister's own answers
 # beside <id>.icp0.io (crates/git/src/certify.rs, `here`).
-unset IC_GIT_DOH IC_GIT_LOCAL_HOSTS
+unset IC_GIT_DOH IC_GIT_LOCAL_HOSTS IC_GIT_SITE_HOST_WASM
 RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$(pwd -P)=/build${RUSTFLAGS:+ $RUSTFLAGS}"
 export RUSTFLAGS

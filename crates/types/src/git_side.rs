@@ -318,7 +318,62 @@ pub trait GitSide {
     /// The release commit's job, for `deploy_now` (phase 3, step 10).
     /// Read-only, like `record_artifact`.
     fn release_job<'a>(&'a self, repo: &'a str) -> Fut<'a, Reply<Result<Release, String>>>;
+
+    /// Turn the site's host on or off (docs/LARGE_SITES.md, section 1): a
+    /// canister of the site alone, at an origin of its own, which the git
+    /// side creates and is the only controller of. On, `cycles` pay for it
+    /// (its creation, and what it holds after): over messages they come
+    /// with the call, and the git side takes them only once it creates
+    /// one. Off, the host's cycles are sent back to the authority, and it
+    /// is deleted. A side without site hosts (one from before 2026-12)
+    /// has no such method.
+    fn set_site_host<'a>(&'a self, repo: &'a str, on: bool, cycles: u64) -> Fut<'a, Reply<Result<SiteHostChange, String>>> {
+        let _ = (repo, on, cycles);
+        Box::pin(std::future::ready(Err(crate::side::Failure::NotDelivered("this git side has no site hosts".into()))))
+    }
+
+    /// Every site host, by repo: what the authority tops up from the
+    /// owners' balances.
+    fn site_hosts<'a>(&'a self) -> Fut<'a, Reply<Vec<SiteHostOf>>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
 }
+
+/// What `GitSide::set_site_host` did.
+#[derive(CandidType, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SiteHostChange {
+    /// The site's host, when turned on.
+    pub canister: Option<Principal>,
+    /// Of the cycles sent with the call, what the creation took: none when
+    /// the site had its host already.
+    pub spent: u64,
+    /// The cycles the host held, sent back to the authority, when turned off.
+    pub returned: u64,
+}
+
+/// A site host, as `GitSide::site_hosts` lists it.
+#[derive(CandidType, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SiteHostOf {
+    pub repo: String,
+    pub canister: Principal,
+    /// What it holds, as the IC's `canister_status` tells its controller,
+    /// the git side: read so, a host that is frozen, which answers no call
+    /// of its own, is still read, and topped up. None when the read failed,
+    /// and from a git side before 2026-12, which did not say.
+    #[serde(default)]
+    pub cycles: Option<u128>,
+}
+
+/// What a site host is created with, charged to its site's owner: the
+/// IC's fee for creating a canister on a 13-node subnet (500 billion), and
+/// a trillion for it to hold (docs/LARGE_SITES.md, section 6: a site of
+/// the benchmark's size stores for about 0.1 trillion a year).
+pub const SITE_HOST_CYCLES: u64 = 1_500_000_000_000;
+
+/// Under this the authority tops a site host up, by `SITE_HOST_TOP_UP`,
+/// from its site's owner's balance.
+pub const SITE_HOST_FLOOR: u64 = 500_000_000_000;
+pub const SITE_HOST_TOP_UP: u64 = 1_000_000_000_000;
 
 #[cfg(test)]
 mod tests {

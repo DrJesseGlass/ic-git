@@ -35,6 +35,7 @@ type Status = record {
   installed : nat64;
 };
 type ResultBool = variant { Ok : bool; Err : text };
+type ResultUnit = variant { Ok; Err : text };
 type ResultCount = variant { Ok : nat32; Err : text };
 type ResultCycles = variant { Ok : nat; Err : text };
 service : () -> {
@@ -48,5 +49,8 @@ service : () -> {
   put : (Put) -> (ResultBool);
   stage : (Stage) -> (ResultCount);
   commit : (Commit) -> (ResultBool);
+  // controllers only: serve no commit and hold no blob, as the site does
+  // when it serves none (its approval withdrawn, its branch deleted)
+  clear : () -> (ResultUnit);
   drain : (principal) -> (ResultCycles);
 }

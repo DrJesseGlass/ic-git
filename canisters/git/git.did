@@ -85,6 +85,24 @@ type PullView = record {
 type PullPage = record { pulls : vec PullView; next : opt nat64; total : nat64 };
 type ResultPull = variant { Ok : nat64; Err : text };
 type SiteConfig = record { root : text; domains : vec text };
+// A site host (docs/LARGE_SITES.md, section 1): a canister of one site,
+// which this canister created and alone controls.
+type SiteHost = record {
+  canister : principal;
+  module : text;
+  commit : opt text;
+  manifest : opt text;
+  error : opt text;
+  sent_blobs : nat64;
+  sent_bytes : nat64;
+  instructions : nat64;
+};
+type SetSiteHost = record { repo : text; on : bool; cycles : nat64 };
+type SiteHostChange = record { canister : opt principal; spent : nat64; returned : nat64 };
+type ResultSiteHostChange = variant { Ok : SiteHostChange; Err : text };
+type SiteHosts = record {};
+// cycles: as canister_status tells the controller; null if not read
+type SiteHostOf = record { repo : text; canister : principal; cycles : opt nat };
 
 // The move to the git canister (docs/CANISTER_SPLIT.md, step 13): every
 // git-side record, in a fixed order, a page at a time, and the digest
@@ -213,6 +231,10 @@ service : (InitArg) -> {
   // verifying gateway refuses their pages until it has); 0 when every
   // site is certified
   sites_to_certify : () -> (nat64) query;
+  // site hosts (docs/LARGE_SITES.md, section 1): a repo's, and the
+  // SHA-256 of the module this canister installs in every one
+  get_site_host : (text) -> (opt SiteHost) query;
+  site_host_module : () -> (opt text) query;
   // its messages, from its principal alone
   set_deploy_configs : (SetDeployConfigs) -> ();
   set_push_policy : (SetPushPolicy) -> ();
@@ -220,6 +242,8 @@ service : (InitArg) -> {
   set_approved : (SetApproved) -> ();
   set_site : (SetSite) -> (Result);
   set_site_domains : (SetSiteDomains) -> (Result);
+  set_site_host : (SetSiteHost) -> (ResultSiteHostChange);
+  site_hosts : (SiteHosts) -> (vec SiteHostOf);
   check_new_repo : (CheckNewRepo) -> (ResultText);
   create_repo : (CreateRepo) -> (Result);
   has_commit : (HasCommit) -> (bool);

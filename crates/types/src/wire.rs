@@ -48,6 +48,13 @@ pub trait Message: CandidType {
 /// brings its encoded reply back, or says why there is none.
 pub trait Transport {
     fn call<'a>(&'a self, method: &'static str, arg: Vec<u8>) -> Fut<'a, Reply<Vec<u8>>>;
+
+    /// `call`, with `cycles` attached. A transport that carries none (a
+    /// test's) makes the call alone.
+    fn call_paid<'a>(&'a self, method: &'static str, arg: Vec<u8>, cycles: u64) -> Fut<'a, Reply<Vec<u8>>> {
+        let _ = cycles;
+        self.call(method, arg)
+    }
 }
 
 /// Send `message` over `transport` and decode its reply.
@@ -55,6 +62,14 @@ pub async fn send<T: Transport + ?Sized, M: Message>(transport: &T, message: M) 
     let arg = candid::encode_one(&message)
         .map_err(|e| Failure::NotDelivered(format!("{} not encodable: {e}", M::METHOD)))?;
     let reply = transport.call(M::METHOD, arg).await?;
+    candid::decode_one::<M::Reply>(&reply).map_err(|e| Failure::Lost(format!("{}'s reply undecodable: {e}", M::METHOD)))
+}
+
+/// `send`, with `cycles` attached.
+pub async fn send_paid<T: Transport + ?Sized, M: Message>(transport: &T, message: M, cycles: u64) -> Reply<M::Reply> {
+    let arg = candid::encode_one(&message)
+        .map_err(|e| Failure::NotDelivered(format!("{} not encodable: {e}", M::METHOD)))?;
+    let reply = transport.call_paid(M::METHOD, arg, cycles).await?;
     candid::decode_one::<M::Reply>(&reply).map_err(|e| Failure::Lost(format!("{}'s reply undecodable: {e}", M::METHOD)))
 }
 
@@ -130,6 +145,10 @@ messages! {
     /// The rest of a staged reply: chunk `index` (1 to `more`) of the
     /// body under `handle`.
     ReplyChunk = "reply_chunk" -> Result<Vec<u8>, String> { handle: u64, index: u32 }
+    /// `GitSide::set_site_host` (2026-12), with `cycles` attached when on.
+    SetSiteHost = "set_site_host" -> Result<crate::git_side::SiteHostChange, String> { repo: String, on: bool, cycles: u64 }
+    /// `GitSide::site_hosts` (2026-12).
+    SiteHosts = "site_hosts" -> Vec<crate::git_side::SiteHostOf> {}
 }
 
 // What the git canister sends the authority (AuthoritySide).

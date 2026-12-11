@@ -85,6 +85,29 @@ fn commit(c: Commit) -> Result<bool, String> {
     commit_staged(ic_cdk::api::msg_caller(), c)
 }
 
+/// Serve nothing, and hold nothing: what the git canister sends when the
+/// site serves no commit (its last approval withdrawn, its threshold
+/// raised past its votes, its branch deleted), so the host does not go on
+/// serving one the site no longer does. Every answer is then the 404 of
+/// no commit, and `/.well-known/ic-git-site` names none.
+#[ic_cdk::update]
+fn clear() -> Result<(), String> {
+    controller()?;
+    clear_now();
+    Ok(())
+}
+
+pub fn clear_now() {
+    let mut s = store::state();
+    s.live = None;
+    s.next = None;
+    s.staged.clear();
+    s.error = None;
+    store::save(&s);
+    store::keep_only(&BTreeSet::new());
+    serve::serve_nothing();
+}
+
 /// Send this canister's cycles, but what the call keeps back, to `to`: the
 /// git canister does before it deletes this one, so they are not lost
 /// with it.

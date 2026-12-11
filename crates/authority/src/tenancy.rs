@@ -206,6 +206,7 @@ pub fn arm_rent_timer() {
         let _ = charge_rent_all();
         refresh_allowance_covers(now_ns());
         let _ = crate::funding::top_up_git().await;
+        crate::funding::top_up_site_hosts().await;
     });
 }
 
@@ -2347,6 +2348,54 @@ pub async fn set_site(repo: &str, who: &Principal, operator: bool, root: String)
     match crate::to_git::set_site(repo, root).await {
         Ok(r) => r,
         Err(f) => Err(format!("the site config could not be set ({f}); try again")),
+    }
+}
+
+/// Turn the repo's site host on or off (docs/LARGE_SITES.md, section 1;
+/// docs/TENANCY.md, "Site hosts"): a canister of the site alone, at an
+/// origin of its own, which the git side creates, fills with the site it
+/// serves, and alone controls. Owner or operator, on a governed repo too,
+/// as for its domains: a host changes where the site is served, not what
+/// (the commit the voters approved, from the root they voted for).
+///
+/// On, the owner pays `SITE_HOST_CYCLES` (the IC's creation fee and what
+/// the host holds after), sent with the call; what the git side did not
+/// spend (the site had its host already) and a refusal are refunded. Off,
+/// the cycles the host held come back to this canister, and to the
+/// owner's balance. An operator's call, and an exempt repo, pay from this
+/// canister's own cycles, and get nothing back. The answer is the host
+/// when on.
+pub async fn set_site_host(repo: &str, who: &Principal, operator: bool, on: bool) -> Result<Option<Principal>, String> {
+    use ic_git_types::git_side::SITE_HOST_CYCLES;
+    use ic_git_types::side::Failure;
+    let m = can_admin(repo, who, operator)?;
+    if !on {
+        return match crate::to_git::set_site_host(repo, false, 0).await {
+            Ok(Ok(c)) => {
+                if !operator && !exempt(&m) {
+                    refund_action(m.owner, c.returned);
+                }
+                Ok(None)
+            }
+            Ok(Err(e)) => Err(e),
+            Err(f) => Err(format!("the site host could not be turned off ({f}); the git canister's get_site_host says whether it is there")),
+        };
+    }
+    let payer = if operator { None } else { charge_action(repo, SITE_HOST_CYCLES, "a site host")? };
+    match crate::to_git::set_site_host(repo, true, SITE_HOST_CYCLES).await {
+        Ok(Ok(c)) => {
+            refund_action(payer, SITE_HOST_CYCLES.saturating_sub(c.spent));
+            Ok(c.canister)
+        }
+        Ok(Err(e)) => {
+            refund_action(payer, SITE_HOST_CYCLES);
+            Err(e)
+        }
+        Err(Failure::NotDelivered(e)) => {
+            refund_action(payer, SITE_HOST_CYCLES);
+            Err(format!("the git side was not reached ({e}); nothing was charged"))
+        }
+        Err(Failure::Lost(e)) => Err(format!("the git side's answer was lost ({e}); the host may have been made: the git canister's get_site_host says")),
     }
 }
 

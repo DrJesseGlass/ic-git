@@ -390,6 +390,7 @@ type EvmDeployStatus = record {
   contract_address : text;
   tx_hash : text;
 };
+type ResultOptPrincipal = variant { Ok : opt principal; Err : text };
 // ic-name-service hook: announce each successful install under
 // <handle>/<repo> to the named canister. Off until set.
 type NamesConfig = record {
@@ -632,6 +633,10 @@ service : {
   // canister, which keeps the config this sends it)
   set_site : (text, text) -> (Result);
   set_site_domains : (text, vec text) -> (Result);
+  // a site host (docs/LARGE_SITES.md, section 1): on, the owner pays its
+  // creation and first cycles, and the answer names it; off, its cycles
+  // come back to the owner's balance
+  set_site_host : (text, bool) -> (ResultOptPrincipal);
   // what the replicas compare of a DNS lookup's answer, the proof that a
   // repo may hold a domain (docs/TENANCY.md, "Custom domains")
   dns_transform : (DnsTransformArgs) -> (DnsAnswer) query;

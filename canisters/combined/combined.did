@@ -428,6 +428,19 @@ type PendingRecord = record {
   given_up : bool;
 };
 type SiteConfig = record { root : text; domains : vec text };
+type ResultOptPrincipal = variant { Ok : opt principal; Err : text };
+// A site host (docs/LARGE_SITES.md, section 1): a canister of one site,
+// which this canister created and alone controls.
+type SiteHost = record {
+  canister : principal;
+  module : text;
+  commit : opt text;
+  manifest : opt text;
+  error : opt text;
+  sent_blobs : nat64;
+  sent_bytes : nat64;
+  instructions : nat64;
+};
 
 // The move to the git canister (docs/CANISTER_SPLIT.md, step 13): every
 // git-side record, in a fixed order, a page at a time, and the digest
@@ -671,6 +684,12 @@ service : {
   // F0: verifiable frontend serving (GET /site/<repo>/<path>)
   set_site : (text, text) -> (Result);
   set_site_domains : (text, vec text) -> (Result);
+  // a site host (docs/LARGE_SITES.md, section 1): on, the owner pays its
+  // creation and first cycles, and the answer names it; off, its cycles
+  // come back to the owner's balance
+  set_site_host : (text, bool) -> (ResultOptPrincipal);
+  get_site_host : (text) -> (opt SiteHost) query;
+  site_host_module : () -> (opt text) query;
   // what the replicas compare of a DNS lookup's answer, the proof that a
   // repo may hold a domain (docs/TENANCY.md, "Custom domains")
   dns_transform : (DnsTransformArgs) -> (DnsAnswer) query;
