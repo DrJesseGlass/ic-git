@@ -157,7 +157,8 @@ except:
   as `set_site_domains`: it chooses where the site is served, not what.
 - The record is `ic-git#site-host`, asked by the git canister after its
   own `ic-git#git`, with the hash its code computes of the module it
-  carries (REPRODUCIBLE_BUILD.md, "The site host module").
+  carries, and sent once `ic-git#git` has gone out for the module the
+  git canister runs (REPRODUCIBLE_BUILD.md, "The site host module").
 
 Considered and set aside:
 

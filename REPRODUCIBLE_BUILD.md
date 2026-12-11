@@ -169,7 +169,9 @@ every site host it makes. The container builds it first, with
 `tools/build-site-host.sh` (cargo for wasm32, then `gzip -9 -n`), and the
 git canister's build embeds those bytes (`crates/git/build.rs`), so the
 git and combined modules' hashes cover them: one source commit, one site
-host module. It is printed as `site_host.wasm` and `site_host.wasm.gz`
+host module. A wasm32 release build without it fails rather than carry
+none (`IC_GIT_SITE_HOST_WASM=none` builds one that carries none, on
+purpose). It is printed as `site_host.wasm` and `site_host.wasm.gz`
 beside the others, exported as
 `target/reproducible/site_host-<short-commit>.wasm.gz`, and kept by the
 CI rebuilder. Its `.gz` hash is the module hash the IC reports for every
@@ -186,7 +188,10 @@ second it takes from the git canister, whose code is the one
 and tried again, and each held to `GIT_SENDS_PER_MODULE` sends for the
 module the git canister runs (crates/authority/src/own_records.rs), so a
 git canister that stated a new hash at each ask could not spend the
-float. A verifier rebuilds the commit and
+float. The second follows the first: it goes out once `ic-git#git` has
+for the module the git canister runs, waiting while that one is kept to
+be tried again, and it is bound to the module that asked, dropped if a
+later try finds another installed. A verifier rebuilds the commit and
 compares the `site_host.wasm.gz` hash to the record and to each site
 host's module hash.
 

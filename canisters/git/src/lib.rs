@@ -106,25 +106,30 @@ fn get_authority() -> Option<candid::Principal> {
 /// the IC holds for this canister and refusing a record that names
 /// another. The answer is the governor's log line. Then the record of the
 /// site host module this canister carries, `ic-git#site-host`, with the
-/// same commit (docs/LARGE_SITES.md, section 1).
+/// same commit (docs/LARGE_SITES.md, section 1), which the authority sends
+/// once the git record has gone out: at once, or, when that is kept to be
+/// tried again, when it lands (own_records).
 #[ic_cdk::update]
 async fn registry_publish_canister(commit: String, module_sha256: String) -> Result<Published, String> {
     if !ic_cdk::api::is_controller(&caller()) {
         return Err("only a controller of this canister can publish its record".to_string());
     }
     use ic_git_types::side::Failure;
-    match to_authority::publish_git_record(&commit, &module_sha256).await {
-        // Then the record of the site host module this build carries,
-        // with the same commit: its hash is this code's (site_hosts::
-        // module_hash), and the answer stays the git record's. What came
-        // of it is in the authority's feed.
-        Ok(Ok(published)) => {
-            if let Some(hash) = ic_git_git::site_hosts::module_hash() {
-                let site_host = to_authority::publish_site_host_record(&commit, &hash).await;
-                ic_cdk::println!("ic-git#site-host {hash}: {site_host:?}");
-            }
-            Ok(published)
+    let git = to_authority::publish_git_record(&commit, &module_sha256).await;
+    // Then the record of the site host module this build carries, with the
+    // same commit: its hash is this code's (site_hosts::module_hash), and
+    // the answer stays the git record's. Asked whenever the authority may
+    // have taken the git record's ask: it holds this one until the git
+    // record has gone out for the module this canister runs, sends it
+    // then, and drops it if that record is neither out nor kept. What came
+    // of it is in the authority's feed.
+    if !matches!(git, Err(Failure::NotDelivered(_))) {
+        if let Some(hash) = ic_git_git::site_hosts::module_hash() {
+            let site_host = to_authority::publish_site_host_record(&commit, &hash).await;
+            ic_cdk::println!("ic-git#site-host {hash}: {site_host:?}");
         }
+    }
+    match git {
         Ok(answer) => answer,
         // The call never ran there: nothing was published. Its answer was
         // lost: the authority may have gone on to publish, and its feed
