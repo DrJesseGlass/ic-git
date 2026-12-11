@@ -197,6 +197,14 @@ async fn publish_git_record(m: wire::PublishGitRecord) -> Result<Published, Stri
     for_git::publish_git_record(&m.commit, &m.module_sha256, peer::canister_info).await
 }
 
+/// `AuthoritySide::publish_site_host_record`: the record of the site host
+/// module the git canister carries, `ic-git#site-host`, which it asks for
+/// after its own (for_git::publish_site_host_record).
+#[ic_cdk::update(guard = "from_git")]
+async fn publish_site_host_record(m: wire::PublishSiteHostRecord) -> Result<Published, String> {
+    for_git::publish_site_host_record(&m.commit, &m.module_sha256, peer::canister_info).await
+}
+
 /// Send `cycles` of this canister's own to the git canister (operators):
 /// what an operator's repos, which pay nothing, cost it. The timer funds
 /// it from what tenants pay (`get_git_funding`).

@@ -104,7 +104,9 @@ fn get_authority() -> Option<candid::Principal> {
 /// as ic-git's does with `registry_publish_canister` there. This canister
 /// holds no keys: the authority publishes, after reading the module hash
 /// the IC holds for this canister and refusing a record that names
-/// another. The answer is the governor's log line.
+/// another. The answer is the governor's log line. Then the record of the
+/// site host module this canister carries, `ic-git#site-host`, with the
+/// same commit (docs/LARGE_SITES.md, section 1).
 #[ic_cdk::update]
 async fn registry_publish_canister(commit: String, module_sha256: String) -> Result<Published, String> {
     if !ic_cdk::api::is_controller(&caller()) {
@@ -112,6 +114,17 @@ async fn registry_publish_canister(commit: String, module_sha256: String) -> Res
     }
     use ic_git_types::side::Failure;
     match to_authority::publish_git_record(&commit, &module_sha256).await {
+        // Then the record of the site host module this build carries,
+        // with the same commit: its hash is this code's (site_hosts::
+        // module_hash), and the answer stays the git record's. What came
+        // of it is in the authority's feed.
+        Ok(Ok(published)) => {
+            if let Some(hash) = ic_git_git::site_hosts::module_hash() {
+                let site_host = to_authority::publish_site_host_record(&commit, &hash).await;
+                ic_cdk::println!("ic-git#site-host {hash}: {site_host:?}");
+            }
+            Ok(published)
+        }
         Ok(answer) => answer,
         // The call never ran there: nothing was published. Its answer was
         // lost: the authority may have gone on to publish, and its feed

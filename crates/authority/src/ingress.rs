@@ -19,6 +19,7 @@ pub const RULES: &[(&str, Rule)] = &[
     ("submit_job", GIT),
     ("notify", GIT),
     ("publish_git_record", GIT),
+    ("publish_site_host_record", GIT),
     // Deposits of attached cycles.
     ("deposit", WITH_CYCLES),
     ("deposit_for", WITH_CYCLES),

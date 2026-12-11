@@ -91,6 +91,10 @@ impl<T: Transport> AuthoritySide for Authority<T> {
         Box::pin(send(&self.transport, wire::Notify { seq, event }))
     }
 
+    fn publish_site_host_record<'a>(&'a self, commit_hex: &'a str, module_sha256_hex: &'a str) -> Fut<'a, Reply<Result<Published, String>>> {
+        Box::pin(send(&self.transport, wire::PublishSiteHostRecord { commit: commit_hex.into(), module_sha256: module_sha256_hex.into() }))
+    }
+
     fn publish_git_record<'a>(&'a self, commit_hex: &'a str, module_sha256_hex: &'a str) -> Fut<'a, Reply<Result<Published, String>>> {
         Box::pin(send(
             &self.transport,

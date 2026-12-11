@@ -150,6 +150,18 @@ if [ "$use_docker" = 1 ]; then
     echo "governor sha256     : $gov_gz"
     echo "governor artifact   : $gov_out"
   fi
+  # The site host module (docs/LARGE_SITES.md, section 1), built first in
+  # the same run: the git canister carries these bytes and installs them in
+  # every site host, and the ic-git#site-host record names their hash.
+  host_wasm=$(echo "$hashes" | awk '$2=="site_host.wasm"{print $1}')
+  host_gz=$(echo "$hashes" | awk '$2=="site_host.wasm.gz"{print $1}')
+  if [ -n "$host_gz" ]; then
+    host_out="target/reproducible/site_host-${commit:0:7}.wasm.gz"
+    export_wasm ic-git-build "$host_out" "$host_gz" site_host.wasm.gz
+    echo "site host raw sha256: $host_wasm"
+    echo "site host sha256    : $host_gz"
+    echo "site host artifact  : $host_out"
+  fi
   # The resolved base-image digest belongs in the attested BuildDescriptor
   # (docs/ATTESTATION.md): the Dockerfile pins a tag by default, and a tag can
   # move. Print what was actually used so verified.json can record it.
@@ -171,6 +183,11 @@ else
   # the native and container hashes cannot drift apart. Without it the native
   # hash is a function of this machine's cargo registry location.
   . ./tools/build-env.sh
+  # The site host module first: the git canister carries it (crates/git/
+  # build.rs). Gzipped by this machine's gzip, which may not be the
+  # container's: the container's hashes are the ones a record names.
+  ./tools/build-site-host.sh
+  echo "site host sha256    : $(shasum -a 256 target/site-host/site_host.wasm.gz | awk '{print $1}')"
   dfx build --network ic git >/dev/null
   if [ "$(shasum -a 256 Cargo.lock | awk '{print $1}')" != "$lock_before" ]; then
     echo "Cargo.lock changed during the build; the artifact does not match the" >&2

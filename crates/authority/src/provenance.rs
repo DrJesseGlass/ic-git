@@ -124,6 +124,11 @@ pub fn git_record(commit_hex: &str, module_sha256_hex: &str) -> Result<Record, S
     stated(GIT_CANISTER_KEY, commit_hex, module_sha256_hex)
 }
 
+/// The site host module's record (`ic_git_types::keys::SITE_HOST_KEY`).
+pub fn site_host_record(commit_hex: &str, module_sha256_hex: &str) -> Result<Record, String> {
+    stated(ic_git_types::keys::SITE_HOST_KEY, commit_hex, module_sha256_hex)
+}
+
 /// Does the git canister run the module `rec` names? `running` is the
 /// module hash the management canister's `canister_info` reports for it.
 pub fn running(rec: &Record, module_hash: Option<&[u8]>) -> Result<(), String> {

@@ -64,6 +64,24 @@ pub async fn publish_git_record(
     Ok(Published { tx_hash: out.tx_hash })
 }
 
+/// `AuthoritySide::publish_site_host_record` over messages: the record of
+/// the site host module the git canister carries (`ic-git#site-host`),
+/// which it asks for right after its own, from its governor's commit and
+/// the sha256 its own code computes of the module. The hash is the git
+/// canister's word, and so its code's, which `ic-git#git` names: only the
+/// git canister may send this (`from_git`), and it sends nothing else
+/// here. Paid by this canister, kept and tried again as `ic-git#git` is.
+pub async fn publish_site_host_record(
+    commit_hex: &str,
+    module_sha256_hex: &str,
+    canister_info: impl AsyncFn(Principal) -> Result<CanisterInfo, String>,
+) -> Result<Published, String> {
+    crate::peer::GIT.get().ok_or("no git canister is named")?;
+    let record = crate::provenance::site_host_record(commit_hex, module_sha256_hex)?;
+    let out = crate::own_records::ask(record, canister_info).await?;
+    Ok(Published { tx_hash: out.tx_hash })
+}
+
 /// The newest outbox item taken, from the git side that numbered it. Each
 /// git side numbers its own outbox from 1, and the cut copied no outbox
 /// (docs/CANISTER_SPLIT.md, step 13): the git canister started at 1 while
