@@ -197,3 +197,20 @@ fn the_fallback_is_one_answer_at_most() {
     assert_eq!(get("/nope").status_code, 404, "a 200.html past one answer is no fallback");
     assert!(serve::certified("/nope", "GET", None));
 }
+
+/// A site host takes a blob of at most the git canister's largest object
+/// (64 MiB): its id is checked in the update that completes it, over the
+/// blob whole. One that size completes; one byte more is refused at its
+/// first chunk, before anything is stored.
+#[test]
+fn a_blob_is_at_most_the_git_canisters_largest_object() {
+    fresh();
+    assert_eq!(store::MAX_BLOB, 64 << 20);
+    let body: Vec<u8> = (0..store::MAX_BLOB as usize).map(|i| (i % 251) as u8).collect();
+    assert_eq!(ic_git_serve::chunk_count(body.len()), 36);
+    let oid = upload(&body);
+    assert!(store::has(&oid, body.len() as u64));
+    let past = store::put(Put { oid: ByteBuf::from(vec![1; 20]), size: store::MAX_BLOB + 1, chunk: 0, bytes: ByteBuf::from(vec![0; CHUNK]) });
+    assert!(past.unwrap_err().contains("past the 67108864"));
+    assert_eq!(store::held().0, 1);
+}
