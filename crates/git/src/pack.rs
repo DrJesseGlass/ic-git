@@ -319,7 +319,8 @@ fn parse_delta_size(delta: &[u8], mut pos: usize) -> Result<(u64, usize), String
 /// The largest object a pack may carry or a delta may make, inflated. A
 /// pack entry declares its size and a delta its result's, in a few bytes
 /// that cost nothing to send; nothing is inflated or built past either.
-pub const MAX_OBJECT: u64 = 64 << 20;
+/// A site host takes a blob of at most this (ic_git_serve::MAX_OBJECT).
+pub const MAX_OBJECT: u64 = ic_git_serve::MAX_OBJECT;
 
 /// The most reading a pack may inflate: its objects, all together, and
 /// every base a delta is applied to, each time it is (a base is inflated

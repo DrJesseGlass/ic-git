@@ -5,7 +5,7 @@
 
 use candid::{CandidType, Principal};
 use ic_git_serve::host::Page;
-use ic_git_serve::{chunk_count, chunk_span, CHUNK, MAX_CHUNKS};
+use ic_git_serve::{chunk_count, chunk_span};
 use ic_stable_structures::memory_manager::{MemoryId, MemoryManager, VirtualMemory};
 use ic_stable_structures::{DefaultMemoryImpl, StableBTreeMap};
 use serde::{Deserialize, Serialize};
@@ -15,9 +15,12 @@ use std::cell::RefCell;
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
 
-/// The largest blob a site host takes: as many chunks as the verifying
-/// gateway reads for one answer.
-pub const MAX_BLOB: u64 = (MAX_CHUNKS * CHUNK) as u64;
+/// The largest blob a site host takes: the largest object the git
+/// canister holds (ic_git_serve::MAX_OBJECT), 36 chunks. `put` reads a
+/// blob whole to check its id in the update that completes it, which a
+/// blob this size fits; one of the `MAX_CHUNKS` the gateway would read
+/// for an answer would not, and the git canister holds none.
+pub const MAX_BLOB: u64 = ic_git_serve::MAX_OBJECT;
 
 /// The most pages a commit may have. The certification runs in steps, so
 /// this bounds the heap, not a message: each page is a few entries.

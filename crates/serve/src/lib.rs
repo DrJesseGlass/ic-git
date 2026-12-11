@@ -30,6 +30,14 @@ pub const CHUNK: usize = MAX_BODY;
 /// this a file cannot be served whole through it.
 pub const MAX_CHUNKS: usize = 1_000;
 
+/// The largest object the git canister holds, inflated (pack.rs
+/// `MAX_OBJECT`, which is this), and so the largest blob a site host
+/// takes. A site host checks a blob's git id in the update that completes
+/// it, over the blob whole, as the git canister's push checks an object:
+/// a blob this size fits one message's instructions, one of `MAX_CHUNKS`
+/// chunks would not. Raising it needs the id hashed across updates.
+pub const MAX_OBJECT: u64 = 64 << 20;
+
 /// The page of a site's bundle that answers every miss, with status 200,
 /// where it has one: `200.html` at the bundle's root, of at most
 /// `MAX_BODY` bytes (the convention of static hosts that serve
