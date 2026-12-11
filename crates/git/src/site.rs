@@ -1097,10 +1097,45 @@ fn missed(repo: &str, cfg: &SiteConfig, commit: &store::Oid) -> HttpResponse {
 }
 
 /// The bundle's fallback page (`FALLBACK_PAGE`), answered with 200, where
-/// it has one: a blob at the bundle's root no larger than one answer.
+/// it has one: a blob at the bundle's root no larger than one answer. Its
+/// size is read before its content, so a page too large is refused
+/// without being inflated, at every miss; and the last fallback answered
+/// is kept (`FALLBACK`), so that the certifier, which asks at every path a
+/// domain's site has (certify.rs `shadows`), and in order, reads a site's
+/// page once for all its misses rather than once for each.
 fn fallback(repo: &str, cfg: &SiteConfig, commit: &store::Oid) -> Option<HttpResponse> {
-    let r = resolve_blob(commit, cfg, FALLBACK_PAGE).filter(|r| !r.index && r.body.len() <= MAX_BODY)?;
-    Some(answer(repo, commit, r.path, r.body, r.oid, 0).0)
+    let path = in_bundle(cfg, FALLBACK_PAGE);
+    let oid = object::oid_at_path(commit, &path).ok()?;
+    let key = (repo.to_string(), *commit, path, oid);
+    if let Some(res) = FALLBACK.with(|f| f.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, res)| res.clone())) {
+        return res;
+    }
+    let res = store::get_object_stored(&oid)
+        .filter(|o| o.object_type == ObjectType::Blob && o.size as usize <= MAX_BODY)
+        .map(|o| {
+            #[cfg(test)]
+            FALLBACK_READS.with(|n| n.set(n.get() + 1));
+            answer(repo, commit, key.2.clone(), o.content(), oid, 0).0
+        });
+    FALLBACK.with(|f| *f.borrow_mut() = Some((key, res.clone())));
+    res
+}
+
+/// What a site's fallback answer is a function of: its repo, the commit
+/// served, the page's location in the commit's tree and its blob.
+type FallbackKey = (String, store::Oid, String, store::Oid);
+
+thread_local! {
+    /// The last fallback answered (`fallback`), with what it is a
+    /// function of: an object is never other than its id says, so the
+    /// answer stands for as long as the key does.
+    static FALLBACK: std::cell::RefCell<Option<(FallbackKey, Option<HttpResponse>)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The fallback pages read whole, for the tests.
+    static FALLBACK_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// What a site is serving from, or the 404 that says why not.
@@ -1128,12 +1163,7 @@ struct Resolved {
 /// config. One walk from the root -- a blob serves directly; a
 /// directory (including "" for the bundle root) serves the index.html inside.
 fn resolve_blob(commit: &store::Oid, cfg: &SiteConfig, path: &str) -> Option<Resolved> {
-    let rel = path.trim_matches('/');
-    let full = match (cfg.root.is_empty(), rel.is_empty()) {
-        (true, _) => rel.to_string(),
-        (false, true) => cfg.root.clone(),
-        (false, false) => format!("{}/{rel}", cfg.root),
-    };
+    let full = in_bundle(cfg, path);
     match object::node_at_path_oid(commit, &full) {
         Ok((oid, ObjectType::Blob, body)) => Some(Resolved { path: full, body, oid, index: false }),
         Ok((_, ObjectType::Tree, tree)) => object::tree_entries(&tree)
@@ -1150,6 +1180,16 @@ fn resolve_blob(commit: &store::Oid, cfg: &SiteConfig, path: &str) -> Option<Res
                 (ty == ObjectType::Blob).then_some(Resolved { path, body, oid, index: true })
             }),
         _ => None,
+    }
+}
+
+/// `path`'s location in the commit's tree: under the site's root.
+fn in_bundle(cfg: &SiteConfig, path: &str) -> String {
+    let rel = path.trim_matches('/');
+    match (cfg.root.is_empty(), rel.is_empty()) {
+        (true, _) => rel.to_string(),
+        (false, true) => cfg.root.clone(),
+        (false, false) => format!("{}/{rel}", cfg.root),
     }
 }
 
@@ -3485,6 +3525,40 @@ mod tests {
         set_config("plain", "dist".into()).unwrap();
         let res = serve("plain", "x/y");
         assert_eq!((res.status_code, header(&res, "X-Ic-Git-Path")), (200, Some("dist/200.html")));
+    }
+
+    /// A fallback page is read once for every miss in a row, the
+    /// certifier's when it asks at each path a domain's site has; one too
+    /// large for an answer is never read whole; and a new page is read
+    /// as soon as it is the one served.
+    #[test]
+    fn a_fallback_page_is_read_once_and_one_too_large_never() {
+        let reads = || FALLBACK_READS.with(|n| n.get());
+        let app = b"<div id=root></div>";
+        site_of("spa", &[("200.html", app), ("index.html", app)]);
+        let first = serve_url("/site/spa/missing-0").unwrap();
+        for i in 1..200 {
+            let res = serve_url(&format!("/site/spa/missing-{i}")).unwrap();
+            assert_eq!((res.status_code, &res.headers, &res.body), (first.status_code, &first.headers, &first.body));
+        }
+        assert_eq!((first.status_code, reads()), (200, 1));
+        site_of("wide", &[("200.html", &vec![b' '; MAX_BODY + 1]), ("index.html", app)]);
+        for i in 0..200 {
+            assert_eq!(serve("wide", &format!("missing-{i}")).status_code, 404);
+        }
+        assert_eq!(reads(), 1);
+        // A push of another page: its own, read once.
+        let page = store::put_object(ObjectType::Blob, b"<p>new</p>");
+        let mut t = Vec::new();
+        t.extend_from_slice(b"100644 200.html\0");
+        t.extend_from_slice(page.as_slice());
+        let t = store::put_object(ObjectType::Tree, &t);
+        let commit = format!("tree {}\nauthor a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\n\nmsg\n", store::oid_hex(&t));
+        let commit = store::put_object(ObjectType::Commit, commit.as_bytes());
+        store::set_ref("spa", &store::head_target("spa").unwrap(), commit).unwrap();
+        assert_eq!(serve("spa", "deep").body, b"<p>new</p>");
+        assert_eq!(serve("spa", "deeper").body, b"<p>new</p>");
+        assert_eq!(reads(), 2);
     }
 
     /// The JS port (`readPage` in core/verifier.js) refuses the same pages,

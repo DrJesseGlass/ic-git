@@ -144,6 +144,14 @@ pub fn node_at_path(commit_oid: &Oid, path: &str) -> Result<(store::ObjectType, 
 
 /// `node_at_path`, with the object's id as well.
 pub fn node_at_path_oid(commit_oid: &Oid, path: &str) -> Result<(Oid, store::ObjectType, Vec<u8>), String> {
+    let oid = oid_at_path(commit_oid, path)?;
+    let (ty, content) = store::get_object_parsed(&oid).ok_or("object missing")?;
+    Ok((oid, ty, content))
+}
+
+/// The id of the object at `path` in a commit's tree, from the walk of
+/// the trees above it alone: the object itself is not read.
+pub fn oid_at_path(commit_oid: &Oid, path: &str) -> Result<Oid, String> {
     let (ty, content) = store::get_object_parsed(commit_oid).ok_or("commit object missing")?;
     if ty != store::ObjectType::Commit {
         return Err("ref tip is not a commit".into());
@@ -166,8 +174,7 @@ pub fn node_at_path_oid(commit_oid: &Oid, path: &str) -> Result<(Oid, store::Obj
         }
         oid = entry.oid;
     }
-    let (ty, content) = store::get_object_parsed(&oid).ok_or("object missing")?;
-    Ok((oid, ty, content))
+    Ok(oid)
 }
 
 /// Resolve a slash-separated path within a commit's tree to blob content.
