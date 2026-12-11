@@ -32,6 +32,7 @@ type Status = record {
   error : opt text;
   cycles : nat;
   memory : nat64;
+  installed : nat64;
 };
 type ResultBool = variant { Ok : bool; Err : text };
 type ResultCount = variant { Ok : nat32; Err : text };
