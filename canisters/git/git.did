@@ -101,7 +101,8 @@ type SetSiteHost = record { repo : text; on : bool; cycles : nat64 };
 type SiteHostChange = record { canister : opt principal; spent : nat64; returned : nat64 };
 type ResultSiteHostChange = variant { Ok : SiteHostChange; Err : text };
 type SiteHosts = record {};
-type SiteHostOf = record { repo : text; canister : principal };
+// cycles: as canister_status tells the controller; null if not read
+type SiteHostOf = record { repo : text; canister : principal; cycles : opt nat };
 
 // The move to the git canister (docs/CANISTER_SPLIT.md, step 13): every
 // git-side record, in a fixed order, a page at a time, and the digest

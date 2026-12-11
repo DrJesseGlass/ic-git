@@ -109,6 +109,7 @@ pub trait Host {
     fn put<'a>(&'a self, p: Put) -> Fut<'a, Result<bool, String>>;
     fn stage<'a>(&'a self, s: Stage) -> Fut<'a, Result<u32, String>>;
     fn commit<'a>(&'a self, c: Commit) -> Fut<'a, Result<bool, String>>;
+    fn clear<'a>(&'a self) -> Fut<'a, Result<(), String>>;
 }
 
 /// A site host over messages.
@@ -126,6 +127,9 @@ impl Host for Remote {
     }
     fn commit<'a>(&'a self, c: Commit) -> Fut<'a, Result<bool, String>> {
         Box::pin(ic_dev_kit_rs::intercanister::call(self.0, "commit", (c,)))
+    }
+    fn clear<'a>(&'a self) -> Fut<'a, Result<(), String>> {
+        Box::pin(ic_dev_kit_rs::intercanister::call(self.0, "clear", ()))
     }
 }
 
@@ -267,6 +271,14 @@ struct Id {
 #[derive(CandidType, Deserialize)]
 struct StatusReply {
     cycles: candid::Nat,
+}
+
+/// What a site host holds, as the IC's `canister_status` tells this
+/// canister, its controller: it answers for a host that is frozen, which
+/// runs no call of its own. None if the read failed.
+pub async fn cycles_of(canister: Principal) -> Option<u128> {
+    let status: Result<StatusReply, String> = ic_dev_kit_rs::intercanister::call(management(), "canister_status", (Id { canister_id: canister },)).await;
+    status.ok().map(|s| u128::try_from(s.cycles.0).unwrap_or(u128::MAX))
 }
 
 fn management() -> Principal {
@@ -424,8 +436,19 @@ pub fn pages(repo: &str) -> Result<Option<(String, Vec<Page>)>, String> {
     Ok(Some((store::oid_hex(&commit), pages)))
 }
 
+/// The manifest a host is on record with once cleared: the hash of no
+/// pages. `None` is a host whose state is not known (a copy under way, or
+/// one whose answer was lost), which is cleared again.
+fn cleared() -> String {
+    hex::encode(manifest_hash(&[]))
+}
+
 /// Copy the site to its host: what it lacks, then the pages and the
 /// commit. Nothing is sent when the host has this commit's pages already.
+/// A site that serves no commit (its last approval withdrawn, its
+/// threshold raised past its votes, its branch deleted: what `/site/`
+/// then answers is no page of it) has its host cleared, so the host does
+/// not go on serving a commit the site no longer does.
 pub async fn sync<H: Host>(repo: &str, host: &H) -> Result<(), Failed> {
     let _turn = Turn::take(repo).map_err(Failed::Call)?;
     let refused = |e: String| {
@@ -435,18 +458,38 @@ pub async fn sync<H: Host>(repo: &str, host: &H) -> Result<(), Failed> {
         }
         Failed::Refused(e)
     };
+    let call = |e: String| Failed::Call(e);
     let (commit, pages) = match pages(repo) {
         Ok(Some(p)) => p,
-        Ok(None) => return Ok(()),
+        Ok(None) => {
+            let Some(h) = get(repo) else { return Ok(()) };
+            if h.commit.is_none() && h.manifest.as_deref() == Some(cleared().as_str()) && h.error.is_none() {
+                return Ok(());
+            }
+            host.clear().await.map_err(call)?.map_err(&refused)?;
+            if let Some(mut h) = get(repo) {
+                h.commit = None;
+                h.manifest = Some(cleared());
+                h.error = None;
+                (h.sent_blobs, h.sent_bytes, h.instructions) = (0, 0, 0);
+                save(repo, &h);
+            }
+            return Ok(());
+        }
         Err(e) => return Err(refused(e)),
     };
     let manifest = manifest_hash(&pages);
-    let Some(h) = get(repo) else { return Ok(()) };
+    let Some(mut h) = get(repo) else { return Ok(()) };
     if h.commit.as_deref() == Some(commit.as_str()) && h.manifest.as_deref() == Some(hex::encode(manifest).as_str()) && h.error.is_none() {
         return Ok(());
     }
+    // Until this copy ends the host's state is not known: one that
+    // stops part way, or whose answer is lost, is not taken for cleared.
+    if h.manifest.is_some() {
+        h.manifest = None;
+        save(repo, &h);
+    }
     let start = instructions();
-    let call = |e: String| Failed::Call(e);
     // 1. What it lacks.
     let mut blobs: Vec<(ByteBuf, u64)> = Vec::new();
     let mut seen = BTreeSet::new();
@@ -554,6 +597,13 @@ mod tests {
             self.asked.borrow_mut().push("commit");
             Box::pin(async move { Ok(site_canister::commit_staged(Principal::anonymous(), c)) })
         }
+        fn clear<'a>(&'a self) -> Fut<'a, Result<(), String>> {
+            self.asked.borrow_mut().push("clear");
+            Box::pin(async move {
+                site_canister::clear_now();
+                Ok(Ok(()))
+            })
+        }
     }
 
     fn tree(entries: &[(&str, &str, &store::Oid)]) -> store::Oid {
@@ -623,6 +673,56 @@ mod tests {
         assert_eq!((h.commit, h.sent_blobs, h.sent_bytes), (Some(store::oid_hex(&second)), 1, changed.len() as u64));
         assert_eq!(get("/app.js").body[0], changed[0]);
         assert_eq!(site_canister::status_now().blobs, 4, "the script before is dropped");
+    }
+
+    /// On a governed repo the host serves what `/site/` does: the approved
+    /// commit, and nothing once no commit is approved. A withdrawn approval
+    /// (or a threshold raised past the votes, or the branch deleted) clears
+    /// the host rather than leaving the commit served there; asked again,
+    /// nothing is sent; approved again, it is copied again.
+    #[test]
+    fn a_host_serves_nothing_once_the_site_serves_no_commit() {
+        store::create_repo("gov").unwrap();
+        crate::site::set_config("gov", "dist".into()).unwrap();
+        let c1 = site("gov", b"app");
+        let approve = |seq: u64, c: Option<&store::Oid>| {
+            let keys = c.map(|c| crate::mirror::commit_key(c.as_slice())).into_iter().collect();
+            assert!(crate::mirror::set_approved("gov", seq, Some(keys)));
+            crate::site::advance("gov");
+        };
+        approve(1, Some(&c1));
+        record_for_tests("gov", Principal::anonymous());
+        let host = Local::default();
+        block_on(sync("gov", &host)).unwrap();
+        let get = |url: &str| site_canister::serve::http_request(url, "GET", None);
+        assert_eq!(get("/").body, b"<h1>hi</h1>");
+        assert_eq!(site_canister::status_now().commit, Some(store::oid_hex(&c1)));
+
+        // The approval withdrawn: /site/ serves no commit, nor does the host.
+        approve(2, None);
+        assert_eq!(crate::site::serve("gov", "").status_code, 404);
+        block_on(sync("gov", &host)).unwrap();
+        assert_eq!(host.asked.borrow().last(), Some(&"clear"));
+        let s = site_canister::status_now();
+        assert_eq!((s.commit, s.next, s.blobs), (None, None, 0));
+        for url in ["/", "/app.js", "/docs/", "/.well-known/ic-git-site"] {
+            let res = get(url);
+            assert_eq!(res.status_code, 404, "{url}");
+            assert_eq!(res.body, b"this site host serves no commit\n", "{url}");
+        }
+        let h = get_host("gov");
+        assert_eq!((h.commit, h.error), (None, None));
+
+        // Asked again: nothing is sent.
+        host.asked.borrow_mut().clear();
+        block_on(sync("gov", &host)).unwrap();
+        assert!(host.asked.borrow().is_empty(), "{:?}", host.asked.borrow());
+
+        // Approved again: copied again, whole.
+        approve(3, Some(&c1));
+        block_on(sync("gov", &host)).unwrap();
+        assert_eq!(get("/").body, b"<h1>hi</h1>");
+        assert_eq!(get_host("gov").sent_blobs, 4);
     }
 
     fn get_host(repo: &str) -> SiteHost {

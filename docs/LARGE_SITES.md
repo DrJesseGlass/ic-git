@@ -250,9 +250,13 @@ or less is served; a larger one 413, without being inflated. The
 verifying gateway joins the chunks and answers 200 with the whole
 body; a client's own `Range` gets the chunk as a 206.
 
-- **At a site host** bodies are stored raw, so a chunk is a slice: a file
-  may be as large as 1,000 chunks, about 1.9 GB, and the git canister's
-  `pack::MAX_OBJECT` (64 MiB) is the real bound until that is raised.
+- **At a site host** bodies are stored raw, so a chunk is a slice. A
+  file may be as large as the git canister's `pack::MAX_OBJECT`, 64 MiB
+  (`ic_git_serve::MAX_OBJECT`, which both read): the host checks a
+  blob's git id in the update that completes it, over the blob whole,
+  which a blob of 64 MiB fits and one of 1,000 chunks (about 1.9 GB, what
+  the gateway would read) would not. Raising both needs the id hashed
+  across updates.
 - **At the git canister** blobs are stored deflated, and a chunk near the
   end of a file means inflating all of it before: at the measured 15 to 80
   instructions a byte (store.rs, "What a page costs"), 64 MiB would pass a

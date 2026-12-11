@@ -166,7 +166,14 @@ impl GitSide for Git {
     }
 
     fn site_hosts<'a>(&'a self) -> Fut<'a, Reply<Vec<SiteHostOf>>> {
-        ready(Ok(crate::site_hosts::list().into_iter().map(|(repo, h)| SiteHostOf { repo, canister: h.canister }).collect()))
+        Box::pin(async move {
+            let mut out = Vec::new();
+            for (repo, h) in crate::site_hosts::list() {
+                let cycles = crate::site_hosts::cycles_of(h.canister).await;
+                out.push(SiteHostOf { repo, canister: h.canister, cycles });
+            }
+            Ok(out)
+        })
     }
 
     fn check_new_repo<'a>(&'a self, name: &'a str) -> Fut<'a, Reply<Result<String, String>>> {
