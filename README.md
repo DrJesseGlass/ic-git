@@ -19,6 +19,7 @@ that once seeded objects and refs by hand are gone.
 
 ```sh
 dfx start --clean --background
+tools/build-site-host.sh
 dfx deploy git
 
 dfx canister call git create_repo '("hello")'
