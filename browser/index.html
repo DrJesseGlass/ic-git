@@ -491,7 +491,7 @@ const Routes = (() => {
   const HOME = 'https://ic-git.com';
   // The git canister's methods the console calls. Every other call, query
   // or write, is the authority's.
-  const GIT_METHODS = new Set(['create_push_token', 'revoke_push_token_id', 'list_push_tokens', 'get_site', 'open_pull', 'close_pull']);
+  const GIT_METHODS = new Set(['create_push_token', 'revoke_push_token_id', 'list_push_tokens', 'get_site', 'get_site_host', 'open_pull', 'close_pull']);
   const CANISTER_ID = /^([a-z0-9]{5}-)+[a-z0-9]{3}$/;
   // The canister a host names: its first label, less anything up to the
   // last "--", which a gateway drops (as site.rs check_domain has it).
@@ -1401,7 +1401,7 @@ const Console = (() => {
     // the read failed. The deploy configs are the authority's, the site
     // config the serving canister's.
     const cfg = method => IC.query(at(method), method, ['text'], [repo]).then(r => r[0], e => { console.warn(method + ': ' + e.message); return undefined; });
-    const deployCfg = cfg('get_deploy_config'), evmCfg = cfg('get_evm_deploy_config'), siteCfg = cfg('get_site');
+    const deployCfg = cfg('get_deploy_config'), evmCfg = cfg('get_evm_deploy_config'), siteCfg = cfg('get_site'), hostCfg = cfg('get_site_host');
     // The fee table, for saying what a deploy costs before it is run.
     const pricing = get('pricing').catch(e => { console.warn('pricing: ' + e.message); return undefined; });
     let html = '<div class="panel"><h3>ownership</h3>' +
@@ -1435,6 +1435,9 @@ const Console = (() => {
         : '<p class="muted">create the app canister above, then choose what each push deploys into it.</p>') +
       form('f-site', [{ name: 'root', placeholder: 'directory to serve, e.g. site (empty = repo root)' }], 'serve as site') + '<p id="f-site-st" class="status"></p>' +
       form('f-domains', [{ name: 'domains', placeholder: 'its own domains, space-separated, e.g. app.example www.app.example (empty = none)' }], 'serve at these domains') + '<p class="muted">at most 8; each domain added needs a DNS TXT record at _ic-git.&lt;domain&gt; that reads this repo\'s name, which ic-git looks up, and one another site holds moves here with it; each change is charged to the owner as a push that stores nothing, and the lookups of the domains it adds.</p><p id="f-domains-st" class="status"></p>' +
+      // A site host: the site at an origin of its own (docs/LARGE_SITES.md).
+      '<p>site host <b id="cfg-host">...</b></p>' +
+      form('f-host', [], 'site host: on or off') + '<p class="muted">a canister that serves this site alone, at an origin no other site shares, where its pages keep their own storage and wallet connections; ic-git creates it, copies each commit the site serves to it, and is its only controller. Its creation and first cycles (1.5 trillion) are charged to the owner, its top-ups after; deleted, what it holds comes back to the owner.</p><p id="f-host-st" class="status"></p>' +
       // Shown once the site config lands and says the repo is served: the
       // record attests the served entrypoint, so there is nothing to publish
       // for a repo that serves no site.
@@ -1524,6 +1527,15 @@ const Console = (() => {
       land('cfg-site', siteCfg, c => c === null ? 'not served' : 'served from ' + (c.root ? c.root + '/' : 'the repo root') + ' at /site/' + repo + '/' + (c.domains && c.domains.length ? ' and at ' + c.domains.map(d => 'https://' + d + '/').join(' ') : '') + (info.required_votes ? ', from the newest approved commit' : ''));
       // "app" names the repo's own app canister; the canister resolves it.
       onsubmit('f-deploy', async v => { await write('set_wasm_deploy', ['text', 'text', 'text'], [repo, 'app', v.path.trim()]); setTimeout(() => location.reload(), 800); return 'each push to the deploy branch now installs ' + v.path.trim(); });
+      land('cfg-host', hostCfg, h => h === null ? 'none' : h.canister + (h.error ? ' (' + h.error + ')' : h.commit ? ', serving ' + h.commit.slice(0, 12) : ', copying'));
+      hostCfg.then(h => { const b = document.querySelector('#f-host button'); if (b && h !== undefined) b.textContent = h ? 'delete its site host' : 'serve from a site host of its own'; });
+      onsubmit('f-host', async () => {
+        const h = await hostCfg;
+        if (h === undefined) throw new Error('the site host could not be read; reload and try again');
+        const id = await write('set_site_host', ['text', 'bool'], [repo, !h]);
+        setTimeout(() => location.reload(), 800);
+        return h ? 'deleted; what it held is back in the owner\'s balance' : 'created ' + id + ': the site is copied there, and served at its own origin once that is done';
+      });
       onsubmit('f-site', async v => { const root = v.root.trim().replace(/^\/+|\/+$/g, ''); await write('set_site', ['text', 'text'], [repo, root]); setTimeout(() => location.reload(), 800); return 'serving ' + (root || 'the repo root') + ' at /site/' + repo + '/'; });
       // The whole list each time; the canister checks the names. A domain
       // reaches the canister only once its DNS and the boundary nodes know it.

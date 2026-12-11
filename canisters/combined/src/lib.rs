@@ -88,6 +88,8 @@ fn post_upgrade() {
     // The certification tree is heap state: from stable memory again,
     // as far as this message's budget goes, and the rest in their own.
     certify::rebuild(certify::IN_UPGRADE);
+    // Each site host runs the module this build carries, and has its copy.
+    ic_git_git::site_hosts::resume();
 }
 
 // --- HTTP: git smart-HTTP endpoints -----------------------------------------
@@ -1427,11 +1429,14 @@ fn set_pricing(p: tenancy::Pricing) -> Result<(), String> {
     Ok(())
 }
 
-/// Operator only: settle rent now instead of waiting for the hourly timer.
-/// Returns (repos charged, cycles collected).
+/// Operator only: settle rent now instead of waiting for the hourly timer,
+/// and top the site hosts up as it would. Returns (repos charged, cycles
+/// collected).
 #[ic_cdk::update(guard = "is_admin")]
-fn charge_rent_now() -> (u32, u64) {
-    tenancy::charge_rent_all()
+async fn charge_rent_now() -> (u32, u64) {
+    let rent = tenancy::charge_rent_all();
+    ic_git_authority::funding::top_up_site_hosts().await;
+    rent
 }
 
 #[ic_cdk::update(guard = "is_admin")]
@@ -1863,6 +1868,29 @@ async fn set_site(repo: String, root: String) -> Result<(), String> {
 #[ic_cdk::update]
 async fn set_site_domains(repo: String, domains: Vec<String>) -> Result<(), String> {
     tenancy::set_site_domains(&repo, &caller(), operator(), domains).await
+}
+
+/// Turn the repo's site host on or off (docs/LARGE_SITES.md, section 1):
+/// a canister of the site alone, at an origin of its own, which the git
+/// side creates, copies the site to at each change, and alone controls.
+/// Owner or operator, on a governed repo too. On, the owner pays its
+/// creation and its first cycles; off, what it holds comes back to the
+/// owner's balance (`tenancy::set_site_host`). The answer names it, on.
+#[ic_cdk::update]
+async fn set_site_host(repo: String, on: bool) -> Result<Option<candid::Principal>, String> {
+    tenancy::set_site_host(&repo, &caller(), operator(), on).await
+}
+
+/// A repo's site host, if it has one (docs/LARGE_SITES.md, section 1).
+#[ic_cdk::query]
+fn get_site_host(repo: String) -> Option<ic_git_git::site_hosts::SiteHost> {
+    ic_git_git::site_hosts::get(&repo)
+}
+
+/// The SHA-256 of the site host module this canister installs.
+#[ic_cdk::query]
+fn site_host_module() -> Option<String> {
+    ic_git_git::site_hosts::module_hash()
 }
 
 #[ic_cdk::query]

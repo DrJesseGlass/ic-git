@@ -22,6 +22,23 @@ pub struct Canister {
 }
 
 impl Transport for Canister {
+    /// With cycles attached the call waits for its answer, however long:
+    /// one that timed out would lose what it carried.
+    fn call_paid<'a>(&'a self, method: &'static str, arg: Vec<u8>, cycles: u64) -> Fut<'a, Reply<Vec<u8>>> {
+        Box::pin(async move {
+            let Some(id) = (self.id)() else {
+                return Err(Failure::NotDelivered(format!("{method}: the other canister is not named yet")));
+            };
+            match Call::unbounded_wait(id, method).with_raw_args(&arg).with_cycles(cycles as u128).await {
+                Ok(reply) => Ok(reply.into_bytes()),
+                Err(CallFailed::CallRejected(e)) if e.reject_code() == Ok(RejectCode::SysUnknown) => {
+                    Err(Failure::Lost(format!("{method}: {e}")))
+                }
+                Err(e) => Err(Failure::NotDelivered(format!("{method}: {e}"))),
+            }
+        })
+    }
+
     fn call<'a>(&'a self, method: &'static str, arg: Vec<u8>) -> Fut<'a, Reply<Vec<u8>>> {
         Box::pin(async move {
             let Some(id) = (self.id)() else {

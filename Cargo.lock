@@ -838,9 +838,11 @@ dependencies = [
  "ic-stable-structures",
  "miniz_oxide",
  "serde",
+ "serde_bytes",
  "serde_json",
  "sha1",
  "sha2",
+ "site_canister",
 ]
 
 [[package]]

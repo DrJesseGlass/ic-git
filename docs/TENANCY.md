@@ -131,6 +131,7 @@ margin:
 | create_repo | 1B cycles | on creation; also what "positive balance" means |
 | push | 100M + 5K per byte the push stores, or its read's and checks' cost if more, + 5K per byte of the deploy job it hands over (below) | after the pack is read and the push checked, and before it is stored (refused as `[remote rejected]`, with the reason); a push the owner's balance does not cover is not taken in at all (below) |
 | site domains | 100M (the push base), and the DNS lookups | each `set_site_domains` by the owner that the git side takes; refunded when it refuses. The lookups of the domains a list adds (two a domain, about 92M cycles each on a 13-node subnet) are paid whatever they find |
+| site host | 1.5T, then 1T top-ups | each `set_site_host` that creates one; each time the rent timer finds it under 0.5T. Not in `set_pricing`: they are cycles the host holds, and what it holds is the owner's again when it is deleted (section "Site hosts") |
 | storage rent | 5K per byte-year of what the repo's pushes stored | hourly timer, pro rata |
 | EVM action | 50B | each deploy or registry publish (a t-ECDSA signature plus RPC outcalls) |
 | gas markup | 1% (100 bps) | on what each EVM transaction's gas cost, from the gas balance rather than cycles (below); at most 100%; optional in `set_pricing`, null keeps the default |
@@ -1218,6 +1219,80 @@ asset. A `200.html` larger than one answer is not a fallback. It is in
 the commit, so on a governed repo it is approved with the rest of the
 commit, and a verifier reads it there as it reads any page. Without
 one, a miss is the 404 it always was.
+
+## Site hosts
+
+A site can also be served from a canister of its own, a site host, at
+`<host-id>.icp0.io/` from its root: an origin no other site shares, with
+no sandbox, so a page there keeps cookies, storage and service workers,
+and a wallet connects to it as to any site (docs/LARGE_SITES.md, section
+1). Nothing about it touches DNS.
+
+`set_site_host(repo, on)` on the authority turns one on or off: the owner
+or an operator, as `set_site_domains` goes, on a governed repo too. It
+chooses where the site is served, not what: the commit a site host serves
+is the one `/site/<repo>/` serves, the approved one on a governed repo,
+so it needs no vote of its own. The repo must serve a site (`set_site`)
+first. The console has it beside the site's domains.
+
+The git canister makes and keeps it:
+
+- **Create.** It creates the canister with itself as the only controller
+  and installs the site host module it carries (`canisters/site`, built
+  first in the release, `ic-git#site-host` below). The answer names the
+  canister. Asked again, the same canister is named and nothing charged.
+- **Copy.** At each commit the site serves, on a timer, it sends the
+  host the commit's manifest whole, each page's URL, tree path, git blob
+  id and size, and the blobs the host says it does not hold, inflated, in
+  pieces under 2 MiB; then the commit, with the manifest's hash. The host
+  checks each blob against its id as it completes, keeps it raw so that
+  a chunk of a large file is a slice of it, and certifies the new commit
+  beside the one it serves, in steps of a few billion instructions, and
+  then serves it. Until then it serves the commit before, whole. What a
+  copy sent, and what it cost the git canister in instructions, is in
+  `get_site_host(repo)`, with the commit the host serves and any error.
+- **Serve.** As `/site/<repo>/` does, chunks and the `200.html` fallback
+  included (section "Large files and deep links"), each answer certified,
+  plus `/.well-known/ic-git-site`: `{"repo", "commit", "git_canister"}`,
+  certified, which says what it serves and who copied it. A `_headers`
+  file at the site's root sets headers by path, in the form static hosts
+  use (`/<path>` or `/<prefix>*` on a line, `  Name: value` under it), for
+  these names only: `Cache-Control`, `Content-Security-Policy` and its
+  `-Report-Only`, `Permissions-Policy`, `Referrer-Policy`,
+  `X-Frame-Options`, `X-Content-Type-Options`, the three
+  `Cross-Origin-*` policies and `Access-Control-Allow-Origin`. They are
+  certified with the answer. A file out of that form is refused whole,
+  the commit is not served, and the error says why. `_headers` itself is
+  not served. The git canister's `/site/` ignores it: it shares an
+  origin.
+- **Upgrade.** After the git canister is upgraded, a timer upgrades each
+  site host to the module the new build carries, one at a time, and
+  copies its site again if anything changed.
+- **Delete.** Off, the host sends the cycles it holds, less 1 billion
+  for the call, to the authority, which credits them to the owner's
+  balance; then the git canister stops and deletes it. A host too short
+  of cycles to send any is deleted all the same.
+
+Only its controllers write to a site host, and the git canister is its
+only one: no person, not the operator, can change what it serves but by
+a push the site serves.
+
+Cycles are the owner's (section "Money"): turning one on charges 1.5
+trillion (`SITE_HOST_CYCLES`: the IC's creation fee, 500 billion on a
+13-node subnet, and the rest for the host), refunded if the git side
+refuses. The rent timer reads each host's balance, and one under 0.5
+trillion (`SITE_HOST_FLOOR`) gets 1 trillion (`SITE_HOST_TOP_UP`),
+charged to the owner; an owner who cannot pay is skipped, and a host
+never topped up eventually freezes and serves nothing until it is. An
+operator's call and an exempt repo pay nothing. A host's own costs are
+its storage (about 4 trillion cycles a GiB a year on a 13-node subnet)
+and the certification at each commit; queries are free.
+
+Not yet: domains on a site host (`set_site_domains` still names the git
+canister's host), and the verifier's judgement of a site host
+(docs/LARGE_SITES.md, legs 4 and 5). A copy of the git canister (docs/
+CANISTER_SPLIT.md, step 13) carries no site hosts, which stay the old
+canister's: turn them off before a move, and on again after.
 
 ## Custom domains
 

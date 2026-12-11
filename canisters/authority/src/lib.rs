@@ -766,6 +766,7 @@ fn set_pricing(p: tenancy::Pricing) -> Result<(), String> {
 async fn charge_rent_now() -> (u32, u64) {
     let rent = tenancy::charge_rent_all();
     let _ = funding::top_up_git().await;
+    funding::top_up_site_hosts().await;
     rent
 }
 
@@ -1199,6 +1200,17 @@ async fn set_site(repo: String, root: String) -> Result<(), String> {
 #[ic_cdk::update]
 async fn set_site_domains(repo: String, domains: Vec<String>) -> Result<(), String> {
     tenancy::set_site_domains(&repo, &caller(), operator(), domains).await
+}
+
+/// Turn the repo's site host on or off (docs/LARGE_SITES.md, section 1):
+/// a canister of the site alone, at an origin of its own, which the git
+/// side creates, copies the site to at each change, and alone controls.
+/// Owner or operator, on a governed repo too. On, the owner pays its
+/// creation and its first cycles; off, what it holds comes back to the
+/// owner's balance (`tenancy::set_site_host`). The answer names it, on.
+#[ic_cdk::update]
+async fn set_site_host(repo: String, on: bool) -> Result<Option<candid::Principal>, String> {
+    tenancy::set_site_host(&repo, &caller(), operator(), on).await
 }
 
 // --- Track A: EVM deployment (phases E0/E1; see ROADMAP.md) ------------------

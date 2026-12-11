@@ -175,6 +175,9 @@ export IC_GIT_DOH="http://127.0.0.1:$DOH_PORT/a,http://127.0.0.1:$DOH_PORT/b"
 export IC_GIT_LOCAL_HOSTS="localhost:$PORT"
 
 section "build"
+# The site host module first: the git canister carries it (crates/git/
+# build.rs, docs/LARGE_SITES.md, section 1).
+(cd "$ROOT" && ./tools/build-site-host.sh)
 (cd "$ROOT" && cargo build -q --target wasm32-unknown-unknown --release -p combined_canister -p authority_canister -p git_canister -p governor_canister)
 # The combined canister (umobs until the cut), and the two it splits into.
 GIT_WASM=$ROOT/target/wasm32-unknown-unknown/release/combined_canister.wasm
@@ -1031,6 +1034,78 @@ expect "  ...a deep link there is the 200.html, certified by its Host" "$DEEP" '
 expect "  ...at the root wildcard" "$DEEP" 'expr_path=:2dn3gmlodHRwX2V4cHJjPCo\+:'
 expect "the domain is given up again" "$(ic "$TEN" set_site_domains '("e2e-large", vec {})')" 'Ok'
 cp "$WORK/dns-before" "$DNS_RECORDS"
+
+section "site hosts"
+# docs/LARGE_SITES.md, section 1: a site at an origin of its own. The git
+# canister creates a canister for it, installs the site host module it
+# carries, is its only controller, and copies each commit the site serves
+# to it: the manifest whole, the blobs the host does not hold. The owner
+# pays the creation and first cycles, and gets back what it holds when it
+# is deleted.
+host_of() { ic "$TEN" get_site_host '("e2e-large")' --query; }
+# A call to the site host, read with its interface (its module carries none).
+at_sh() { local who=$1 m=$2; shift 2; call "$who" "$SH" "$m" "$@" --candid "$ROOT/canisters/site/site.did"; }
+host_field() { host_of | tr -d '_' | sed -n "s/.*$1 = \\([^;]*\\);.*/\\1/p" | head -1; }
+host_commit() { host_of | sed -n 's/.*commit = opt "\([0-9a-f]*\)".*/\1/p'; }
+# Wait for the host to serve commit $1: the copy runs on a timer.
+host_serves() { for _ in $(seq 120); do [ "$(host_commit)" = "$1" ] && return 0; sleep 1; done; return 1; }
+expect "a repo has no site host until its owner asks" "$(host_of)" '^\(null\)$'
+expect "  ...nobody else may ask" "$(ic "$V1" set_site_host '("e2e-large", true)')" 'Err'
+expect "  ...nor for a repo that serves no site" "$(ic "$TEN" set_site_host '("e2e-pulls", true)')" 'Err'
+BAL_H=$(ten_balance)
+GIT_CYC0=$(call "$OP" git cycle_balance --query 2>/dev/null | tr -dc '0-9')
+OUT=$(ic "$TEN" set_site_host '("e2e-large", true)')
+expect "the owner turns one on" "$OUT" 'Ok = opt principal "'
+SH=$(printf '%s' "$OUT" | sed -n 's/.*principal "\([^"]*\)".*/\1/p')
+expect "  ...charged its creation and first cycles" "$(ten_balance)" "^$((BAL_H - 1500000000000))\$"
+expect "  ...asked again, the same one, charged nothing" "$(ic "$TEN" set_site_host '("e2e-large", true)') $(ten_balance)" "principal \"$SH\".* $((BAL_H - 1500000000000))\$"
+INFO=$(cd "$WORK" && dfx canister info "$SH" --identity "$OP" 2>&1 || true)
+expect "  ...the git canister its only controller" "$(flat "$INFO")" "Controllers: $G Module hash"
+expect "  ...running the module the git canister carries" "$(flat "$INFO")" "Module hash: 0x$(ic "$TEN" site_host_module --query | sed -n 's/.*opt "\([0-9a-f]*\)".*/\1/p')"
+LARGE_TIP=$(git -C "$GW" rev-parse HEAD)
+host_serves "$LARGE_TIP" || true
+expect "  ...and copied the site" "$(host_of | tr -d '_' | tr '\n' ' ')" "commit = opt \"$LARGE_TIP\".*error = null.*sent_blobs = 4 "
+H1_INSTR=$(host_field instructions); H1_BYTES=$(host_field sent_bytes)
+GIT_CYC1=$(call "$OP" git cycle_balance --query 2>/dev/null | tr -dc '0-9')
+SHL="http://$SH.localhost:$PORT"
+expect "at its own origin, the verifying gateway gives the script whole, every chunk checked" "$(fetched "$SHL/main.js") $(same_as "$GW/main.js")" '^200 6000000 same$'
+expect "  ...as a script" "$(hdr content-type)" '^text/javascript; charset=utf-8$'
+expect "  ...a range of it, certified for that Range" "$(fetched -H 'Range: bytes=1900000-' "$SHL/main.js") $(hdr content-range) $(same_as "$WORK/chunk1")" '^206 1900000 bytes 1900000-3799999/6000000 same$'
+expect "  ...the index at the root" "$(fetched "$SHL/") $(same_as "$GW/index.html")" '^200 [0-9]+ same$'
+expect "  ...a deep link is the 200.html" "$(fetched "$SHL/deep/link") $(same_as "$GW/index.html")" '^200 [0-9]+ same$'
+expect "  ...with no sandbox: the page keeps its origin" "$(hdr content-security-policy)" '^$'
+expect "  ...and says where it comes from" "$(curl -s "$SHL/.well-known/ic-git-site" | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d["repo"], d["commit"], d["git_canister"])')" "^e2e-large $LARGE_TIP $G\$"
+expect "  ...and so does the raw host" "$(fetched "http://$SH.raw.localhost:$PORT/main.js") $(same_as "$GW/main.js")" '^200 6000000 same$'
+expect "its writes are the git canister's alone" "$(at_sh "$TEN" drain "(principal \"$T\")")" 'only a controller'
+expect "  ...the stage too" "$(at_sh "$TEN" stage '(record { reset = true; pages = vec {} })')" 'only a controller'
+# A push: the host is sent the manifest and the one changed blob, and the
+# site's _headers, which the site host serves (and the git canister's
+# /site/ does not: it shares an origin).
+printf '<!doctype html><title>large, again</title><div id=root></div>\n' >"$GW/index.html"
+printf '/*\n  Content-Security-Policy: default-src '"'"'self'"'"'\n  X-Frame-Options: DENY\n' >"$GW/_headers"
+git -C "$GW" add -A
+git -C "$GW" -c user.name=E2E -c user.email=e2e@local commit -qm again
+expect "a push to the site" "$(cd "$ROOT" && node tools/ic-upload.mjs "http://ic:$GT@$HOST/e2e-large.git" main --dir "$GW" 2>&1)" ' -> main'
+LARGE_TIP2=$(git -C "$GW" rev-parse HEAD)
+host_serves "$LARGE_TIP2" || true
+expect "  ...is copied to the host, only what changed" "$(host_of | tr -d '_' | tr '\n' ' ')" "commit = opt \"$LARGE_TIP2\".*error = null.*sent_blobs = 2 "
+expect "  ...which serves it" "$(fetched "$SHL/") $(same_as "$GW/index.html")" '^200 [0-9]+ same$'
+expect "  ...with the site's own headers, certified" "$(hdr content-security-policy) | $(hdr x-frame-options)" "^default-src 'self' \\| DENY\$"
+expect "  ...and not the _headers file itself" "$(fetched "$SHL/_headers") $(hdr x-ic-git-path)" '^200 [0-9]+ 200.html$'
+expect "  ...the script it already held, whole" "$(fetched "$SHL/main.js") $(same_as "$GW/main.js")" '^200 6000000 same$'
+HCYC=$(at_sh "$TEN" status --query | tr -d '_' | sed -n 's/.*cycles = \([0-9]*\).*/\1/p')
+expect "the host says its cycles" "$HCYC" '^[0-9]+$'
+HMEM=$(at_sh "$TEN" status --query | tr -d '_' | sed -n 's/.*memory = \([0-9]*\).*/\1/p')
+ic "$OP" charge_rent_now >/dev/null
+HCYC2=$(at_sh "$TEN" status --query | tr -d '_' | sed -n 's/.*cycles = \([0-9]*\).*/\1/p')
+expect "  ...above its floor, not topped up" "$([ "$HCYC2" -le "$HCYC" ] && echo kept)" '^kept$'
+BAL_OFF=$(ten_balance)
+expect "the owner turns it off" "$(ic "$TEN" set_site_host '("e2e-large", false)')" 'Ok = null'
+BACK=$(( $(ten_balance) - BAL_OFF ))
+expect "  ...its cycles back in the owner's balance" "$([ "$BACK" -gt 0 ] && [ "$BACK" -le "$HCYC2" ] && echo back)" '^back$'
+expect "  ...and it is gone" "$(host_of) $(at_sh "$TEN" status --query | tr '\n' ' ')" '^\(null\) .*(not found|IC0301|does not exist|no Wasm module|deleted)'
+expect "the site is still served by the git canister" "$(fetched "$LG/main.js") $(same_as "$GW/main.js")" '^200 6000000 same$'
+echo "site host: copy of e2e-large ${H1_BYTES} bytes in ${H1_INSTR} instructions; git canister cycles ${GIT_CYC0} -> ${GIT_CYC1}; host held ${HCYC} cycles, memory ${HMEM} bytes; ${BACK} returned"
 
 section "approval-gated deploy and announce"
 if [ -n "$NAMES_WASM" ]; then

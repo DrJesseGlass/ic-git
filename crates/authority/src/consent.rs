@@ -287,6 +287,23 @@ pub fn describe(method: &str, arg: &[u8]) -> Option<Result<String, Icrc21Error>>
                 )
             }
         }),
+        "set_site_host" => args::<(String, bool)>(arg, m).map(|(repo, on)| {
+            if on {
+                format!(
+                    "Serve the website of \"{repo}\" from a canister of its own as well, at an origin \
+                     no other site shares, which this canister's git side creates and alone controls. \
+                     Its creation and its first cycles, {} trillion, are charged to the owner's ic-git \
+                     balance, and its top-ups after.",
+                    ic_git_types::git_side::SITE_HOST_CYCLES as f64 / 1e12
+                )
+            } else {
+                format!(
+                    "Delete the canister that serves the website of \"{repo}\" at an origin of its own; \
+                     the cycles it holds go back to the owner's ic-git balance. The site is still served \
+                     at /site/{repo}/."
+                )
+            }
+        }),
         "evm_registry_publish_site" => args::<(String,)>(arg, m).map(|(repo,)| {
             format!(
                 "Publish a provenance record for the site of \"{repo}\" to the EVM registry: \
@@ -414,6 +431,8 @@ mod tests {
             ("set_site", encode_args(("ic-vote", "")).unwrap(), &["repository root"]),
             ("set_site_domains", encode_args(("ic-vote", vec!["Vote.Example.", "www.vote.example"])).unwrap(), &["https://vote.example/, https://www.vote.example/", "as well as at /site/ic-vote/", "boundary nodes", "TXT record at _ic-git.<domain> that reads \"ic-vote\"", "another site here holds moves to this one", "lookups are charged"]),
             ("set_site_domains", encode_args(("ic-vote", Vec::<String>::new())).unwrap(), &["no domain of its own", "only at /site/ic-vote/"]),
+            ("set_site_host", encode_args(("ic-vote", true)).unwrap(), &["\"ic-vote\"", "a canister of its own", "1.5 trillion", "owner's ic-git balance"]),
+            ("set_site_host", encode_args(("ic-vote", false)).unwrap(), &["\"ic-vote\""]),
             ("evm_registry_publish_site", encode_args(("ic-vote",)).unwrap(), &["provenance record", "EVM action fee", "to your gas balance"]),
         ];
         for (method, arg, expect) in cases {

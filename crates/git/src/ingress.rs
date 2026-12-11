@@ -16,6 +16,8 @@ pub const RULES: &[(&str, Rule)] = &[
     ("set_approved", AUTHORITY),
     ("set_site", AUTHORITY),
     ("set_site_domains", AUTHORITY),
+    ("set_site_host", AUTHORITY),
+    ("site_hosts", AUTHORITY),
     ("check_new_repo", AUTHORITY),
     ("create_repo", AUTHORITY),
     ("has_commit", AUTHORITY),
@@ -68,6 +70,8 @@ pub const RULES: &[(&str, Rule)] = &[
     ("list_refs", READ),
     ("list_repos", READ),
     ("get_site", READ),
+    ("get_site_host", READ),
+    ("site_host_module", READ),
     ("icrc10_supported_standards", READ),
 ];
 

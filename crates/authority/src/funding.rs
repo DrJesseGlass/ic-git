@@ -222,6 +222,42 @@ pub async fn deposit(cycles: u64) -> Result<(), String> {
     .await
 }
 
+/// What a site host says of itself (canisters/site `status`), as far as
+/// the top-up reads it.
+#[derive(CandidType, Deserialize)]
+struct HostStatus {
+    cycles: candid::Nat,
+}
+
+/// The site hosts under `SITE_HOST_FLOOR`, each topped up by
+/// `SITE_HOST_TOP_UP` from its site's owner's balance (docs/LARGE_SITES.md,
+/// section 1), after the git canister on the rent timer. A host whose
+/// owner cannot pay is left as it is: it freezes when it runs out, and
+/// serves again once topped up. An exempt repo's host is topped up from
+/// this canister's own cycles. A deposit that fails is refunded.
+pub async fn top_up_site_hosts() {
+    use ic_git_types::git_side::{SITE_HOST_FLOOR, SITE_HOST_TOP_UP};
+    let Ok(hosts) = crate::to_git::site_hosts().await else { return };
+    for h in hosts {
+        let status: Result<HostStatus, String> = ic_dev_kit_rs::intercanister::call(h.canister, "status", ()).await;
+        let Ok(status) = status else { continue };
+        if status.cycles >= candid::Nat::from(SITE_HOST_FLOOR) {
+            continue;
+        }
+        let Ok(payer) = crate::tenancy::charge_action(&h.repo, SITE_HOST_TOP_UP, "a site host's top-up") else { continue };
+        let sent: Result<(), String> = ic_dev_kit_rs::intercanister::call_with_payment(
+            Principal::management_canister(),
+            "deposit_cycles",
+            (crate::apps::CanisterIdArg { canister_id: h.canister },),
+            SITE_HOST_TOP_UP as u128,
+        )
+        .await;
+        if sent.is_err() {
+            crate::tenancy::refund_action(payer, SITE_HOST_TOP_UP);
+        }
+    }
+}
+
 /// The timer's top-up with the canister's own calls: the git canister
 /// asked over messages, this canister's liquid balance (what it may
 /// attach to a call: its balance less its freezing threshold), the

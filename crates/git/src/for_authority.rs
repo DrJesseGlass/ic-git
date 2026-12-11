@@ -15,7 +15,7 @@
 
 use crate::{mirror, store};
 use candid::Principal;
-use ic_git_types::git_side::{Attested, Cover, DeployConfigs, GitSide, PushPolicy, RecordKind, Release, Retry, Standing};
+use ic_git_types::git_side::{Attested, Cover, DeployConfigs, GitSide, PushPolicy, RecordKind, Release, Retry, SiteHostChange, SiteHostOf, Standing};
 use ic_git_types::oid::Oid;
 use ic_git_types::side::{ready, Fut, Reply};
 use ic_git_types::wire::{pieces, Staged, MAX_CHUNK};
@@ -146,6 +146,27 @@ impl GitSide for Git {
 
     fn site_domains<'a>(&'a self, repo: &'a str) -> Fut<'a, Reply<Option<Vec<String>>>> {
         ready(Ok(crate::site::get_config(repo).map(|c| c.domains)))
+    }
+
+    fn set_site_host<'a>(&'a self, repo: &'a str, on: bool, cycles: u64) -> Fut<'a, Reply<Result<SiteHostChange, String>>> {
+        Box::pin(async move {
+            if let Err(e) = crate::transfer::check_unfrozen() {
+                return Ok(Err(e));
+            }
+            if on {
+                let had = crate::site_hosts::get(repo).is_some();
+                Ok(crate::site_hosts::turn_on(repo, cycles).await.map(|id| SiteHostChange { canister: Some(id), spent: if had { 0 } else { cycles }, returned: 0 }))
+            } else {
+                // Its cycles go back where they were paid from: the
+                // authority, or, in one canister, this one.
+                let to = crate::peer::AUTHORITY.get().unwrap_or_else(ic_cdk::api::canister_self);
+                Ok(crate::site_hosts::turn_off(repo, to).await.map(|returned| SiteHostChange { canister: None, spent: 0, returned }))
+            }
+        })
+    }
+
+    fn site_hosts<'a>(&'a self) -> Fut<'a, Reply<Vec<SiteHostOf>>> {
+        ready(Ok(crate::site_hosts::list().into_iter().map(|(repo, h)| SiteHostOf { repo, canister: h.canister }).collect()))
     }
 
     fn check_new_repo<'a>(&'a self, name: &'a str) -> Fut<'a, Reply<Result<String, String>>> {

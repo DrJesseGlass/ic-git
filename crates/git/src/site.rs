@@ -1163,6 +1163,16 @@ pub(crate) struct Page {
     oid: store::Oid,
 }
 
+impl Page {
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub(crate) fn oid(&self) -> &store::Oid {
+        &self.oid
+    }
+}
+
 /// What a site answers at: the commit it serves and every URL of the
 /// bundle, from one walk of its trees.
 pub(crate) struct Bundle {
@@ -1172,6 +1182,11 @@ pub(crate) struct Bundle {
 }
 
 impl Bundle {
+    /// The commit the site serves, `None` when it serves nothing.
+    pub(crate) fn commit(&self) -> Option<store::Oid> {
+        self.commit
+    }
+
     /// What `serve` answers at a page, and the blob it answers with:
     /// `served`, without its walk from the commit down to the file, which
     /// the walk of the bundle has made already for every page at once.
