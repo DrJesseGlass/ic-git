@@ -306,19 +306,11 @@ fn expressed(mut res: HttpResponse) -> HttpResponse {
     res
 }
 
-/// Stay under the ~2 MiB ingress reply limit with headroom for headers.
-/// A larger blob is answered in chunks of this size (`CHUNK`). Public
-/// because the registry publisher refuses to attest a body larger than
-/// one answer: its verifiers read a site's entrypoint whole.
-pub const MAX_BODY: usize = 1_900_000;
-
-/// The chunk a blob past `MAX_BODY` is answered in, as the verifying
-/// gateway reads it: the first chunk with status 206 and its
-/// `Content-Range` to a request without `Range`, and each next one to a
-/// request with `Range: bytes=<n>-`, `n` where the last ended, each
-/// certified on its own (certify.rs; DFINITY's asset certification answers
-/// the same way, dfinity/response-verification ic-asset-certification).
-pub const CHUNK: usize = MAX_BODY;
+/// One answer's largest body, and the chunk a larger one is answered
+/// in (ic_git_serve, shared with the site hosts). Public because the
+/// registry publisher refuses to attest a body larger than one answer:
+/// its verifiers read a site's entrypoint whole.
+pub use ic_git_serve::{chunk_asked, CHUNK, MAX_BODY};
 
 /// The largest blob a site answers, in chunks: at most 18 of them. A
 /// chunk's answer inflates the whole blob it is cut from (the store keeps
@@ -339,28 +331,6 @@ pub(crate) fn chunks_of(len: usize) -> usize {
     }
 }
 
-/// The chunk a request asks for by its `Range` header: `bytes=<n>-`
-/// exactly, as the verifying gateway asks for each chunk after the first,
-/// with `n` a whole number of chunks past 0 (no leading zero, no end).
-/// Anything else (no header, another form, an offset inside a chunk) is
-/// the first chunk's request: what a blob answered whole ignores, and
-/// what the first chunk is certified for, with no `Range` in its hash. A
-/// chunk past a blob's last is its first too (`answer`). One parse for
-/// the routers and for the certifier's lookup (certify.rs), so what is
-/// certified for a request is what is served to it.
-pub fn chunk_asked(range: Option<&str>) -> usize {
-    let Some(n) = range.and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.strip_suffix('-')) else {
-        return 0;
-    };
-    if n.is_empty() || n.len() > 12 || !n.bytes().all(|b| b.is_ascii_digit()) || n.starts_with('0') {
-        return 0;
-    }
-    match n.parse::<usize>() {
-        Ok(n) if n % CHUNK == 0 => n / CHUNK,
-        _ => 0,
-    }
-}
-
 /// The page of a site's bundle that answers every miss, with status 200,
 /// where it has one: `200.html` at the bundle's root, of at most
 /// `MAX_BODY` bytes (the convention of static hosts that serve
@@ -371,7 +341,7 @@ pub fn chunk_asked(range: Option<&str>) -> usize {
 /// governed repo's is approved with the rest of the commit, and a
 /// verifier reads it from the commit as it reads any page, by the
 /// `X-Ic-Git-Path` the answer names. Without one, a miss is the 404.
-pub const FALLBACK_PAGE: &str = "200.html";
+pub use ic_git_serve::FALLBACK_PAGE;
 
 /// Byte offset of `needle` in `hay` at or after `from`.
 fn find_from(hay: &str, needle: &str, from: usize) -> Option<usize> {
@@ -1095,39 +1065,7 @@ pub fn unverifiable_subresource(served_path: &str, body: &[u8]) -> Option<String
     read_page(text).err()
 }
 
-fn content_type(path: &str) -> &'static str {
-    match path
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "html" | "htm" => "text/html; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "js" | "mjs" => "text/javascript; charset=utf-8",
-        "json" | "map" => "application/json",
-        "wasm" => "application/wasm",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "ico" => "image/x-icon",
-        "txt" | "md" => "text/plain; charset=utf-8",
-        "woff2" => "font/woff2",
-        "woff" => "font/woff",
-        "otf" => "font/otf",
-        "ttf" => "font/ttf",
-        "xml" => "application/xml",
-        "pdf" => "application/pdf",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mp3" => "audio/mpeg",
-        _ => "application/octet-stream",
-    }
-}
+use ic_git_serve::content_type;
 
 fn plain(status_code: u16, msg: &str) -> HttpResponse {
     crate::git_response(status_code, "text/plain", msg.as_bytes().to_vec())
@@ -1936,10 +1874,8 @@ fn too_big() -> HttpResponse {
 /// place in the whole (`Content-Range`, which is certified: the gateway
 /// places the chunk's bytes by it).
 fn chunk_answer(repo: &str, commit: &store::Oid, path: &str, body: &[u8], chunk: usize) -> HttpResponse {
-    let start = chunk * CHUNK;
-    let end = (start + CHUNK).min(body.len());
-    let mut res = crate::git_response(206, content_type(path), body[start..end].to_vec());
-    res.headers.push(("Content-Range".to_string(), format!("bytes {start}-{}/{}", end - 1, body.len())));
+    let span = ic_git_serve::chunk_span(body.len(), chunk);
+    let res = ic_git_serve::file_answer(path, body.len(), chunk, body[span].to_vec());
     provenance(res, repo, commit, path.to_string())
 }
 
@@ -1947,11 +1883,8 @@ fn chunk_answer(repo: &str, commit: &store::Oid, path: &str, body: &[u8], chunk:
 /// expression. Path is the actual location in the commit tree (site root
 /// and index.html applied), so `git show <commit>:<path>` reproduces the
 /// body, whole or chunk by chunk.
-fn provenance(mut res: HttpResponse, repo: &str, commit: &store::Oid, path: String) -> HttpResponse {
-    res.headers.push(("X-Ic-Git-Repo".to_string(), repo.to_string()));
-    res.headers.push(("X-Ic-Git-Commit".to_string(), store::oid_hex(commit)));
-    res.headers.push(("X-Ic-Git-Path".to_string(), path));
-    expressed(res)
+fn provenance(res: HttpResponse, repo: &str, commit: &store::Oid, path: String) -> HttpResponse {
+    expressed(ic_git_serve::provenance(res, repo, &store::oid_hex(commit), path))
 }
 
 #[cfg(test)]
