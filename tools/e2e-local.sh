@@ -179,17 +179,30 @@ section "build"
 # build.rs, docs/LARGE_SITES.md, section 1).
 (cd "$ROOT" && ./tools/build-site-host.sh)
 (cd "$ROOT" && cargo build -q --target wasm32-unknown-unknown --release -p combined_canister -p authority_canister -p git_canister -p governor_canister)
+REL=$ROOT/target/wasm32-unknown-unknown/release
+# A second build of the git and combined canisters: the same code,
+# carrying another site host module (the same wasm gzipped at another
+# level, so another hash), which "a site host, upgraded" upgrades to and
+# back. It is made in the same target directory, so the first build is
+# kept in $WORK.
+cp "$REL/combined_canister.wasm" "$REL/git_canister.wasm" "$WORK/"
+gzip -1 -n -c "$REL/site_canister.wasm" >"$WORK/site_host_variant.wasm.gz"
+(cd "$ROOT" && IC_GIT_SITE_HOST_WASM="$WORK/site_host_variant.wasm.gz" cargo build -q --target wasm32-unknown-unknown --release -p combined_canister -p git_canister)
+cp "$REL/combined_canister.wasm" "$WORK/combined_canister_variant.wasm"
+cp "$REL/git_canister.wasm" "$WORK/git_canister_variant.wasm"
+GIT_VARIANT=$WORK/combined_canister_variant.wasm
+GITC_VARIANT=$WORK/git_canister_variant.wasm
 # The combined canister (umobs until the cut), and the two it splits into.
-GIT_WASM=$ROOT/target/wasm32-unknown-unknown/release/combined_canister.wasm
+GIT_WASM=$WORK/combined_canister.wasm
 DID=$ROOT/canisters/combined/combined.did
-AUTH_WASM=$ROOT/target/wasm32-unknown-unknown/release/authority_canister.wasm
+AUTH_WASM=$REL/authority_canister.wasm
 AUTH_DID=$ROOT/canisters/authority/authority.did
-GITC_WASM=$ROOT/target/wasm32-unknown-unknown/release/git_canister.wasm
+GITC_WASM=$WORK/git_canister.wasm
 GITC_DID=$ROOT/canisters/git/git.did
 # What only the git canister answers: the rest a call for either reaches
 # on the authority (create_repo, the allowlist, the ICRC methods).
 GIT_METHODS=" $(comm -23 <(did_methods "$GITC_DID") <(did_methods "$AUTH_DID") | tr '\n' ' ')"
-GOV_WASM=$ROOT/target/wasm32-unknown-unknown/release/governor_canister.wasm
+GOV_WASM=$REL/governor_canister.wasm
 NAMES_WASM=
 if [ -d "$NAMES_REPO/canisters/names" ]; then
   (cd "$NAMES_REPO" && cargo build -q --target wasm32-unknown-unknown --release -p name_canister)
@@ -1067,6 +1080,7 @@ expect "  ...the git canister its only controller" "$(flat "$INFO")" "Controller
 expect "  ...running the module the git canister carries" "$(flat "$INFO")" "Module hash: 0x$(ic "$TEN" site_host_module --query | sed -n 's/.*opt "\([0-9a-f]*\)".*/\1/p')"
 LARGE_TIP=$(git -C "$GW" rev-parse HEAD)
 host_serves "$LARGE_TIP" || true
+SH_INSTALLED=$(at_sh "$TEN" status --query | sed -E 's/([0-9])_/\1/g' | sed -n 's/^ *installed = \([0-9]*\) : nat64;$/\1/p')
 # Three blobs: 200.html is index.html, and git keeps it once.
 expect "  ...and copied the site" "$(host_field commit) $(host_field error) $(host_field sent_blobs)" "^$LARGE_TIP null 3\$"
 H1_INSTR=$(host_field instructions); H1_BYTES=$(host_field sent_bytes)
@@ -1103,13 +1117,9 @@ HMEM=$(at_sh "$TEN" status --query | tr -d '_' | sed -n 's/.*memory = \([0-9]*\)
 ic "$OP" charge_rent_now >/dev/null
 HCYC2=$(at_sh "$TEN" status --query | tr -d '_' | sed -n 's/.*cycles = \([0-9]*\).*/\1/p')
 expect "  ...above its floor, not topped up" "$([ "$HCYC2" -le "$HCYC" ] && echo kept)" '^kept$'
-BAL_OFF=$(ten_balance)
-expect "the owner turns it off" "$(ic "$TEN" set_site_host '("e2e-large", false)')" 'Ok = null'
-BACK=$(( $(ten_balance) - BAL_OFF ))
-expect "  ...its cycles back in the owner's balance" "$([ "$BACK" -gt 0 ] && [ "$BACK" -le "$HCYC2" ] && echo back)" '^back$'
-expect "  ...and it is gone" "$(host_of) $(at_sh "$TEN" status --query | tr '\n' ' ')" '^\(null\) .*(not found|IC0301|does not exist|no Wasm module|deleted)'
-expect "the site is still served by the git canister" "$(fetched "$LG/main.js") $(same_as "$GW/main.js")" '^200 6000000 same$'
-echo "site host: copy of e2e-large ${H1_BYTES} bytes in ${H1_INSTR} instructions; git canister cycles ${GIT_CYC0} -> ${GIT_CYC1}; host held ${HCYC} cycles, memory ${HMEM} bytes; ${BACK} returned"
+echo "site host: copy of e2e-large ${H1_BYTES} bytes in ${H1_INSTR} instructions; git canister cycles ${GIT_CYC0} -> ${GIT_CYC1}; host held ${HCYC} cycles, memory ${HMEM} bytes"
+# The host stays on: "a site host, upgraded" below upgrades it, and then
+# turns it off.
 
 section "approval-gated deploy and announce"
 if [ -n "$NAMES_WASM" ]; then
@@ -1621,6 +1631,53 @@ expect "balance kept" "$(ic "$TEN" get_account "(principal \"$T\")")" 'deposited
 expect "push-cert still offered (the seed survived)" "$(curl -s "http://ic:$BOUND@$HOST/e2e-app.git/info/refs?service=git-receive-pack" | tr '\0' ' ')" 'push-cert='
 commit site/e.txt e after-upgrade
 expect "signed push after upgrade" "$(signed "$URL")" 'main -> main'
+
+section "a site host, upgraded"
+# docs/LARGE_SITES.md, section 1: after its own upgrade the git canister
+# upgrades each site host to the module it carries, on a timer. The
+# upgrade above carried the same module, so e2e-large's host was left as
+# it was; here the git canister is upgraded to the build carrying
+# another, and back.
+host_installed() { at_sh "$TEN" status --query | sed -E 's/([0-9])_/\1/g' | sed -n 's/^ *installed = \([0-9]*\) : nat64;$/\1/p'; }
+# Wait for the host to be installed again after $1 (ns).
+host_reinstalled() { for _ in $(seq 120); do [ "$(host_installed)" -gt "$1" ] 2>/dev/null && return 0; sleep 1; done; return 1; }
+carried() { ic "$TEN" site_host_module --query | sed -n 's/.*opt "\([0-9a-f]*\)".*/\1/p'; }
+git_upgrade() {
+  if [ "$SPLIT" = 1 ]; then
+    GOVN=gitgov
+    local u; u=$(gov "$OP" propose "$(upgrade_to "$(sha "$1")")" | id_of)
+    stage "$OP" "$u" "$1" >/dev/null
+    flat "$(gov "$OP" vote "($u : nat64, variant { Approve }, null)")"
+    GOVN=governor
+  else
+    (cd "$WORK" && dfx canister install git --mode upgrade --yes --identity "$OP" --wasm "$1" 2>&1) && echo upgraded || true
+  fi
+}
+if [ "$SPLIT" = 1 ]; then OTHER=$GITC_VARIANT SAME=$GITC_WASM; else OTHER=$GIT_VARIANT SAME=$GIT_WASM; fi
+I0=$(host_installed)
+MOD0=$(carried)
+expect "the site host is as it was installed, the same module carried" "$I0 $(host_field module)" "^$SH_INSTALLED $MOD0\$"
+expect "the git canister upgraded to a build carrying another site host module" "$(git_upgrade "$OTHER")" 'upgraded'
+refuse "  ...which it says" "$(carried)" "^($MOD0)?\$"
+expect "  ...upgrades the site host to it" "$(host_reinstalled "$I0" && echo upgraded)" '^upgraded$'
+expect "  ...as the IC reports" "$(flat "$(cd "$WORK" && dfx canister info "$SH" --identity "$OP" 2>&1 || true)")" "Module hash: 0x$(carried)"
+expect "  ...and records" "$(host_field module) $(host_field error)" "^$(carried) null\$"
+expect "  ...which serves the site still, every chunk certified" "$(fetched "$SHL/main.js") $(same_as "$GW/main.js")" '^200 6000000 same$'
+expect "  ...with its headers" "$(fetched "$SHL/") $(hdr x-frame-options)" '^200 [0-9]+ DENY$'
+I1=$(host_installed)
+expect "and back" "$(git_upgrade "$SAME")" 'upgraded'
+expect "  ...the site host with it" "$(host_reinstalled "$I1" && echo upgraded) $(carried) $(host_field module)" "^upgraded $MOD0 $MOD0\$"
+expect "  ...serving" "$(fetched "$SHL/main.js") $(same_as "$GW/main.js")" '^200 6000000 same$'
+
+section "a site host, turned off"
+HCYC3=$(at_sh "$TEN" status --query | tr -d '_' | sed -n 's/.*cycles = \([0-9]*\).*/\1/p')
+BAL_OFF=$(ten_balance)
+expect "the owner turns it off" "$(ic "$TEN" set_site_host '("e2e-large", false)')" 'Ok = null'
+BACK=$(( $(ten_balance) - BAL_OFF ))
+expect "  ...its cycles back in the owner's balance" "$([ "$BACK" -gt 0 ] && [ "$BACK" -le "$HCYC3" ] && echo back)" '^back$'
+expect "  ...and it is gone" "$(host_of) $(at_sh "$TEN" status --query | tr '\n' ' ')" '^\(null\) .*(not found|IC0301|does not exist|no Wasm module|deleted)'
+expect "the site is still served by the git canister" "$(fetched "$LG/main.js") $(same_as "$GW/main.js")" '^200 6000000 same$'
+echo "site host: held ${HCYC3} cycles when turned off; ${BACK} returned"
 
 if [ "$SPLIT" = 1 ]; then
   section "an upgrade while a mirror write is pending"
