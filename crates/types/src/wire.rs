@@ -174,6 +174,8 @@ messages! {
     Notify = "notify" -> () { seq: u64, event: Event }
     /// `AuthoritySide::publish_git_record`.
     PublishGitRecord = "publish_git_record" -> Result<Published, String> { commit: String, module_sha256: String }
+    /// `AuthoritySide::publish_site_host_record` (2026-12).
+    PublishSiteHostRecord = "publish_site_host_record" -> Result<Published, String> { commit: String, module_sha256: String }
 }
 
 #[cfg(test)]

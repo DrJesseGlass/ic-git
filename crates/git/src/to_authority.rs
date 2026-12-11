@@ -84,3 +84,9 @@ pub async fn notify(seq: u64, event: Event) -> Reply<()> {
 pub async fn publish_git_record(commit_hex: &str, module_sha256_hex: &str) -> Reply<Result<Published, String>> {
     via!(publish_git_record(commit_hex, module_sha256_hex))
 }
+
+/// Ask the authority to publish the record of the site host module this
+/// canister carries (`ic-git#site-host`), after its own.
+pub async fn publish_site_host_record(commit_hex: &str, module_sha256_hex: &str) -> Reply<Result<Published, String>> {
+    via!(publish_site_host_record(commit_hex, module_sha256_hex))
+}

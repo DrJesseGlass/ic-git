@@ -16,6 +16,12 @@
       "package": "git_canister",
       "candid": "canisters/git/git.did"
     },
+    "site_host": {
+      "type": "custom",
+      "build": "tools/build-site-host.sh",
+      "wasm": "target/site-host/site_host.wasm.gz",
+      "candid": "canisters/site/site.did"
+    },
     "governor": {
       "type": "custom",
       "build": "cargo build --target wasm32-unknown-unknown --release -p governor_canister",

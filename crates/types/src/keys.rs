@@ -34,6 +34,16 @@ pub const CANISTER_KEY: &str = "ic-git#canister";
 /// that names it. Beside `CANISTER_KEY`, which stays the authority's own.
 pub const GIT_CANISTER_KEY: &str = "ic-git#git";
 
+/// Key of the site host module's record (docs/LARGE_SITES.md, section 1):
+/// the ic-git commit the git canister was built from and the sha256 of the
+/// site host module it carries and installs in every site host, which is
+/// the module hash the IC reports for each. Written with `ic-git#git`
+/// after each upgrade of the git canister: the git canister asks for it,
+/// with the hash its own code computes of the module it holds, and that
+/// code is the one `ic-git#git` names. A verifier checks a site host's
+/// module hash against it.
+pub const SITE_HOST_KEY: &str = "ic-git#site-host";
+
 /// A registry record: the key, the commit it attests, and the artifact hash
 /// bound to it -- what the authority publishes
 /// (`evm::registry_publish_record`), however it was resolved.

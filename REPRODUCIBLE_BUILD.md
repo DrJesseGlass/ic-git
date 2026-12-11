@@ -161,6 +161,40 @@ name the combined module umobs runs; from the cut its entries name
 `authority_canister`, and the git canister gets a section of its own when
 it is created.
 
+## The site host module
+
+Since 2026-12 the git canister carries a third module, the site host's
+(`canisters/site`, docs/LARGE_SITES.md, section 1), which it installs in
+every site host it makes. The container builds it first, with
+`tools/build-site-host.sh` (cargo for wasm32, then `gzip -9 -n`), and the
+git canister's build embeds those bytes (`crates/git/build.rs`), so the
+git and combined modules' hashes cover them: one source commit, one site
+host module. A wasm32 release build without it fails rather than carry
+none (`IC_GIT_SITE_HOST_WASM=none` builds one that carries none, on
+purpose). It is printed as `site_host.wasm` and `site_host.wasm.gz`
+beside the others, exported as
+`target/reproducible/site_host-<short-commit>.wasm.gz`, and kept by the
+CI rebuilder. Its `.gz` hash is the module hash the IC reports for every
+site host, since the git canister installs the gzipped bytes as they
+are; `site_host_module` on the git canister says it too.
+
+The `ic-git#site-host` record names it: after each upgrade the git
+canister's governor asks it to publish `ic-git#git`, and it then asks the
+authority to publish `ic-git#site-host` with the same commit and the
+hash its code computes of the module it carries. The authority checks
+the first against the git canister's module hash (`canister_info`); the
+second it takes from the git canister, whose code is the one
+`ic-git#git` names and computes it. Both are paid by the authority, kept
+and tried again, and each held to `GIT_SENDS_PER_MODULE` sends for the
+module the git canister runs (crates/authority/src/own_records.rs), so a
+git canister that stated a new hash at each ask could not spend the
+float. The second follows the first: it goes out once `ic-git#git` has
+for the module the git canister runs, waiting while that one is kept to
+be tried again, and it is bound to the module that asked, dropped if a
+later try finds another installed. A verifier rebuilds the commit and
+compares the `site_host.wasm.gz` hash to the record and to each site
+host's module hash.
+
 ## The record: `verified.json`
 
 A MATCH that only scrolled past in one terminal is not evidence anyone else

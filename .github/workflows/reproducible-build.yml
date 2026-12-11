@@ -88,12 +88,13 @@ jobs:
           # step 12d have no authority or git canister module either.
           for f in governor.wasm governor.wasm.gz governor.wasm.sha256 \
                    authority_canister.wasm authority_canister.wasm.gz authority_canister.wasm.sha256 \
-                   git_canister.wasm git_canister.wasm.gz git_canister.wasm.sha256; do
+                   git_canister.wasm git_canister.wasm.gz git_canister.wasm.sha256 \
+                   site_host.wasm site_host.wasm.gz site_host.wasm.sha256; do
             docker cp "$id:/build/$f" "$RUNNER_TEMP/$f" 2>/dev/null || true
           done
           docker rm "$id" >/dev/null
           (cd "$RUNNER_TEMP" && sha256sum -c $name.wasm.sha256)
-          for s in governor authority_canister git_canister; do
+          for s in governor authority_canister git_canister site_host; do
             if [ -f "$RUNNER_TEMP/$s.wasm.sha256" ]; then (cd "$RUNNER_TEMP" && sha256sum -c $s.wasm.sha256); fi
           done
 
@@ -104,7 +105,7 @@ jobs:
             echo '## Reproducible build'
             echo
             echo '```'
-            grep -E '^(source commit|built module sha256|raw wasm sha256|artifact|base image digest|governor|authority|git (raw sha256|sha256|artifact)|on-chain module hash|MATCH|MISMATCH)' "$RUNNER_TEMP/build.log" || tail -20 "$RUNNER_TEMP/build.log"
+            grep -E '^(source commit|built module sha256|raw wasm sha256|artifact|base image digest|governor|authority|git (raw sha256|sha256|artifact)|site host|on-chain module hash|MATCH|MISMATCH)' "$RUNNER_TEMP/build.log" || tail -20 "$RUNNER_TEMP/build.log"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -118,6 +119,9 @@ jobs:
             ${{ runner.temp }}/governor.wasm
             ${{ runner.temp }}/governor.wasm.gz
             ${{ runner.temp }}/governor.wasm.sha256
+            ${{ runner.temp }}/site_host.wasm
+            ${{ runner.temp }}/site_host.wasm.gz
+            ${{ runner.temp }}/site_host.wasm.sha256
             ${{ runner.temp }}/build.log
           if-no-files-found: error
           retention-days: 90

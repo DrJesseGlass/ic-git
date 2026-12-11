@@ -1,8 +1,9 @@
 # Large sites: serving a whole web app from ic-git
 
-Status: design, 2026-12-10. Built: leg 1, uploads (#266), and leg 2,
+Status: design, 2026-12-10. Built: leg 1, uploads (#266), leg 2,
 serving (2026-12-11: range chunks and the fallback page, sections 2
-and 4); the rest is design. The benchmark is
+and 4), and leg 3, site hosts (2026-12-11, section 1, "The site host");
+the rest is design. The benchmark is
 Curve's frontend (github.com/curvefi/curve-frontend, MIT, upstream
 commit d01f521e6b), built and tried locally only. Its bundle carries a
 clone detector that reports every copy served anywhere but
@@ -131,6 +132,33 @@ and for pages that use relative paths.
 - **Headers.** No sandbox: the origin is the site's own. The site's
   headers (a CSP among them) come from a file in the repo, as certified
   headers.
+
+Built 2026-12-11 (leg 3; docs/TENANCY.md, "Site hosts"), as above
+except:
+
+- The manifest is the commit's pages as the git canister walks them:
+  each URL, tree path, git blob id and size, hashed in order
+  (`ic_git_serve::host::manifest_hash`). Blobs are named by their git id
+  and checked against it by the site host once whole, so the git side
+  hashes nothing; the host keeps each chunk's sha256 as it takes it, so
+  certifying reads no body.
+- The host does not switch at `commit`: it certifies the next commit
+  beside the one it serves, in steps of 20 billion instructions (100
+  billion in an upgrade), and switches when that is done. Until then
+  the commit before is served whole, never a mix.
+- Top-ups are the authority's: its rent timer reads each host's
+  balance and sends cycles, charged to the owner, to one under the
+  floor. The git canister spends nothing of its own on a host; the
+  creation's cycles come with the authority's call.
+- The site's headers come from a `_headers` file at its root, in the
+  form static hosts use, for an allow-list of names
+  (`ic_git_serve::headers::SETTABLE`).
+- Who may turn one on: the owner or an operator, on governed repos too,
+  as `set_site_domains`: it chooses where the site is served, not what.
+- The record is `ic-git#site-host`, asked by the git canister after its
+  own `ic-git#git`, with the hash its code computes of the module it
+  carries, and sent once `ic-git#git` has gone out for the module the
+  git canister runs (REPRODUCIBLE_BUILD.md, "The site host module").
 
 Considered and set aside:
 
@@ -453,9 +481,10 @@ The work, each leg one pull request, each usable alone:
    the bundle, section 4) and range chunks in the serving code (the git
    canister's `/site/` capped at 32 MiB a file), e2e through the local
    gateway.
-3. **Site hosts.** `canisters/site` on shared serving code; create,
-   copy, commit, upgrade and delete from the git canister; cycles from the
-   owner; the `ic-git#site-host` record from the release.
+3. **Site hosts.** Built 2026-12-11: `canisters/site` on shared serving
+   code (`crates/serve`); create, copy, commit, upgrade and delete from
+   the git canister; cycles from the owner; the `ic-git#site-host`
+   record from the release.
 4. **The verifier.** `judge` for site hosts, `/.well-known/ic-git-site`,
    the loader and both extensions; a core minor release and an extension
    release.
@@ -511,6 +540,50 @@ All 2026-12-10, on this machine.
   likewise with curl; a deep path answered `200.html`. The app then
   stopped at its first `localStorage` read, which the sandbox of the
   canister host refuses: it needs an origin of its own (leg 3).
+- Leg 3, 2026-12-11, a local replica (dfx 0.31, the combined canister
+  of the site-hosts branch, whose creation fee there is the 13-node
+  subnet's 500 billion). Each build committed whole in one commit,
+  uploaded with `tools/ic-upload.mjs`, served with `set_site`, then
+  given a site host with `set_site_host`:
+  - Curve's upstream build at d01f521e6b with no overlay (rebuilt, byte
+    for byte the earlier upstream build): 762 files, 57.8 MB with its
+    source maps, one chunk 2.41 MB; a `200.html` copied from
+    `index.html` beside them. Uploaded in 45 s. Of the 1.5 trillion
+    charged, the creation and install took 504 billion (the host held
+    995.6 billion after). The copy, 762 blobs and 57.8 MB, was served 62
+    s after `set_site_host`: 10.6 billion instructions and about 73
+    billion cycles at the git canister, 21.8 billion at the host (its
+    puts and the certification of 764 URLs, in steps). Memory 93.7 MB:
+    about 350 billion cycles a year.
+  - Gitcoin's grant-explorer build at cfa37381 (`mirror-build.sh`), with
+    its source maps: 300 files, 63.2 MB, the largest the 22.2 MB map of
+    the 9.96 MB `main.js`. Uploaded in 98 s; creation and install 502
+    billion; the copy, 295 blobs, served 72 s after: 12.6 billion
+    instructions and about 78 billion cycles at the git canister, 19.7
+    billion at the host. Memory 105 MB: about 392 billion cycles a year.
+  - Each loaded at `<host>.localhost`, through the local verifying
+    gateway, in Chrome for Testing, with canarytokens.com, sentry.io,
+    the telemetry hosts (Datadog, PostHog, Intercom, Google Tag Manager
+    and Analytics, New Relic) and WalletConnect's resolved to nowhere.
+    Curve: `/` went to `/dex/ethereum/swap` ("Swap - Curve") with live
+    figures from Curve's own APIs (prices.curve.finance,
+    api2.curve.finance, an Ethereum RPC). All 185 requests to the host
+    answered 200, the 2.41 MB chunk whole, `localStorage` worked, and no
+    exception was thrown. A deep link, `/dex/ethereum/pools`, loaded the
+    pool list from `200.html`. The clone banner shows, and its beacon
+    request to canarytokens.com found no host. The swap form's quote
+    fails: `/api/router` is a server route (section 5), answered with
+    `200.html`. No wallet was tried. Gitcoin: "Gitcoin | Explorer"
+    rendered its home page; all 16 requests to the host answered 200,
+    `main.js` and the 8.8 MB wasm module whole, and `localStorage`
+    worked, where leg 2 stopped. Rounds and projects stay empty: its
+    indexer (beta.indexer.gitcoin.co) no longer resolves. The 2.41 MB
+    chunk, `main.js` and the 22.2 MB map, fetched through the gateway
+    with curl, are the builds' bytes.
+  - The e2e's site, a 6 MB script and two small pages: the copy took
+    1.42 billion instructions at the git canister and about 8 billion
+    cycles besides the 1.5 trillion it attached; a push that changed two
+    small files sent those two blobs alone (3.3 million instructions).
 - The router's origin rule: a GET of
   `https://www.curve.finance/api/router/v1/tokens?chainId=1` with an
   `Origin` header of another site, and one without, both answered 403

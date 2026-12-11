@@ -523,6 +523,9 @@ service : {
   // its own record, ic-git#git, which its governor asks it to publish and
   // it asks of this side; published only if the IC holds that module for it
   publish_git_record : (PublishGitRecord) -> (ResultPublished);
+  // the record of the site host module it carries, ic-git#site-host,
+  // which it asks for after its own
+  publish_site_host_record : (PublishGitRecord) -> (ResultPublished);
   // its cycles: the rent timer funds it from what tenants paid for
   // git-side work, above the floor in Pricing; operators may send more
   get_git_funding : () -> (Funding) query;

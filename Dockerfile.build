@@ -67,6 +67,11 @@ COPY . .
 RUN cargo fetch --locked --target wasm32-unknown-unknown \
     && sha256sum Cargo.lock > /tmp/Cargo.lock.sha256 \
     && . ./tools/build-env.sh \
+    && ./tools/build-site-host.sh \
+    && sha256sum -c /tmp/Cargo.lock.sha256 \
+    && cp target/wasm32-unknown-unknown/release/site_canister.wasm site_host.wasm \
+    && cp target/site-host/site_host.wasm.gz site_host.wasm.gz \
+    && sha256sum site_host.wasm site_host.wasm.gz | tee site_host.wasm.sha256 \
     && dfx build --network ic git \
     && sha256sum -c /tmp/Cargo.lock.sha256 \
     && cp .dfx/ic/canisters/git/git.wasm combined_canister.wasm \
@@ -119,4 +124,4 @@ RUN cargo fetch --locked --target wasm32-unknown-unknown \
 ARG SOURCE_COMMIT=unknown
 LABEL org.opencontainers.image.revision=${SOURCE_COMMIT}
 
-CMD ["cat", "/build/combined_canister.wasm.sha256", "/build/authority_canister.wasm.sha256", "/build/git_canister.wasm.sha256", "/build/governor.wasm.sha256"]
+CMD ["cat", "/build/combined_canister.wasm.sha256", "/build/authority_canister.wasm.sha256", "/build/git_canister.wasm.sha256", "/build/governor.wasm.sha256", "/build/site_host.wasm.sha256"]

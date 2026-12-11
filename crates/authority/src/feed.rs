@@ -326,7 +326,7 @@ pub fn evm_deployed(repo: &str, commit: &str, ok: bool, message: &str) {
 /// (`ic-git#canister`, and the git canister's `ic-git#git`). Broadcast,
 /// not mined: the record exists once the chain includes the transaction.
 pub fn published(key: &str, commit: &str, tx_hash: &str) {
-    let feed = if key == crate::provenance::CANISTER_KEY || key == crate::provenance::GIT_CANISTER_KEY {
+    let feed = if key == crate::provenance::CANISTER_KEY || key == crate::provenance::GIT_CANISTER_KEY || key == ic_git_types::keys::SITE_HOST_KEY {
         Feed::Canister
     } else {
         Feed::Repo(key.split('#').next().unwrap_or(key).to_string())

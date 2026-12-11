@@ -103,4 +103,13 @@ pub trait AuthoritySide {
     /// module hash the IC holds for the git canister and refuses a record
     /// that names another; its `Err` says why nothing was published.
     fn publish_git_record<'a>(&'a self, commit_hex: &'a str, module_sha256_hex: &'a str) -> Fut<'a, Reply<Result<Published, String>>>;
+
+    /// Publish the record of the site host module the git canister carries
+    /// (`keys::SITE_HOST_KEY`), right after its own, with the same commit
+    /// and the sha256 its code computes of that module. An authority from
+    /// before 2026-12 has no such method.
+    fn publish_site_host_record<'a>(&'a self, commit_hex: &'a str, module_sha256_hex: &'a str) -> Fut<'a, Reply<Result<Published, String>>> {
+        let _ = (commit_hex, module_sha256_hex);
+        Box::pin(std::future::ready(Ok(Err("this authority publishes no site host record".into()))))
+    }
 }
