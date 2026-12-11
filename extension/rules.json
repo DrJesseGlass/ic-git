@@ -458,5 +458,73 @@
         "sub_frame"
       ]
     }
+  },
+  {
+    "id": 18,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "responseHeaders": [
+        {
+          "header": "Content-Security-Policy",
+          "operation": "set",
+          "value": "script-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'"
+        },
+        {
+          "header": "Refresh",
+          "operation": "remove"
+        },
+        {
+          "header": "Link",
+          "operation": "remove"
+        },
+        {
+          "header": "Speculation-Rules",
+          "operation": "remove"
+        },
+        {
+          "header": "Set-Cookie",
+          "operation": "remove"
+        },
+        {
+          "header": "Clear-Site-Data",
+          "operation": "remove"
+        },
+        {
+          "header": "NEL",
+          "operation": "remove"
+        },
+        {
+          "header": "Report-To",
+          "operation": "remove"
+        },
+        {
+          "header": "Reporting-Endpoints",
+          "operation": "remove"
+        },
+        {
+          "header": "Content-Disposition",
+          "operation": "remove"
+        }
+      ]
+    },
+    "condition": {
+      "requestDomains": [
+        "icp0.io"
+      ],
+      "excludedRequestDomains": [
+        "umobs-yiaaa-aaaab-agyrq-cai.raw.icp0.io",
+        "34koz-jyaaa-aaaab-ahejq-cai.raw.icp0.io"
+      ],
+      "resourceTypes": [
+        "main_frame",
+        "sub_frame"
+      ],
+      "responseHeaders": [
+        {
+          "header": "x-ic-git-repo"
+        }
+      ]
+    }
   }
 ]

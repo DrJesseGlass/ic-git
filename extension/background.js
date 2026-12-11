@@ -54,9 +54,29 @@
 // (one registered before this package covered the domain, which would
 // answer the page's requests itself), "open anyway", and the headers the
 // static rules strip (rules.json).
-importScripts('bls12-381.js', 'verifier.js');
+//
+// A site may also have a site host (site-hosts.js): a canister of its own,
+// at https://<id>.icp0.io, an origin of its own. Site hosts are learned,
+// not pinned; one known is covered as a pinned domain is, but its page is
+// checked where it is: verify with `siteHost`, which reads the repo from
+// the host's certified answer, the page from the host, and the objects
+// from the git canister. What the tab shows is still the bytes checked.
+// Its rules are dynamic (SiteHosts.rules), its content scripts registered
+// (SiteHosts.cover), and rules.json's rule 18 runs no script on a page
+// that says it is an ic-git site at a host not yet known, until the
+// listener below has read its canister.
+importScripts('bls12-381.js', 'verifier.js', 'site-hosts.js');
+SiteHosts.setup({
+  headers: true,
+  scripts: [{ id: 'site-hosts-main', js: ['main.js'], world: 'MAIN' }, { id: 'site-hosts', js: ['content.js'] }],
+  clear: o => chrome.browsingData.remove({ origins: [o] }, { serviceWorkers: true, cacheStorage: true, cookies: true }),
+});
 
 const HOSTS = [Verifier.DEFAULTS.canister, Verifier.DEFAULTS.git];
+// A site's host is one of HOSTS, or a site host's id.
+const isSiteHost = host => !HOSTS.includes(host);
+// A page at an origin of its own: a pinned domain's, or a site host's.
+const own = at => Boolean(at && (at.domain || at.siteHost));
 const originOf = host => 'https://' + host + '.raw.icp0.io';
 // The pinned domains, each the site of one repo on the git canister.
 const DOMAINS = Object.entries(Verifier.DEFAULTS.domains).map(([domain, repo]) => ({ domain, repo, host: Verifier.DEFAULTS.git }));
@@ -112,7 +132,8 @@ const save = async sites => chrome.storage.session.set({ sites });
 // paths under /site/, and at a domain, are covered by no record and keep
 // the static policy.
 const escape = s => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
-const siteUrl = (host, repo) => originOf(host) + '/site/' + encodeURIComponent(repo) + '/';
+// A site's entrypoint: under /site/ on a host, or a site host's root.
+const siteUrl = (host, repo) => isSiteHost(host) ? SiteHosts.origin(host) + '/' : originOf(host) + '/site/' + encodeURIComponent(repo) + '/';
 // A user name in the URL is no part of the origin, so it is allowed, as
 // siteOf allows it. Without `domains`, the site's host only.
 const entryRegexOf = urls => '^https://([^/?#@]*@)?(' + urls
@@ -129,8 +150,11 @@ const keyOf = (host, repo) => host + '/' + repo;
 // Which site a URL is the entrypoint of -- { host, repo, domain } -- or
 // null. A pinned domain's root is its site's entrypoint, the same site as
 // on the git canister's host, with the same checked state; `domain` says
-// the page is at the domain.
+// the page is at the domain. A known site host's root is its site's, a
+// site of its own (`siteHost`; its host is the site host's id). Reads the
+// known site hosts: after SiteHosts.ready.
 function siteOf(href) {
+  if (SiteHosts.covers(href)) return SiteHosts.at(href);
   try {
     const u = new URL(href);
     const d = DOMAINS.find(d => u.origin === 'https://' + d.domain);
@@ -150,10 +174,11 @@ function ruleIdFor(sites, key) {
 }
 
 // The pinned policy: on the host with the canister's sandbox, which it
-// replaces; at the site's pinned domains, an origin of its own, as it is.
+// replaces; at the site's pinned domains and at a site host, origins of
+// their own, as it is.
 async function pin(ruleId, host, repo, policy) {
   const set = value => ({ type: 'modifyHeaders', responseHeaders: [{ header: 'Content-Security-Policy', operation: 'set', value }] });
-  const addRules = [{ id: ruleId, priority: PINNED_PRIORITY, action: set(sandboxed(policy)), condition: entryCondition(host, repo, false) }];
+  const addRules = [{ id: ruleId, priority: PINNED_PRIORITY, action: set(isSiteHost(host) ? policy : sandboxed(policy)), condition: entryCondition(host, repo, false) }];
   if (domainsOf(host, repo).length) {
     addRules.push({ id: DOMAIN_RULE_BASE + ruleId, priority: PINNED_PRIORITY, action: set(policy), condition: domainCondition(host, repo) });
   }
@@ -246,13 +271,15 @@ function verifySite(host, repo) {
   const key = keyOf(host, repo);
   if (inFlight.has(key)) return inFlight.get(key);
   const run = (async () => {
-    const opts = { repo, host, provider: twoRpcs, providerOnly: true, providerName: 'two RPCs' };
+    // At a site host, the repo it serves is its own certified word, and
+    // must be the one it was learned with.
+    const opts = { repo, provider: twoRpcs, providerOnly: true, providerName: 'two RPCs', ...(isSiteHost(host) ? { siteHost: host } : { host }) };
     const r = await Verifier.verify(opts);
     // The backends only matter for a page that will run: a page that failed
     // runs nothing, and its stop page should say why it failed, not what
     // its backend is.
     if (r.verified) {
-      const be = await Verifier.checkBackends(repo, opts).catch(e => ({ ok: false, warning: '', backends: [], allowed: [],
+      const be = await Verifier.checkBackends(repo, { ...opts, host: r.host }).catch(e => ({ ok: false, warning: '', backends: [], allowed: [],
         check: { id: 'G', ok: false, label: 'the canisters the page may call are approved or system canisters', detail: e.message || String(e) } }));
       r.checks.push(be.check);
       r.verified = be.ok;
@@ -330,6 +357,8 @@ function badge(tabId, state, site) {
     unpinnable: ['!', '#b3261e', 'verified, but its scripts cannot be pinned -- they are blocked'],
     allowed: ['!', '#b35c00', 'NOT verified -- running anyway, as you chose'],
     uncovered: ['', '#6b6b6b', 'this page is covered by no record; its scripts are blocked'],
+    learning: ['...', '#6b6b6b', 'this page says it is an ic-git site: checking whether its canister is a site host; its scripts are blocked until then'],
+    claims: ['!', '#b35c00', 'this page says it is an ic-git site, but its canister could not be confirmed as a site host of the git canister: its scripts are blocked'],
     moved: ['!', '#b35c00', 'the checked page moved the tab to an address it was not checked for: what the tab shows there is not verified'],
     none: ['', '#6b6b6b', 'no verdict on this page'],
   }[state];
@@ -376,13 +405,14 @@ const forget = tabId => { given.delete(tabId); shown.drop(tabId); };
 // for. A worker started again knows the tab's OK from `shown`; if a load
 // has given the tab its answer meanwhile, that answer stands.
 const ORIGINS = SITE_DOMAINS.map(d => 'https://' + d);
-const ours = href => { try { return ORIGINS.includes(new URL(href).origin); } catch (_) { return false; } };
+// An origin of ours: a host's, a pinned domain's, or a known site host's.
+const ours = href => { try { return ORIGINS.includes(new URL(href).origin) || SiteHosts.covers(href); } catch (_) { return false; } };
 // The tab's "open anyway" exceptions but the one for the page at `href`:
 // its rules and its stored entries go.
 const disallow = (tabId, href) => exclusive(async () => {
   const { allowed = {} } = await chrome.storage.session.get('allowed');
   const at = siteOf(href);
-  const here = at && !at.domain ? allowedKey(tabId, keyOf(at.host, at.repo)) : null;
+  const here = at && !own(at) ? allowedKey(tabId, keyOf(at.host, at.repo)) : null;
   const gone = Object.keys(allowed).filter(k => k.startsWith(tabId + ':') && k !== here);
   if (!gone.length) return;
   await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: gone.flatMap(k => [allowed[k], allowed[k] - ALLOW_BASE + TAB_CALLS_BASE]) });
@@ -392,6 +422,7 @@ const disallow = (tabId, href) => exclusive(async () => {
 
 async function moved(tabId, info, tab) {
   if (!('url' in info) && info.status !== 'loading') return;
+  await SiteHosts.ready;
   const href = info.url || (tab && tab.url) || '';
   // "Open anyway" was for the page it was given on, and goes when the tab
   // leaves it, wherever it goes.
@@ -411,6 +442,12 @@ async function moved(tabId, info, tab) {
     return;
   }
   forget(tabId);
+  // A page that says it is an ic-git site, at a canister not known: what
+  // the listener below says of it stands while the tab is at that host
+  // (its answer may come before this one, for a canister already read).
+  const c = claimed.get(tabId);
+  if (c && c.id === SiteHosts.idOf(href)) return badge(tabId, c.state);
+  claimed.delete(tabId);
   badge(tabId, 'none');
 }
 chrome.tabs.onUpdated.addListener(moved);
@@ -427,7 +464,10 @@ async function visit(tabId, href, navStart, contentType, controlled) {
   // Elsewhere (a canister's host, which every site there shares) nothing
   // is removed: the page is stopped.
   if (controlled) {
-    const domain = at ? at.domain : DOMAINS.map(d => d.domain).find(d => { try { return new URL(href).origin === 'https://' + d; } catch (_) { return false; } });
+    // An origin of its own: a pinned domain, or a site host (at its root
+    // or any other page).
+    const hostId = SiteHosts.covers(href) ? SiteHosts.idOf(href) : null;
+    const domain = hostId ? SiteHosts.domain(hostId) : at ? at.domain : DOMAINS.map(d => d.domain).find(d => { try { return new URL(href).origin === 'https://' + d; } catch (_) { return false; } });
     const again = domain && Date.now() - (clearedFor.get(tabId) || 0) < 60_000;
     const cleared = domain && !again && await clearWorkers([domain]).then(() => true, () => false);
     const site = { repo: at ? at.repo : '', status: 'failed', openAnyway: false, checks: [{ id: 'W', ok: false, label: 'the page comes from the network, not a service worker',
@@ -445,9 +485,9 @@ async function visit(tabId, href, navStart, contentType, controlled) {
   }
   if (at === null) { badge(tabId, 'uncovered'); await tabRules(tabId, null, []); return { status: 'uncovered' }; }
   const { host, repo } = at, key = keyOf(host, repo);
-  // What the tab may hear of the site: at a pinned domain, never "open
-  // anyway", which would run there what no record attests.
-  const sum = site => summary(site, Boolean(at.domain));
+  // What the tab may hear of the site: at a pinned domain or a site host,
+  // never "open anyway", which would run there what no record attests.
+  const sum = site => summary(site, own(at));
   // A document that is not HTML cannot be opened, so the checked bytes
   // cannot replace it: main.js has stopped and emptied it. rules.json
   // types every page here as text/html, so a response that still is not
@@ -459,7 +499,7 @@ async function visit(tabId, href, navStart, contentType, controlled) {
     await tabRules(tabId, null, []);
     return { status: 'failed', site: sum(site) };
   }
-  if (!at.domain && await allowed(tabId, key)) {
+  if (!own(at) && await allowed(tabId, key)) {
     // "Open anyway": the bytes as served now, unchecked, as the user chose.
     badge(tabId, 'allowed', { repo });
     const res = await fetch(siteUrl(host, repo), { cache: 'no-store' });
@@ -519,7 +559,7 @@ async function visit(tabId, href, navStart, contentType, controlled) {
 // it could not. Only now does a verified page's badge say OK, and only if
 // those bytes are still the tab's answer and the site still in the state
 // they were given under.
-async function written(tabId, host, repo, ok, navStart, domain) {
+async function written(tabId, host, repo, ok, navStart, ownOrigin) {
   const key = keyOf(host, repo);
   if (!ok) {
     // The tab shows the stop page: it may call nothing.
@@ -528,7 +568,7 @@ async function written(tabId, host, repo, ok, navStart, domain) {
     await tabRules(tabId, null, []);
     return { ok: true };
   }
-  if (!domain && await allowed(tabId, key)) return { ok: true }; // its badge already warns
+  if (!ownOrigin && await allowed(tabId, key)) return { ok: true }; // its badge already warns
   const g = given.get(tabId);
   if (!g || g.key !== key || g.navStart !== navStart) return { ok: true }; // told otherwise since
   const site = (await load())[key];
@@ -541,8 +581,8 @@ async function written(tabId, host, repo, ok, navStart, domain) {
   return { ok: true };
 }
 
-// What the page needs to draw, and nothing it could misuse. At a pinned
-// domain (`domain`) no "open anyway".
+// What the page needs to draw, and nothing it could misuse. At an origin
+// of its own (`domain`: a pinned domain, a site host) no "open anyway".
 const summary = (site, domain) => ({
   repo: site.repo, commit: site.commit || null, checks: site.checks || [],
   via: site.via || null, policyError: site.policyError || null,
@@ -588,6 +628,7 @@ const allow = (tabId, host, repo) => exclusive(async () => {
 
 chrome.tabs.onRemoved.addListener(tabId => {
   forget(tabId);
+  claimed.delete(tabId);
   tabRules(tabId, null, []);
   return exclusive(async () => {
     const { allowed = {} } = await chrome.storage.session.get('allowed');
@@ -602,21 +643,52 @@ chrome.tabs.onRemoved.addListener(tabId => {
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   const tabId = sender.tab && sender.tab.id;
   if (tabId === undefined) return false;
-  // A visit names its site by URL, and so does the report that its page
-  // was written (the page's code may since have changed the address); the
-  // other messages name a repo, on the host of the page that sends them.
-  const at = siteOf(msg.type === 'visit' || msg.type === 'written' ? msg.url : sender.url);
-  const here = at && (msg.type === 'visit' || at.repo === msg.repo) ? at : null;
-  const work = msg.type === 'visit' ? visit(tabId, msg.url, msg.navStart, msg.contentType, msg.controlled === true)
-    : !here ? Promise.reject(new Error('this page is no site\'s entrypoint'))
-    : msg.type === 'written' ? written(tabId, here.host, here.repo, msg.ok === true, msg.navStart, here.domain)
-    : msg.type === 'allow' ? (here.domain ? Promise.reject(new Error('no page at ' + here.domain + ' is opened unchecked')) : allow(tabId, here.host, here.repo).then(() => ({ ok: true })))
-    : msg.type === 'retry' ? verifySite(here.host, here.repo).then(site => ({ status: site.status, site: summary(site, Boolean(here.domain)) }))
-    : Promise.resolve({ error: 'unknown message' });
-  const repo = msg.repo || (at && at.repo) || undefined;
-  work.then(reply, e => reply({ status: 'failed', site: { repo, checks: [{ id: 'X', ok: false, label: 'check the site', detail: e.message }] } }));
+  // Which sites are site hosts is in storage, read once a worker starts.
+  SiteHosts.ready.then(() => {
+    // A visit names its site by URL, and so does the report that its page
+    // was written (the page's code may since have changed the address); the
+    // other messages name a repo, on the host of the page that sends them.
+    const at = siteOf(msg.type === 'visit' || msg.type === 'written' ? msg.url : sender.url);
+    const here = at && (msg.type === 'visit' || at.repo === msg.repo) ? at : null;
+    const work = msg.type === 'visit' ? visit(tabId, msg.url, msg.navStart, msg.contentType, msg.controlled === true)
+      : !here ? Promise.reject(new Error('this page is no site\'s entrypoint'))
+      : msg.type === 'written' ? written(tabId, here.host, here.repo, msg.ok === true, msg.navStart, own(here))
+      : msg.type === 'allow' ? (own(here) ? Promise.reject(new Error('no page at an origin of its own is opened unchecked')) : allow(tabId, here.host, here.repo).then(() => ({ ok: true })))
+      : msg.type === 'retry' ? verifySite(here.host, here.repo).then(site => ({ status: site.status, site: summary(site, own(here)) }))
+      : Promise.resolve({ error: 'unknown message' });
+    const repo = msg.repo || (at && at.repo) || undefined;
+    return work.then(reply, e => reply({ status: 'failed', site: { repo, checks: [{ id: 'X', ok: false, label: 'check the site', detail: e.message }] } }));
+  });
   return true;
 });
+
+// A page at a canister's icp0.io host that says it is an ic-git site, at a
+// canister not yet known (site-hosts.js): rules.json's rule 18 has run
+// none of its script, and no content script of ours runs there. Its
+// canister is read; if it is a site host, it is covered now, and the tab
+// loads again under its rules. If not, the page keeps running nothing.
+// `claimed`: such a tab's canister and badge, for moved().
+const claimed = new Map();
+chrome.webRequest.onHeadersReceived.addListener(d => {
+  const id = SiteHosts.idOf(d.url);
+  if (!id || !SiteHosts.claims(d.responseHeaders)) return;
+  SiteHosts.ready.then(async () => {
+    if (SiteHosts.known.has(id)) return;
+    const say = state => { if (d.tabId >= 0) { claimed.set(d.tabId, { id, state }); badge(d.tabId, state); } };
+    say('learning');
+    const host = await SiteHosts.learn(id);
+    if (d.tabId < 0) return;
+    // Only if the tab still shows that host: it may have gone on meanwhile.
+    const tab = await chrome.tabs.get(d.tabId).catch(() => null);
+    if (!tab || SiteHosts.idOf(tab.url || '') !== id) return;
+    if (host) { claimed.delete(d.tabId); chrome.tabs.reload(d.tabId).catch(() => {}); } else say('claims');
+  });
+}, { urls: ['https://*.icp0.io/*'], types: ['main_frame'] }, ['responseHeaders']);
+
+// The site hosts' rules and content scripts persist, but a package update
+// may have changed what they are: made again at install and at start.
+chrome.runtime.onInstalled.addListener(() => SiteHosts.cover().catch(() => {}));
+chrome.runtime.onStartup.addListener(() => SiteHosts.cover().catch(() => {}));
 
 // Keep what is pinned current: a republished record or a redeploy changes
 // the policy, and the next visit should not be the one to find out.
@@ -625,5 +697,6 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
 chrome.alarms.get('refresh').then(a => { if (!a) chrome.alarms.create('refresh', { periodInMinutes: REFRESH_MINUTES }); });
 chrome.alarms.onAlarm.addListener(async alarm => {
   if (alarm.name !== 'refresh') return;
+  await SiteHosts.reread().catch(() => {});
   for (const site of Object.values(await load())) await verifySite(site.host, site.repo).catch(() => {});
 });

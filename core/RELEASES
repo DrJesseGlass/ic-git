@@ -35,3 +35,21 @@
   their canisters over that day. A canister under the old two is judged
   ungoverned now (warned, never blocked), as a copy of 1.0.0 judges
   both canisters since the handover. Nothing else changed.
+
+1.2.0 b2d191a09aa28bf0b346cdc2fdb6779b8b49bf52f721e6d98a04e75acdb19e95 8fb4c84407fd30642cead2738ea58c25c9fbfa016ab2aaa424461eda76357dac
+  Site hosts (docs/LARGE_SITES.md, section 1): a canister of one site,
+  made and controlled by the git canister, at an origin of its own.
+  readSiteHost(id) takes a canister for one only if a certified
+  read_state shows the git canister its only controller and its own
+  answer at /.well-known/ic-git-site, whose IC-Certificate (HTTP
+  certification v2) the core checks itself against the IC's root key,
+  names a repo, a commit and the git canister: a gateway cannot pass
+  one site off at another's host. verify({ siteHost }) checks a site
+  where its site host serves it: those checks first (H1-H3), which say
+  the repo, then the page as at any host, its objects read from the git
+  canister, with no sandbox. judge() calls a canister the git canister
+  alone controls a site host: approved when it runs the module of the
+  ic-git#site-host record, governed (warned) otherwise; checkBackends
+  counts a site's site host among its canisters. The Candid reader
+  takes nat16, nat, bool, variants and func types. Nothing 1.1.0 took
+  is refused.

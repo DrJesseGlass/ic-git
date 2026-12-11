@@ -45,6 +45,20 @@
 // there (one registered before this package covered the domain answers a
 // navigation itself, which no filter holds), "open anyway", the headers
 // STRIP names, and a redirect off the domain.
+//
+// A site may also have a site host (site-hosts.js): a canister of its own,
+// at https://<id>.icp0.io, an origin of its own. Site hosts are learned,
+// not pinned; one known is covered as a pinned domain is (held, checked,
+// none of the above taken), but its page is checked where it is: verify
+// with `siteHost`, which reads the repo from the host's certified answer.
+// The listeners below hear every icp0.io host, and act on a known site
+// host's pages, the two hosts' and a page that says it is an ic-git site
+// at a host not known: that one is held while its canister is read, and
+// asked for again once it is known, or given no script if it is not one.
+SiteHosts.setup({
+  scripts: [{ id: 'site-hosts', js: ['content.js'] }],
+  clear: o => browser.browsingData.remove({ hostnames: [new URL(o).hostname] }, { serviceWorkers: true, cookies: true }),
+});
 
 const HOSTS = [Verifier.DEFAULTS.canister, Verifier.DEFAULTS.git];
 const originOf = host => 'https://' + host + '.raw.icp0.io';
@@ -68,6 +82,10 @@ const BLOCK = "script-src 'none'; object-src 'none'; frame-src 'none'; base-uri 
 const SITE_SANDBOX = 'sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads';
 const sandboxed = policy => policy.replace(/[\s;]*$/, '') + '; ' + SITE_SANDBOX;
 const onHost = url => { try { const o = new URL(url).origin; return HOSTS.some(h => o === originOf(h)); } catch (_) { return false; } };
+// A site's host is one of HOSTS, or a site host's id.
+const isSiteHost = host => !HOSTS.includes(host);
+// A page at an origin of its own: a pinned domain's, or a site host's.
+const own = at => Boolean(at && (at.domain || at.siteHost));
 // Response headers no page under /site/ or at a pinned domain is given,
 // nor any other response from a pinned domain:
 // each acts after the page is checked, as the network says -- moves the
@@ -79,10 +97,15 @@ const STRIP = ['refresh', 'link', 'speculation-rules', 'set-cookie', 'clear-site
 const keep = headers => headers.filter(h => !STRIP.includes(h.name.toLowerCase()));
 const BARE = '<!doctype html><html><head><meta charset="utf-8"><title>ic-git verifier</title></head><body></body></html>';
 const REFRESH = '<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0"><title>ic-git verifier</title></head><body></body></html>';
-const FILTER = { urls: [...HOSTS.map(h => originOf(h) + '/site/*'), ...DOMAINS.map(d => domainOrigin(d) + '/*')], types: ['main_frame'] };
-// Every response from a pinned domain: the page's own requests there are
-// answered by the domain too, and lose the same headers (STRIP).
-const DOMAIN_FILTER = { urls: DOMAINS.map(d => domainOrigin(d) + '/*') };
+// A page held (`held`): under /site/ on a host, any page at a pinned domain
+// or a known site host. FILTER hears every icp0.io host too, since which
+// are site hosts is learned.
+const FILTER = { urls: [...HOSTS.map(h => originOf(h) + '/site/*'), ...DOMAINS.map(d => domainOrigin(d) + '/*'), 'https://*.icp0.io/*'], types: ['main_frame'] };
+// Every response from a pinned domain or a known site host: the page's own
+// requests there are answered by it too, and lose the same headers
+// (STRIP).
+const DOMAIN_FILTER = { urls: [...DOMAINS.map(d => domainOrigin(d) + '/*'), 'https://*.icp0.io/*'] };
+
 // Every document of the two hosts but a page under /site/ (FILTER's): no
 // script either. Script at any address of a host is on the checked page's
 // origin, and could reach into a checked tab it opens (a gateway lying
@@ -106,7 +129,7 @@ const API_PATH = /^\/api\/v[0-9]+\/(canister\/|subnet\/|status)/;
 const CANISTER_PATH = /^\/api\/v[0-9]+\/canister\/([a-z0-9-]+)\//;
 let hostsNote = '';
 browser.permissions.contains({ origins: ['https://*.icp0.io/*', 'https://*.ic0.app/*'] }).then(ok => {
-  if (!ok) hostsNote = ' (calls through icp0.io or ic0.app cannot be cancelled: grant the extension those sites in its permissions)';
+  if (!ok) hostsNote = ' (calls through icp0.io or ic0.app cannot be cancelled, and no site host at icp0.io is checked: grant the extension those sites in its permissions)';
 }).catch(() => {});
 // The site origins this extension may not act on. On an origin it lacks,
 // none of its listeners or its content script run, so a page there would
@@ -151,15 +174,19 @@ const twoRpcs = {
 
 const hex = bytes => Array.from(bytes, x => x.toString(16).padStart(2, '0')).join('');
 const sha256 = async bytes => hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
-const entryUrl = (host, repo) => originOf(host) + '/site/' + encodeURIComponent(repo) + '/';
+// A site's entrypoint: under /site/ on a host, or a site host's root.
+const entryUrl = (host, repo) => isSiteHost(host) ? SiteHosts.origin(host) + '/' : originOf(host) + '/site/' + encodeURIComponent(repo) + '/';
 // A site's key in state: its host and repo.
 const keyOf = (host, repo) => host + '/' + repo;
 
 // Which site a URL is the entrypoint of -- { host, repo, domain } -- or
 // null. A pinned domain's root is its site's entrypoint, the same site as
 // on the git canister's host, with the same checked state; `domain` says
-// the page is at the domain.
+// the page is at the domain. A known site host's root is its site's, a
+// site of its own (`siteHost`; its host is the site host's id). Reads the
+// known site hosts: after SiteHosts.ready.
 function siteOf(href) {
+  if (SiteHosts.covers(href)) return SiteHosts.at(href);
   try {
     const u = new URL(href);
     const d = DOMAINS.find(d => u.origin === domainOrigin(d));
@@ -170,16 +197,29 @@ function siteOf(href) {
     return m ? { host, repo: decodeURIComponent(m[1]) } : null;
   } catch (_) { return null; } // not a URL, or a malformed escape
 }
-// The pinned domain a URL is at, or undefined.
-const domainAt = href => { try { const o = new URL(href).origin; return (DOMAINS.find(d => domainOrigin(d) === o) || {}).domain; } catch (_) { return undefined; } };
+// The origin of its own a URL is at -- a pinned domain, or a known site
+// host's <id>.icp0.io -- as a host name, or undefined.
+const domainAt = href => {
+  if (SiteHosts.covers(href)) return SiteHosts.domain(SiteHosts.idOf(href));
+  try { const o = new URL(href).origin; return (DOMAINS.find(d => domainOrigin(d) === o) || {}).domain; } catch (_) { return undefined; }
+};
 // Whether a URL is a page under /site/ on one of the hosts, or any page at
-// a pinned domain.
-const onSiteHost = href => {
+// a pinned domain or a known site host: a page this extension holds.
+const held = href => {
   try {
     const u = new URL(href);
-    return HOSTS.some(h => u.origin === originOf(h)) && u.pathname.startsWith('/site/') || DOMAINS.some(d => u.origin === domainOrigin(d));
+    return HOSTS.some(h => u.origin === originOf(h)) && u.pathname.startsWith('/site/') || DOMAINS.some(d => u.origin === domainOrigin(d)) || SiteHosts.covers(href);
   } catch (_) { return false; }
 };
+// A response at an icp0.io host, but the two hosts' and a known site
+// host's, that says it is a page of an ic-git site (site-hosts.js).
+const claims = d => {
+  let host = '';
+  try { host = new URL(d.url).hostname; } catch (_) { return false; }
+  return host.endsWith('.icp0.io') && !HOSTS.some(h => host === h + '.raw.icp0.io') && !SiteHosts.covers(d.url) && SiteHosts.claims(d.responseHeaders);
+};
+// Its headers: no script, nothing that acts (STRIP).
+const inert = headers => [...keep(headers).filter(h => h.name.toLowerCase() !== 'content-security-policy'), { name: 'Content-Security-Policy', value: BLOCK }];
 
 // --- state (storage.session: it outlives this event page, not the browser) ---
 // Each read-modify-write of stored state runs alone: two that overlapped
@@ -206,13 +246,15 @@ async function check(host, repo, delivered) {
   const via = delivered
     ? (u, init) => (u === url ? Promise.resolve(new Response(delivered, { status: 200 })) : fetch(u, init))
     : undefined;
-  const opts = { repo, host, provider: twoRpcs, providerOnly: true, providerName: 'two RPCs', fetch: via };
+  // At a site host, the repo it serves is its own certified word, and must
+  // be the one it was learned with.
+  const opts = { repo, provider: twoRpcs, providerOnly: true, providerName: 'two RPCs', fetch: via, ...(isSiteHost(host) ? { siteHost: host } : { host }) };
   const r = await Verifier.verify(opts);
   // The backends only matter for a page that will run; they are judged
   // with the site so its first calls find their verdicts waiting.
   let backends = [], warning = '';
   if (r.verified) {
-    const be = await Verifier.checkBackends(repo, opts).catch(e => ({ ok: false, warning: '', backends: [],
+    const be = await Verifier.checkBackends(repo, { ...opts, host: r.host }).catch(e => ({ ok: false, warning: '', backends: [],
       check: { id: 'G', ok: false, label: 'the canisters the page may call are approved or system canisters', detail: e.message || String(e) } }));
     r.checks.push(be.check);
     r.verified = be.ok;
@@ -283,6 +325,10 @@ async function clearAll() {
 }
 browser.runtime.onInstalled.addListener(clearAll);
 browser.runtime.onStartup.addListener(clearAll);
+// The site hosts' rules and content scripts, made again at install and at
+// start: a package update may have changed what they are.
+browser.runtime.onInstalled.addListener(() => SiteHosts.cover().catch(() => {}));
+browser.runtime.onStartup.addListener(() => SiteHosts.cover().catch(() => {}));
 
 // --- tabs ---
 const allowedKey = (tabId, key) => tabId + ':' + key;
@@ -304,6 +350,8 @@ function badge(tabId, state, site) {
     allowed: ['!', '#b35c00', 'NOT verified -- running anyway, as you chose'],
     uncovered: ['', '#6b6b6b', 'this page is covered by no record; its scripts are blocked'],
     unreachable: ['!', '#b3261e', 'moved to a site this extension has no permission for -- grant it in the extension\'s permissions; the page was not loaded'],
+    learning: ['...', '#6b6b6b', 'this page says it is an ic-git site: checking whether its canister is a site host; it is held until then'],
+    claims: ['!', '#b35c00', 'this page says it is an ic-git site, but its canister could not be confirmed as a site host of the git canister: its scripts are blocked'],
     movedAway: ['!', '#b3261e', 'its domain answered with a move to another site, which was stopped: the site there never sends one'],
     moved: ['!', '#b35c00', 'the checked page moved the tab to an address it was not checked for: what the tab shows there is not verified'],
   }[state];
@@ -323,8 +371,9 @@ function badge(tabId, state, site) {
 // left as if it were the page it is on.
 const latest = new Map();  // tabId -> requestId of its latest navigation
 const results = new Map(); // tabId -> { url, status, site } of that navigation
-// What the page needs to draw. At a pinned domain (`domain`) no "open
-// anyway", which would run there what no record attests.
+// What the page needs to draw. At an origin of its own (`domain`: a pinned
+// domain, a site host) no "open anyway", which would run there what no
+// record attests.
 const summary = (site, domain) => ({
   repo: site.repo, commit: site.commit || null, checks: site.checks || [],
   via: site.via || null, policyError: site.policyError || null,
@@ -349,8 +398,45 @@ function settle(d, status, site) {
 
 // --- the headers: which policy this response goes out with ---
 const applied = new Map(); // requestId -> the policy set on its headers
+// Tabs at a page that says it is an ic-git site, at a host not known: the
+// host and what the tab's badge says of it ('learning', 'claims'), for
+// moved().
+const claimed = new Map();
+
+// A page at an icp0.io host not known that says it is a page of an ic-git
+// site: held here while its canister is read (SiteHosts.learn). A site
+// host is known from then on, and the same address is asked for again,
+// now held and checked as its pages are; anything else is given no script
+// and nothing that acts, as a page no record covers.
+async function unknown(d) {
+  const id = SiteHosts.idOf(d.url);
+  const say = state => { if (d.tabId >= 0) { claimed.set(d.tabId, { host: new URL(d.url).hostname, state }); badge(d.tabId, state); } };
+  if (id) {
+    say('learning');
+    // Asked for again. This response's headers that act are gone already
+    // (the listener before this one), a cookie above all.
+    if (await SiteHosts.learn(id)) { claimed.delete(d.tabId); return { redirectUrl: d.url }; }
+  }
+  say('claims');
+  return { responseHeaders: inert(d.responseHeaders) };
+}
+
+// First of the header listeners, and answered at once: a page or a frame
+// that says it is an ic-git site, at an icp0.io host not known, loses the
+// headers that act and runs no script, whatever comes of it below.
+// Firefox applies the header changes of the listeners heard before one
+// that redirects, and none of its own or of those after it; and it keeps
+// a redirected response's cookie. Before the known hosts are read, a known
+// host's page may be taken for one not known here: the page listener
+// below, heard after this one, sets its headers as they should be.
+browser.webRequest.onHeadersReceived.addListener(d => (claims(d) ? { responseHeaders: inert(d.responseHeaders) } : {}),
+  { urls: ['https://*.icp0.io/*'], types: ['main_frame', 'sub_frame'] }, ['blocking', 'responseHeaders']);
 
 browser.webRequest.onHeadersReceived.addListener(async d => {
+  await SiteHosts.ready;
+  // An icp0.io page this extension does not hold: nothing to do, unless it
+  // says it is an ic-git site.
+  if (!held(d.url)) return claims(d) && ![301, 302, 303, 307, 308].includes(d.statusCode) ? unknown(d) : {};
   // A redirect (ic-git's old /site/ URLs after the cut) loads no page here:
   // the page it leads to is held and checked on its own host.
   if ([301, 302, 303, 307, 308].includes(d.statusCode)) {
@@ -361,9 +447,9 @@ browser.webRequest.onHeadersReceived.addListener(async d => {
     let to = null;
     try { to = new URL(loc, d.url).origin; } catch (_) { /* no usable Location: nothing to follow */ }
     if (to && missingOrigins.has(to)) { badge(d.tabId, 'unreachable', { repo: (siteOf(d.url) || {}).repo || '' }); return { cancel: true }; }
-    // ...or that leaves a pinned domain: the site there never sends one
-    // elsewhere, and a hijacked one would take the tab where nothing of
-    // this extension runs.
+    // ...or that leaves a pinned domain or a site host: the site there never
+    // sends one elsewhere, and a hijacked one would take the tab where
+    // nothing of this extension runs.
     const from = domainAt(d.url);
     if (from && to !== 'https://' + from) { badge(d.tabId, 'movedAway', { repo: (siteOf(d.url) || {}).repo || '' }); return { cancel: true }; }
     // One let through loses the headers that act (STRIP) too: a cookie or
@@ -375,7 +461,7 @@ browser.webRequest.onHeadersReceived.addListener(async d => {
   let policy = BLOCK;
   if (at !== null) {
     const { host, repo } = at;
-    if (!at.domain && await allowed(d.tabId, keyOf(host, repo))) {
+    if (!own(at) && await allowed(d.tabId, keyOf(host, repo))) {
       // Run as the canister serves it: sandboxed, and nothing more. Not the
       // response's own header, which a raw host does not certify.
       applied.set(d.requestId, null);
@@ -404,12 +490,13 @@ browser.webRequest.onHeadersReceived.addListener(async d => {
   return { responseHeaders: headers };
 }, FILTER, ['blocking', 'responseHeaders']);
 
-// The rest of a pinned domain's responses (the page's are above): the same
-// headers stripped, so that nothing the domain answers keeps state, reports
-// or moves the tab.
-browser.webRequest.onHeadersReceived.addListener(d => {
+// The rest of a pinned domain's or a known site host's responses (the
+// page's are above): the same headers stripped, so that nothing it answers
+// keeps state, reports or moves the tab.
+browser.webRequest.onHeadersReceived.addListener(async d => {
   if (d.type === 'main_frame') return {};
-  return { responseHeaders: keep(d.responseHeaders) };
+  await SiteHosts.ready;
+  return domainAt(d.url) ? { responseHeaders: keep(d.responseHeaders) } : {};
 }, DOMAIN_FILTER, ['blocking', 'responseHeaders']);
 
 // The hosts' other documents (HOST_DOCS): the no-script policy, whatever
@@ -431,6 +518,10 @@ browser.webRequest.onBeforeRequest.addListener(d => {
   // there first keeps it.
   const u = new URL(d.url);
   if (HOSTS.some(h => u.origin === originOf(h)) && /^\/site\/[^/]+$/.test(u.pathname)) { u.pathname += '/'; return { redirectUrl: u.href }; }
+  // Until the known site hosts are read (the background page has just
+  // started), every icp0.io page is held, and decide() lets the ones not
+  // ours through as they came.
+  if (SiteHosts.loaded() && !held(d.url)) return {};
   latest.set(d.tabId, d.requestId);
   const filter = browser.webRequest.filterResponseData(d.requestId);
   const chunks = [];
@@ -451,10 +542,12 @@ browser.webRequest.onBeforeRequest.addListener(d => {
 
 // What the tab gets for a held response: its own bytes, or a document of ours.
 async function decide(d, bytes) {
+  await SiteHosts.ready;
+  if (!held(d.url)) { if (latest.get(d.tabId) === d.requestId) latest.delete(d.tabId); return bytes; }
   const at = siteOf(d.url);
   if (at === null) { settle(d, 'uncovered'); return BARE; }
   const { host, repo } = at;
-  if (!at.domain && await allowed(d.tabId, keyOf(host, repo))) { settle(d, 'allowed', { repo }); return bytes; }
+  if (!own(at) && await allowed(d.tabId, keyOf(host, repo))) { settle(d, 'allowed', { repo }); return bytes; }
   const site = (await load())[keyOf(host, repo)];
   const policy = applied.get(d.requestId);
   if (site && site.status === 'verified' && await sha256(bytes) === site.bundleHash) {
@@ -491,7 +584,8 @@ async function pageOf(d) {
 // anything else, this extension's own reads among them.
 browser.webRequest.onBeforeRequest.addListener(async d => {
   const page = await pageOf(d);
-  if (!onSiteHost(page)) return {};
+  await SiteHosts.ready;
+  if (!held(page)) return {};
   const u = new URL(d.url);
   // The gateway hosts serve other things too (a canister's own
   // /api/<repo>/... routes, say, or a site's page a link leads to), which
@@ -501,7 +595,7 @@ browser.webRequest.onBeforeRequest.addListener(async d => {
   const at = siteOf(page);
   if (at === null) return { cancel: true }; // no record covers the page: it may call nothing
   const { host, repo } = at, key = keyOf(host, repo);
-  if (!at.domain && await allowed(d.tabId, key)) return {};
+  if (!own(at) && await allowed(d.tabId, key)) return {};
   const m = CANISTER_PATH.exec(u.pathname);
   // Only the one host pages are expected to use, and only canister calls:
   // anything else of the IC's API is cancelled unjudged.
@@ -521,6 +615,7 @@ async function noteBlocked(tabId, host, repo, what) {
 browser.runtime.onMessage.addListener(async (msg, sender) => {
   const tabId = sender.tab && sender.tab.id;
   if (tabId === undefined) return { error: 'no tab' };
+  await SiteHosts.ready;
   if (msg.type === 'visit') {
     // A page a service worker answered for: no filter held it, and
     // content.js has emptied it. At a pinned domain the domain's workers
@@ -545,23 +640,23 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
     // say what the site's state is, and let a reload settle the rest.
     const at = siteOf(msg.url);
     if (at === null) return { status: 'uncovered' };
-    // At a pinned domain what arrives unheld is the domain's, unchecked:
-    // never "verified". Loaded again, it is held; unheld once more, it is
-    // stopped.
-    if (at.domain) {
+    // At a pinned domain or a site host what arrives unheld is the
+    // origin's, unchecked: never "verified". Loaded again, it is held;
+    // unheld once more, it is stopped.
+    if (own(at)) {
       if (Date.now() - (unheld.get(tabId) || 0) > 60_000) { unheld.set(tabId, Date.now()); return { status: 'checking', reload: true, site: { repo: at.repo } }; }
       const site = { repo: at.repo, status: 'failed', openAnyway: false, checks: [{ id: 'H', ok: false, label: 'the page is held until it is checked', detail: 'it reached the tab without passing the hold, twice: what it holds was not checked' }] };
       badge(tabId, 'failed', site);
       return { status: 'failed', site: summary(site, true) };
     }
     const site = (await load())[keyOf(at.host, at.repo)];
-    return site && site.status === 'verified' ? { status: 'verified', site: summary(site, Boolean(at.domain)) } : { status: 'checking', site: { repo: at.repo } };
+    return site && site.status === 'verified' ? { status: 'verified', site: summary(site, own(at)) } : { status: 'checking', site: { repo: at.repo } };
   }
   // The other messages name a repo, on the host of the page that sends them.
   const at = siteOf(sender.url);
   if (!at || at.repo !== msg.repo) return { error: 'this page is no site\'s entrypoint' };
   if (msg.type === 'allow') {
-    if (at.domain) return { error: 'no page at ' + at.domain + ' is opened unchecked' };
+    if (own(at)) return { error: 'no page at ' + domainAt(sender.url) + ' is opened unchecked' };
     await exclusive(async () => {
       const { allowed = {} } = await browser.storage.session.get('allowed');
       allowed[allowedKey(tabId, keyOf(at.host, at.repo))] = true;
@@ -571,7 +666,7 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
   }
   if (msg.type === 'retry') {
     const site = await verifySite(at.host, at.repo).catch(e => failedSite(at.host, at.repo, e));
-    return { status: site.status, site: summary(site, Boolean(at.domain)) };
+    return { status: site.status, site: summary(site, own(at)) };
   }
   return { error: 'unknown message' };
 });
@@ -586,6 +681,11 @@ browser.runtime.onMessage.addListener(async (msg, sender) => {
 // knows the tab's OK from `shown`; if a navigation has settled meanwhile,
 // its answer stands.
 async function moved(tabId, info) {
+  // A page that says it is an ic-git site, at a host not known: what
+  // unknown() said of it stands while the tab is at that host.
+  const c = claimed.get(tabId);
+  if (c) { let h = ''; try { h = new URL(info.url).hostname; } catch (_) {} if (h === c.host) badge(tabId, c.state); else claimed.delete(tabId); }
+  await SiteHosts.ready;
   const r = results.get(tabId);
   const url = r ? (r.status === 'verified' ? r.url : null) : await shown.get(tabId);
   if (!url || (!r && results.has(tabId))) return;
@@ -605,6 +705,7 @@ browser.tabs.onUpdated.addListener(moved, { properties: ['url'] });
 
 browser.tabs.onRemoved.addListener(tabId => {
   latest.delete(tabId);
+  claimed.delete(tabId);
   results.delete(tabId);
   shown.drop(tabId);
   return exclusive(async () => {
@@ -623,5 +724,6 @@ browser.tabs.onRemoved.addListener(tabId => {
 browser.alarms.get('refresh').then(a => { if (!a) browser.alarms.create('refresh', { periodInMinutes: REFRESH_MINUTES }); });
 browser.alarms.onAlarm.addListener(async alarm => {
   if (alarm.name !== 'refresh') return;
+  await SiteHosts.reread().catch(() => {});
   for (const site of Object.values(await load())) if (site.host) await verifySite(site.host, site.repo).catch(() => {});
 });

@@ -115,6 +115,19 @@ match, and let a verified page call only the canisters judged for it.
   whose page is held to the `ic-git` site's on-chain record, checked at
   the git canister's host, and stopped or replaced by the recorded page
   if the domain serves anything else.
+- `webRequest` (new in 0.5.0): to see whether a page at an `icp0.io`
+  host says it is an ic-git site (the `X-Ic-Git-Repo` response header),
+  so the extension can check whether that canister is a site's own
+  canister (a site host). It reads that one response header, never a
+  body, and changes nothing through this permission.
+- `scripting` (new in 0.5.0): to run the extension's own content
+  scripts, the same ones as on the git canister's pages, on the site
+  hosts it has found, whose addresses are not known in advance.
+- Host permission `*.icp0.io` (new in 0.5.0): a site host serves a site
+  at `<canister id>.icp0.io`, an origin of its own. The extension sets
+  the page's policy there and checks it against the site's on-chain
+  record, as at `ic-git.com`. It acts only on pages that say they are
+  ic-git sites, and on the site hosts it has confirmed.
 - Host permission `icp-api.io`: the Internet Computer's public query
   endpoint, to read the canister's git objects for the commit check, and
   the certified code hash and controllers of each canister a verified
@@ -151,6 +164,14 @@ until the user accepts it, and grants a new host only when the user
 does: until then the console at `ic-git.com` loads unchecked, and every
 tab's badge says so (docs/EXTENSION.md, "The git canister's host, on an
 update").
+
+**Permission new in 0.5.0 (Firefox; also the note to reviewers):**
+
+- `scripting`: to run the extension's own content script on the site
+  hosts it has found (a site's own canister, at `<canister id>.icp0.io`,
+  whose addresses are not known in advance), as it runs on the git
+  canister's pages. The `*.icp0.io` host it acts on was asked for in
+  0.2.0.
 
 **Remote code (Chrome):** No. All code is in the package; the extension
 runs none it fetches.

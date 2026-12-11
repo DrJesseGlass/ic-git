@@ -1094,6 +1094,31 @@ expect "  ...a deep link is the 200.html" "$(fetched "$SHL/deep/link") $(same_as
 expect "  ...with no sandbox: the page keeps its origin" "[$(hdr content-security-policy)]" '^\[\]$'
 expect "  ...and says where it comes from" "$(curl -s "$SHL/.well-known/ic-git-site" | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d["repo"], d["commit"], d["git_canister"])')" "^e2e-large $LARGE_TIP $G\$"
 expect "  ...and so does the raw host" "$(fetched "http://$SH.raw.localhost:$PORT/main.js") $(same_as "$GW/main.js")" '^200 6000000 same$'
+if command -v node >/dev/null; then
+  # The verifier's core reads it as the extensions do (core/verifier.js,
+  # readSiteHost): its controllers from a certified read_state, and its
+  # repo from its own certified answer at /.well-known/ic-git-site, both
+  # checked against this replica's root key.
+  cat >"$WORK/site-host.mjs" <<'EOF'
+import { readFileSync } from 'node:fs';
+const [root, port, sh, git] = process.argv.slice(2);
+const V = new Function(readFileSync(root + '/core/bls12-381.js', 'utf8') + readFileSync(root + '/core/verifier.js', 'utf8') + '\nreturn Verifier;')();
+const api = 'http://127.0.0.1:' + port;
+// The replica's root key, from its status: a CBOR map whose root_key is
+// a 133-byte string (0x58 0x85).
+const st = Buffer.from(await (await fetch(api + '/api/v2/status')).arrayBuffer());
+const at = st.indexOf(Buffer.from('root_key')) + 8;
+if (st[at] !== 0x58 || st[at + 1] !== 133) throw new Error('no root key in the status');
+const rootKey = st.subarray(at + 2, at + 2 + 133).toString('hex');
+const r = await V.readSiteHost(sh, { icApi: api, rootKey, git });
+console.log(r.siteHost ? 'site host ' + r.repo + ' ' + r.commit : 'not: ' + r.checks.filter(c => !c.ok).map(c => c.detail).join('; '));
+const other = await V.readSiteHost(sh, { icApi: api, rootKey, git: 'aaaaa-aa' });
+console.log(other.siteHost ? 'another git canister: taken' : 'another git canister: refused');
+EOF
+  OUT=$(node "$WORK/site-host.mjs" "$ROOT" "$PORT" "$SH" "$G" 2>&1 || true)
+  expect "  ...which the verifier's core reads as a site host of this git canister, certified" "$(flat "$OUT")" "site host e2e-large $LARGE_TIP "
+  expect "  ...and of no other" "$(flat "$OUT")" 'another git canister: refused'
+fi
 expect "its writes are the git canister's alone" "$(at_sh "$TEN" drain "(principal \"$T\")")" 'only a controller'
 expect "  ...the stage too" "$(at_sh "$TEN" stage '(record { reset = true; pages = vec {} })')" 'only a controller'
 # A push: the host is sent the manifest and the one changed blob, and the

@@ -9,8 +9,10 @@
 //   - extension/ and extension-firefox/, as bls12-381.js and verifier.js,
 //     whole: an extension can load only files inside its own package.
 // It also copies extension/content.js, the content script both extensions
-// share, to extension-firefox/content.js.
-// Edits go to core/verifier.js and extension/content.js, and are synced
+// share, and extension/site-hosts.js, which both workers load, to
+// extension-firefox/.
+// Edits go to core/verifier.js, extension/content.js and
+// extension/site-hosts.js, and are synced
 // from here; core/bls12-381.js is regenerated, never edited.
 //
 // The core is also a package other projects carry a copy of (ic-vote's
@@ -65,6 +67,7 @@ whole('extension-firefox/verifier.js', core.text + '\n');
 whole('extension/bls12-381.js', bls.text + '\n');
 whole('extension-firefox/bls12-381.js', bls.text + '\n');
 whole('extension-firefox/content.js', readFileSync(new URL('../extension/content.js', import.meta.url), 'utf8'));
+whole('extension-firefox/site-hosts.js', readFileSync(new URL('../extension/site-hosts.js', import.meta.url), 'utf8'));
 const stale = copies.filter(c => c.now !== c.want);
 
 // --- the release list (core/RELEASES) ---

@@ -1,6 +1,7 @@
 // ic-git verifier -- page (main world) script, at document_start on /site/
-// pages and on every page of a domain the core pins. Runs before the
-// page's own markup is parsed.
+// pages, on every page of a domain the core pins, and on every page of a
+// site host the background has found (registered by site-hosts.js). Runs
+// before the page's own markup is parsed.
 //
 // document.open() here aborts the delivered response: its parser is
 // dropped, so none of the page the network delivered is parsed or run. (Not
@@ -13,7 +14,7 @@
   // Only an HTML document can be opened: on any other (a response typed as
   // XML, XHTML or SVG) document.open() throws, and the delivered page would
   // be parsed and shown. rules.json types every page under /site/ (and at a
-  // pinned domain) as text/html, so this is that rule not holding -- or
+  // pinned domain; at a site host, its dynamic rules) as text/html, so this is that rule not holding -- or
   // open() failing in some other way: throwing, or doing nothing, which
   // leaves the document its nodes where an open one has none. Then stop
   // the load, empty what was parsed, and take no write, so the content
