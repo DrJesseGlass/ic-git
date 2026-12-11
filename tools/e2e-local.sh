@@ -165,6 +165,9 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
 done
 : >"$DNS_ASKED"
 export IC_GIT_DOH="http://127.0.0.1:$DOH_PORT/a,http://127.0.0.1:$DOH_PORT/b"
+# The local gateway's host, for which the build certifies the canister's
+# own answers beside <id>.icp0.io (crates/git/src/certify.rs, `here`).
+export IC_GIT_LOCAL_HOSTS="localhost:$PORT"
 
 section "build"
 (cd "$ROOT" && cargo build -q --target wasm32-unknown-unknown --release -p combined_canister -p authority_canister -p git_canister -p governor_canister)
@@ -830,6 +833,16 @@ expect "  ...at a URL of a site at the canister host" "$(at_host app.example /si
 expect "  ...at a site's wildcard" "$(at_host app.example /site/e2e-app/nope)" 'not found in site bundle.*expr_path=:2dn3hGlodHRwX2V4cHJkc2l0ZWdlMmUtYXBwYzwqPg==:'
 expect "  ...at the no-site wildcard" "$(at_host app.example /site/nope/)" 'not found in site bundle.*expr_path=:2dn3g2lodHRwX2V4cHJkc2l0ZWM8Kj4=:'
 expect "the index keeps its place at the verifying gateway, beside the domain's root" "$(at_gateway /)" '^ic-git +repos: .*e2e-app.* 200$'
+# The canister's own answers are certified for its own host alone, with
+# the Host covered as a domain's are (certify.rs `here`): an answer
+# certified there cannot be passed off at a domain, or at a spelling of
+# the canister's host that is not its own. Until 2026-12 they covered
+# the response alone, at any Host.
+expect "  ...certified by its Host" "$(at_host "$NHOST" /)" 'certified_request_headers:\[\\"host\\"\].*"IC-Certificate"'
+refuse "  ...and given no certificate at another spelling of the canister's host" "$(at_host "$G.icp1.io" /)" '"IC-Certificate"'
+expect "  ...which the verifying gateway refuses there" "$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:$PORT/?canisterId=$G")" '^5[0-9][0-9]$'
+expect "  ...as it does a site's page" "$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:$PORT/site/e2e-app/b.txt?canisterId=$G")" '^5[0-9][0-9]$'
+expect "  ...while the domains file, the same on every host, passes" "$(flat "$(curl -s -w ' %{http_code}' "http://localhost:$PORT/.well-known/ic-domains?canisterId=$G")")" '^app.example www.app.example +200$'
 expect "  ...and the domain's page is, there, the canister host's 404" "$(at_gateway /index.html)" '^not found +404$'
 expect "the site at its domain, from its root" "$(at_host app.example /)" "X-Ic-Git-Commit\"; \"$TIP\".*status_code = 200"
 expect "  ...with its port, a blob of it" "$(at_host www.app.example:443 /index.html)" 'X-Ic-Git-Path"; "site/index.html".*status_code = 200'
