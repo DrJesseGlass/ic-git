@@ -28,6 +28,16 @@
 //! domain's `/` is told from another's, and from the canister host's own
 //! index at `/`, by the Host the certificate covers.
 //!
+//! A file past one answer is served in chunks (site.rs `CHUNK`), and each
+//! is certified on its own, at the file's URL, for each host and method:
+//! the first is the URL's own entry, the answer to a request without
+//! `Range`; each next one is certified with the request's `Range` in the
+//! hash too (`chunk_cel`), the `Range` the verifying gateway sends for it,
+//! and every entry covers the `Content-Range` that places a chunk in the
+//! file. Each chunk counts as a file against the caps. A site's miss is
+//! its fallback page, where its bundle has one (site.rs `FALLBACK_PAGE`),
+//! certified with 200 where its 404 would be.
+//!
 //! Nothing is declared uncertified. The protocol's "no certification"
 //! expression holds for every Host: the gateway would pass anything at
 //! that path, at the canister host and at every domain alike, where the
@@ -111,7 +121,7 @@
 //! a site is; what is left of it goes on in the steps.
 //! `sites_to_certify` says how many wait. Each URL is certified with the
 //! answer `serve` builds for it, from the blob one walk of the bundle
-//! found there (site.rs `Bundle::answer`), so the certified bytes and
+//! found there (site.rs `Bundle::answers`), so the certified bytes and
 //! the served bytes are one function's answer. Body hashes are kept by
 //! blob, so a push that changes one file hashes one file.
 
@@ -164,9 +174,19 @@ pub const DOMAIN_ENTRY_CAP: usize = 6_000;
 pub const CROSS_CAP: usize = 4_000;
 
 /// The response headers the certificate covers: what a client reads. The
-/// body and the status are always covered.
-const CERTIFIED_HEADERS: [&str; 7] =
-    ["Content-Type", "Cache-Control", "Location", "X-Ic-Git-Repo", "X-Ic-Git-Commit", "X-Ic-Git-Path", "Content-Security-Policy"];
+/// body and the status are always covered. `Content-Range` places a
+/// chunk's bytes in the whole (site.rs `CHUNK`): a gateway that reads it
+/// uncertified could be made to put a chunk where another belongs.
+const CERTIFIED_HEADERS: [&str; 8] = [
+    "Content-Type",
+    "Cache-Control",
+    "Location",
+    "X-Ic-Git-Repo",
+    "X-Ic-Git-Commit",
+    "X-Ic-Git-Path",
+    "Content-Security-Policy",
+    "Content-Range",
+];
 
 /// The methods a domain's entries are made for: the request's method is
 /// in its hash.
@@ -216,6 +236,21 @@ const TEST_ID: &str = "rrkah-fqaaa-aaaaa-aaaaq-cai";
 /// The canister host's certification of one answer: an entry for each of
 /// its hosts and methods (`here`, `METHODS`), keyed by them.
 type Certs = BTreeMap<(String, String), HttpCertification>;
+
+/// The canister host's certification of a chunk past the first (site.rs
+/// `CHUNK`): as `certify_here`, with the request's `Range` in the hash.
+fn certify_here_chunk(mut res: HttpResponse, body_hash: Option<[u8; 32]>, start: usize) -> Certs {
+    set_expression(&mut res, chunk_text());
+    let mut out = Certs::new();
+    for host in here() {
+        for method in METHODS {
+            if let Some(c) = certify_chunk(method, "/", host, start, &res, body_hash) {
+                out.insert((host.clone(), method.to_string()), c);
+            }
+        }
+    }
+    out
+}
 
 /// An answer of the canister host's, certified as it is served there:
 /// with the full expression, for each of its hosts and methods.
@@ -268,6 +303,23 @@ fn full_cel() -> &'static DefaultFullCelExpression<'static> {
     })
 }
 
+/// The form of a chunk past the first: the request's `Range` is in the
+/// hash too, as the gateway asks for each next chunk (site.rs
+/// `chunk_asked`), so each chunk is the answer to its own request. The
+/// first chunk is the answer to a request without `Range` and has the
+/// path's own entry, in the full form.
+fn chunk_cel() -> &'static DefaultFullCelExpression<'static> {
+    static CEL: OnceLock<DefaultFullCelExpression<'static>> = OnceLock::new();
+    CEL.get_or_init(|| {
+        DefaultCelBuilder::full_certification()
+            .with_request_headers(vec!["host", "range"])
+            .with_response_certification(DefaultResponseCertification::certified_response_headers(
+                CERTIFIED_HEADERS.to_vec(),
+            ))
+            .build()
+    })
+}
+
 fn cel_text() -> &'static str {
     static TEXT: OnceLock<String> = OnceLock::new();
     TEXT.get_or_init(|| cel().to_string())
@@ -276,6 +328,11 @@ fn cel_text() -> &'static str {
 fn full_text() -> &'static str {
     static TEXT: OnceLock<String> = OnceLock::new();
     TEXT.get_or_init(|| full_cel().to_string())
+}
+
+fn chunk_text() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| chunk_cel().to_string())
 }
 
 /// The header every certified response carries, naming what its
@@ -298,6 +355,9 @@ pub enum Kind {
     Response,
     /// The response, at its path, for the request's Host and method.
     Full,
+    /// A chunk past the first, at its path, for the request's Host,
+    /// method and `Range`.
+    Chunk,
 }
 
 impl Kind {
@@ -305,6 +365,7 @@ impl Kind {
         match self {
             Kind::Response => cel_text(),
             Kind::Full => full_text(),
+            Kind::Chunk => chunk_text(),
         }
     }
 }
@@ -314,8 +375,11 @@ impl Kind {
 struct Domain {
     /// (host, method, path): each URL of the site.
     exact: BTreeMap<(String, String, String), HttpCertification>,
-    /// (host, method): the site's 404 for every other path, at the root
-    /// wildcard.
+    /// (host, method, path): the chunks past the first of each URL
+    /// answered in chunks (site.rs `CHUNK`), the second first.
+    chunks: BTreeMap<(String, String, String), Vec<HttpCertification>>,
+    /// (host, method): the site's miss for every other path, at the root
+    /// wildcard: its fallback page or its 404 (site.rs `miss`).
     miss: BTreeMap<(String, String), HttpCertification>,
     /// The site has more pages than are certified at its domains
     /// (`fits`): it has no page there, and its 404 is `site::too_large`,
@@ -328,6 +392,9 @@ struct State {
     /// Exact URLs at the canister host: every file and directory of
     /// every certified site, and the index at `/`.
     exact: BTreeMap<String, Certs>,
+    /// The chunks past the first of each such URL answered in chunks
+    /// (site.rs `CHUNK`), the second first.
+    chunks: BTreeMap<String, Vec<Certs>>,
     /// The domains file, `/.well-known/ic-domains`: the same answer on
     /// every host, the domains' and any the gateways have, so its entry
     /// covers the response alone.
@@ -352,7 +419,8 @@ struct State {
     /// (host, method, prefix): each domain's 404 at the canister host's
     /// wildcards, `/site` and each `/site/<repo>`.
     cross_wild: Cross,
-    /// The sha256 of each blob served, by oid.
+    /// The sha256 of each blob served, by oid, and of each chunk of one
+    /// answered in chunks, by oid and chunk.
     bodies: BTreeMap<Vec<u8>, [u8; 32]>,
     /// The sites a rebuild has not reached, with no entries until their
     /// turn, and the sites a domain move sent back to it, which keep theirs
@@ -381,6 +449,15 @@ struct Work {
     next: usize,
     /// The site's domains, when its pages are certified at them.
     hosts: Vec<String>,
+    /// The chunks past the first of the pages certified so far: each
+    /// counts as a page against the caps (`SITE_FILE_CAP`,
+    /// `DOMAIN_ENTRY_CAP`), which the walk of the bundle counted without
+    /// them, since a blob's size is known only once it is read.
+    extra: usize,
+    /// The chunks took the site past `SITE_FILE_CAP`: it has no entries
+    /// at the canister host, as if its pages had (`over`), and `finish`
+    /// has nothing to close.
+    over: bool,
 }
 
 /// What a rebuild may spend of the message that starts it, at install
@@ -391,8 +468,10 @@ pub const IN_UPGRADE: u64 = 100_000_000_000;
 
 /// What a rebuild may spend of an update's message or a timer's: half of
 /// their 40 billion. The half left is for the page in hand when the
-/// budget ends (at most a body of `site::MAX_BODY`, under half a
-/// billion) and for the shadows and crosses after it (`between`).
+/// budget ends (at most a blob of `site::MAX_FILE`, inflated and hashed
+/// chunk by chunk in under eight billion: a 9.96 MB one is 2.3 billion,
+/// measured, and 1.2 billion once its hashes are kept) and for the
+/// shadows and crosses after it (`between`).
 pub const IN_UPDATE: u64 = 20_000_000_000;
 
 /// How far a step of a rebuild may go: to an instruction count of its
@@ -478,11 +557,25 @@ fn cert_response(res: &HttpResponse) -> CertResponse<'_> {
 /// The request a domain's entry is made for: the method and the Host,
 /// which are what its hash covers (the path is the tree's).
 fn request(method: &str, path: &str, host: &str) -> CertRequest<'static> {
+    request_with(method, path, vec![("host".to_string(), host.to_string())])
+}
+
+fn request_with(method: &str, path: &str, headers: Vec<(String, String)>) -> CertRequest<'static> {
     CertRequest::builder()
         .with_method(Method::from_bytes(method.as_bytes()).unwrap_or(Method::GET))
         .with_url(path.to_string())
-        .with_headers(vec![("host".to_string(), host.to_string())])
+        .with_headers(headers)
         .build()
+}
+
+/// The request for the chunk at byte `start`, as the gateway sends it:
+/// the method, the Host and `Range: bytes=<start>-`.
+fn chunk_request(method: &str, path: &str, host: &str, start: usize) -> CertRequest<'static> {
+    request_with(
+        method,
+        path,
+        vec![("host".to_string(), host.to_string()), ("range".to_string(), format!("bytes={start}-"))],
+    )
 }
 
 /// The certification of a response `serve` or its neighbours gave:
@@ -496,8 +589,17 @@ fn certify_full(method: &str, path: &str, host: &str, res: &HttpResponse, body_h
     HttpCertification::full(full_cel(), &request(method, path, host), &cert_response(res), body_hash).ok()
 }
 
-fn body_hash(s: &mut State, oid: &Oid, body: &[u8]) -> [u8; 32] {
-    let key = oid.as_slice().to_vec();
+fn certify_chunk(method: &str, path: &str, host: &str, start: usize, res: &HttpResponse, body_hash: Option<[u8; 32]>) -> Option<HttpCertification> {
+    HttpCertification::full(chunk_cel(), &chunk_request(method, path, host, start), &cert_response(res), body_hash).ok()
+}
+
+/// The body hash of a blob, or of its chunk `chunk` when it is answered
+/// in chunks, kept by oid (and chunk).
+fn body_hash(s: &mut State, oid: &Oid, chunk: Option<usize>, body: &[u8]) -> [u8; 32] {
+    let mut key = oid.as_slice().to_vec();
+    if let Some(i) = chunk {
+        key.extend_from_slice(&(i as u32).to_be_bytes());
+    }
     if let Some(h) = s.bodies.get(&key) {
         return *h;
     }
@@ -727,6 +829,15 @@ fn drop_hosts(s: &mut State, repo: &str, lost: &[String]) {
         }
         keep
     });
+    d.chunks.retain(|(host, _, path), cs| {
+        let keep = !lost.contains(host);
+        if !keep {
+            for c in cs.iter() {
+                delete(&exact_path(path), c);
+            }
+        }
+        keep
+    });
     d.miss.retain(|(host, _), c| {
         let keep = !lost.contains(host);
         if !keep {
@@ -859,6 +970,11 @@ fn clear(s: &mut State, repo: &str) -> bool {
     old.push(root);
     let mut had = false;
     for url in old {
+        if let Some(chunks) = s.chunks.remove(&url) {
+            for cs in &chunks {
+                delete_all(&exact_path(&url), cs);
+            }
+        }
         if let Some(cs) = s.exact.remove(&url) {
             delete_all(&HttpCertificationPath::exact(url), &cs);
             had = true;
@@ -870,14 +986,24 @@ fn clear(s: &mut State, repo: &str) -> bool {
     }
     if let Some(d) = s.domains.remove(repo) {
         had = true;
-        for ((_, _, path), c) in &d.exact {
-            delete(&HttpCertificationPath::exact(path.clone()), c);
-        }
-        for c in d.miss.values() {
-            delete(&HttpCertificationPath::wildcard(""), c);
-        }
+        unmake(&d);
     }
     had
+}
+
+/// Out of the tree with a site's entries at its domains.
+fn unmake(d: &Domain) {
+    for ((_, _, path), c) in &d.exact {
+        delete(&exact_path(path), c);
+    }
+    for ((_, _, path), cs) in &d.chunks {
+        for c in cs {
+            delete(&exact_path(path), c);
+        }
+    }
+    for c in d.miss.values() {
+        delete(&HttpCertificationPath::wildcard(""), c);
+    }
 }
 
 /// In with the new, for a site `clear` left with nothing: the walk of
@@ -911,7 +1037,7 @@ fn begin(s: &mut State, repo: &str) -> (bool, Option<Work>) {
     let Some(bundle) = bundle else {
         return (true, None);
     };
-    (true, Some(Work { repo: repo.to_string(), bundle, next: 0, hosts }))
+    (true, Some(Work { repo: repo.to_string(), bundle, next: 0, hosts, extra: 0, over: false }))
 }
 
 /// Whether a site of `pages` URLs is certified at `hosts` domains: each
@@ -958,14 +1084,39 @@ pub fn too_large_at_domains(repo: &str) -> bool {
 }
 
 /// Certify the pages of a site from where the work stands, until they
-/// are all in or the meter is spent after one. Whether they are all in.
+/// are all in or the meter is spent after one. Whether they are all in,
+/// or the site is past the cap (`Work::over`).
+///
+/// A page answered in chunks (site.rs `CHUNK`) has an entry for each
+/// chunk, host and method, at its path: the first, the answer to a
+/// request without `Range`, in the full form as any page's, and each
+/// next in the chunk form, with the request's `Range` in its hash. Each
+/// chunk counts as a page against the caps, so a site whose chunks take
+/// it past them is found out here, part-way through its pages: past
+/// `SITE_FILE_CAP` its entries go and it has none (`over`), as a site of
+/// that many pages has none; past `DOMAIN_ENTRY_CAP` its entries at its
+/// domains go and it answers `site::too_large` there (`refuse`), as a
+/// site of that many pages does.
 fn advance(s: &mut State, work: &mut Work, meter: &Meter) -> bool {
     let repo = &work.repo;
     while let Some(page) = work.bundle.pages.get(work.next) {
         work.next += 1;
         let sub = &page.sub;
-        let (mut res, blob) = work.bundle.answer(repo, page);
-        let hash = blob.map(|oid| body_hash(s, &oid, &res.body));
+        let (all, blob) = work.bundle.answers(repo, page);
+        let chunked = all.len() > 1;
+        work.extra += all.len() - 1;
+        let count = work.bundle.pages.len().saturating_add(work.extra);
+        if count > s.cap {
+            over(s, work);
+            return true;
+        }
+        if !work.hosts.is_empty() && !fits(s, count, work.hosts.len()) {
+            if let Some(d) = s.domains.remove(repo) {
+                unmake(&d);
+            }
+            refuse(s, repo, &work.hosts);
+            work.hosts.clear();
+        }
         let moves = sub.is_empty() && blob.is_some();
         if moves {
             let url = format!("/site/{repo}");
@@ -973,24 +1124,44 @@ fn advance(s: &mut State, work: &mut Work, meter: &Meter) -> bool {
             insert_all(&HttpCertificationPath::exact(url.clone()), &cs);
             s.exact.insert(url, cs);
         }
-        // The canister host's answer is sandboxed (site.rs `SITE_SANDBOX`);
-        // a domain's, at the site's own origin, is not.
-        let cs = certify_here(site::sandboxed(res.clone()), hash);
-        if !cs.is_empty() {
-            for url in urls(repo, sub, moves) {
-                insert_all(&HttpCertificationPath::exact(url.clone()), &cs);
-                s.exact.insert(url, cs.clone());
+        let path = domain_url(sub);
+        for (i, mut res) in all.into_iter().enumerate() {
+            let hash = blob.map(|oid| body_hash(s, &oid, chunked.then_some(i), &res.body));
+            let start = i * site::CHUNK;
+            // The canister host's answer is sandboxed (site.rs
+            // `SITE_SANDBOX`); a domain's, at the site's own origin, is not.
+            let here = site::sandboxed(res.clone());
+            let cs = if i == 0 { certify_here(here, hash) } else { certify_here_chunk(here, hash, start) };
+            if cs.is_empty() {
+                continue;
             }
-            if !work.hosts.is_empty() {
-                set_expression(&mut res, full_text());
-                let path = domain_url(sub);
-                for host in &work.hosts {
-                    for method in METHODS {
-                        let Some(c) = certify_full(method, &path, host, &res, hash) else { continue };
-                        insert(&HttpCertificationPath::exact(path.clone()), &c);
-                        if let Some(d) = s.domains.get_mut(repo) {
-                            d.exact.insert((host.clone(), method.to_string(), path.clone()), c);
-                        }
+            for url in urls(repo, sub, moves) {
+                insert_all(&exact_path(&url), &cs);
+                if i == 0 {
+                    s.exact.insert(url, cs.clone());
+                } else {
+                    s.chunks.entry(url).or_default().push(cs.clone());
+                }
+            }
+            if work.hosts.is_empty() {
+                continue;
+            }
+            set_expression(&mut res, if i == 0 { full_text() } else { chunk_text() });
+            for host in &work.hosts {
+                for method in METHODS {
+                    let c = if i == 0 {
+                        certify_full(method, &path, host, &res, hash)
+                    } else {
+                        certify_chunk(method, &path, host, start, &res, hash)
+                    };
+                    let Some(c) = c else { continue };
+                    insert(&exact_path(&path), &c);
+                    let Some(d) = s.domains.get_mut(repo) else { continue };
+                    let key = (host.clone(), method.to_string(), path.clone());
+                    if i == 0 {
+                        d.exact.insert(key, c);
+                    } else {
+                        d.chunks.entry(key).or_default().push(c);
                     }
                 }
             }
@@ -1003,13 +1174,32 @@ fn advance(s: &mut State, work: &mut Work, meter: &Meter) -> bool {
     true
 }
 
+/// A site its chunks took past `SITE_FILE_CAP`, part-way through its
+/// pages: out with what was made, and at its domains the one 404 that
+/// says so (`refuse`), as `begin` does for a site of that many pages.
+fn over(s: &mut State, work: &mut Work) {
+    clear(s, &work.repo);
+    let hosts = site::get_config(&work.repo).map(|c| c.domains).unwrap_or_default();
+    if !hosts.is_empty() {
+        refuse(s, &work.repo, &hosts);
+    }
+    work.hosts.clear();
+    work.over = true;
+}
+
 /// Every page of the site has its entries: the 404 for the rest takes
 /// the wildcard's place, and at its domains the root's.
 fn finish(s: &mut State, work: Work) {
+    if work.over {
+        return;
+    }
     let repo = &work.repo;
     let wild = wildcard_path(&format!("/site/{repo}"));
     let mut miss = site::miss(repo);
-    let cs = certify_here(site::sandboxed(miss.clone()), None);
+    // The miss may be the site's fallback page (site.rs `FALLBACK_PAGE`),
+    // of up to `site::MAX_BODY`: hashed once for all its entries.
+    let hash: Option<[u8; 32]> = Some(Sha256::digest(&miss.body).into());
+    let cs = certify_here(site::sandboxed(miss.clone()), hash);
     if let Some(old) = s.sites.insert(repo.to_string(), cs.clone()) {
         delete_all(&wild, &old);
     }
@@ -1018,7 +1208,7 @@ fn finish(s: &mut State, work: Work) {
         set_expression(&mut miss, full_text());
         for host in &work.hosts {
             for method in METHODS {
-                let Some(c) = certify_full(method, "/", host, &miss, None) else { continue };
+                let Some(c) = certify_full(method, "/", host, &miss, hash) else { continue };
                 insert(&HttpCertificationPath::wildcard(""), &c);
                 if let Some(d) = s.domains.get_mut(repo) {
                     d.miss.insert((host.clone(), method.to_string()), c);
@@ -1223,8 +1413,11 @@ fn site_wildcards(path: &str) -> Vec<String> {
 /// There is no entry that declares no certification: what has no entry
 /// of its own (the API, the git protocol, a site not yet certified) is
 /// refused by the verifying gateway, at every host, rather than passed
-/// unverified at all of them.
-fn lookup(path: &str, host: Option<&str>, method: &str) -> Option<(HttpCertificationPath<'static>, HttpCertification, Kind)> {
+/// unverified at all of them. A request for a chunk past the first
+/// (`chunk`, site.rs `chunk_asked`) is answered by that chunk's entry at
+/// a URL answered in chunks, for its Host and method; anywhere else its
+/// `Range` is not read, and its entry is the path's as for any request.
+fn lookup(path: &str, host: Option<&str>, method: &str, chunk: usize) -> Option<(HttpCertificationPath<'static>, HttpCertification, Kind)> {
     STATE.with(|s| {
         let s = s.borrow();
         // The domains file is answered on every host, the same.
@@ -1238,6 +1431,9 @@ fn lookup(path: &str, host: Option<&str>, method: &str) -> Option<(HttpCertifica
             let name = site::host_name(sent);
             let d = s.domains.get(&repo).filter(|_| sent == name)?;
             let key = (name.clone(), method.to_string(), path.to_string());
+            if let Some(c) = d.chunks.get(&key).and_then(|cs| cs.get(chunk.wrapping_sub(1))) {
+                return Some((exact_path(path), *c, Kind::Chunk));
+            }
             if let Some(c) = d.exact.get(&key).or_else(|| s.cross.get(&key)) {
                 return Some((exact_path(path), *c, Kind::Full));
             }
@@ -1257,6 +1453,9 @@ fn lookup(path: &str, host: Option<&str>, method: &str) -> Option<(HttpCertifica
         }
         let key = (sent.to_string(), method.to_string());
         let at = |cs: &Certs| cs.get(&key).copied();
+        if let Some(c) = s.chunks.get(path).and_then(|all| all.get(chunk.wrapping_sub(1))).and_then(at) {
+            return Some((exact_path(path), c, Kind::Chunk));
+        }
         if let Some(c) = s.exact.get(path).or_else(|| s.shadow.get(path)).and_then(at) {
             return Some((exact_path(path), c, Kind::Full));
         }
@@ -1275,8 +1474,8 @@ fn lookup(path: &str, host: Option<&str>, method: &str) -> Option<(HttpCertifica
 /// The witness for a request: the expression path the header names, the
 /// pruned tree, and what the entry covers. `None` where there is no
 /// entry for it (`lookup`).
-pub(crate) fn witness(path: &str, host: Option<&str>, method: &str) -> Option<(Vec<String>, HashTree, Kind)> {
-    let (entry_path, c, kind) = lookup(path, host, method)?;
+pub(crate) fn witness(path: &str, host: Option<&str>, method: &str, chunk: usize) -> Option<(Vec<String>, HashTree, Kind)> {
+    let (entry_path, c, kind) = lookup(path, host, method, chunk)?;
     let entry = HttpCertificationTreeEntry::new(&entry_path, &c);
     let tree = TREE.with(|t| t.borrow().witness(&entry, path).ok())?;
     Some((entry_path.to_expr_path(), tree, kind))
@@ -1290,11 +1489,12 @@ pub(crate) fn witness(path: &str, host: Option<&str>, method: &str) -> Option<(V
 /// request, which the gateway checks the response against: a response
 /// that is not the one certified there (the API's, at the root
 /// wildcard's 404) fails that check, and one with no entry at all gets
-/// neither header, and fails it too.
-pub fn attach(url: &str, host: Option<&str>, method: &str, res: &mut HttpResponse) {
+/// neither header, and fails it too. `range` is the request's `Range`
+/// header, which names the chunk asked for (site.rs `chunk_asked`).
+pub fn attach(url: &str, host: Option<&str>, method: &str, range: Option<&str>, res: &mut HttpResponse) {
     let Some(cert) = data_certificate() else { return };
     let path = ic_dev_kit_rs::http::extract_path(url);
-    let Some((expr_path, tree, kind)) = witness(path, host, method) else { return };
+    let Some((expr_path, tree, kind)) = witness(path, host, method, site::chunk_asked(range)) else { return };
     set_expression(res, kind.text());
     res.headers.push(certificate_header(&cert, &tree, &expr_path));
 }
@@ -1427,8 +1627,8 @@ mod tests {
         TREE.with(|t| leaves(t.borrow().as_hash_tree().as_ref(), &mut Vec::new(), &mut in_tree));
         STATE.with(|s| {
             let s = s.borrow();
-            let domains: Vec<_> = s.domains.iter().map(|(r, d)| (r, &d.exact, &d.miss)).collect();
-            (in_tree, vec![format!("{:?}", s.exact), format!("{:?}", s.sites), format!("{domains:?}"), format!("{:?}", s.shadow), format!("{:?}", s.cross), format!("{:?}", s.cross_wild)])
+            let domains: Vec<_> = s.domains.iter().map(|(r, d)| (r, &d.exact, &d.chunks, &d.miss)).collect();
+            (in_tree, vec![format!("{:?}", s.exact), format!("{:?}", s.chunks), format!("{:?}", s.sites), format!("{domains:?}"), format!("{:?}", s.shadow), format!("{:?}", s.cross), format!("{:?}", s.cross_wild)])
         })
     }
 
@@ -1441,18 +1641,18 @@ mod tests {
     }
 
     fn proves_at(path: &str, host: Option<&str>, method: &str, expr: &[&str]) -> bool {
-        let (expr_path, tree, _) = witness(path, host, method).expect("a witness");
+        let (expr_path, tree, _) = witness(path, host, method, 0).expect("a witness");
         tree.digest() == root() && expr_path == expr
     }
 
     fn kind_at(path: &str, host: Option<&str>, method: &str) -> Kind {
-        witness(path, host, method).expect("a witness").2
+        witness(path, host, method, 0).expect("a witness").2
     }
 
     /// The entry for a request that has one: every request at the
     /// canister host does.
     fn entry(path: &str, host: Option<&str>, method: &str) -> (HttpCertificationPath<'static>, HttpCertification, Kind) {
-        lookup(path, host, method).expect("an entry")
+        lookup(path, host, method, 0).expect("an entry")
     }
 
     /// The canister's 404, at the root wildcard.
@@ -1478,7 +1678,7 @@ mod tests {
         set_expression(&mut res, full_text());
         let path = domain_url(sub);
         let hash = Some(Sha256::digest(&res.body).into());
-        let Some((_, c, kind)) = lookup(&path, Some(host), method) else { return false };
+        let Some((_, c, kind)) = lookup(&path, Some(host), method, 0) else { return false };
         kind == Kind::Full && certify_full(method, &path, host, &res, hash) == Some(c)
     }
 
@@ -1712,7 +1912,7 @@ mod tests {
             for sent in [format!("{host}:443"), host.to_uppercase(), format!("{host}.")] {
                 assert_eq!(site::repo_for_host(Some(&sent)).as_deref(), Some(repo), "{sent}");
                 for path in ["/", "/docs/a.txt", "/nope"] {
-                    assert!(lookup(path, Some(&sent), "GET").is_none(), "{sent} {path}");
+                    assert!(lookup(path, Some(&sent), "GET", 0).is_none(), "{sent} {path}");
                 }
             }
         }
@@ -1722,7 +1922,7 @@ mod tests {
         assert_ne!(web, other);
         // A host that is nobody's domain and not the canister's own has
         // no entry: what is served there is refused.
-        assert!(lookup("/", Some("nobody.example"), "GET").is_none());
+        assert!(lookup("/", Some("nobody.example"), "GET", 0).is_none());
         assert_eq!(kind_at("/", HERE, "GET"), Kind::Full);
         // The canister host keeps every path the domains took: its index
         // at /, certified beside the domains' roots; its 404 at their
@@ -1789,7 +1989,7 @@ mod tests {
     /// path and every longer wildcard shown absent by the witness.
     fn most_specific(path: &str, host: Option<&str>, method: &str) -> bool {
         use ic_certification::SubtreeLookupResult;
-        let (expr, tree, _) = witness(path, host, method).expect("a witness");
+        let (expr, tree, _) = witness(path, host, method, 0).expect("a witness");
         if tree.digest() != root() {
             return false;
         }
@@ -2003,6 +2203,164 @@ mod tests {
         assert_eq!(misses(), (true, true, true));
     }
 
+    /// A site of a script of three chunks (site.rs `CHUNK`), an index and
+    /// a fallback page, at the root, with a domain.
+    fn big_site(repo: &str, domain: &str) -> Vec<u8> {
+        store::create_repo(repo).unwrap();
+        crate::mirror::ungated_for_tests(repo);
+        let bytes: Vec<u8> = (0..2 * site::CHUNK + 7).map(|i| (i % 251) as u8).collect();
+        let big = store::put_object(ObjectType::Blob, &bytes);
+        let index = store::put_object(ObjectType::Blob, b"<div id=root></div>");
+        let root = tree(&[("100644", "200.html", &index), ("100644", "app.js", &big), ("100644", "index.html", &index)]);
+        commit(repo, &root);
+        site::set_config(repo, String::new()).unwrap();
+        site::set_domains(repo, vec![domain.into()], vec![domain.into()]).unwrap();
+        bytes
+    }
+
+    /// The gateway's request for a chunk, and the entry for it: whether
+    /// the answer is the one certified there, as the gateway checks it,
+    /// at the canister host (`url` from `/site`) or at a domain.
+    fn chunk_certified(url: &str, host: &str, method: &str, chunk: usize, res: &HttpResponse) -> bool {
+        let Some((at, c, kind)) = lookup(url, Some(host), method, chunk) else { return false };
+        if at != exact_path(url) {
+            return false;
+        }
+        let mut res = res.clone();
+        let hash = Some(Sha256::digest(&res.body).into());
+        if chunk == 0 {
+            set_expression(&mut res, full_text());
+            kind == Kind::Full && certify_full(method, url, host, &res, hash) == Some(c)
+        } else {
+            set_expression(&mut res, chunk_text());
+            kind == Kind::Chunk && certify_chunk(method, url, host, chunk * site::CHUNK, &res, hash) == Some(c)
+        }
+    }
+
+    /// A file past one answer is certified chunk by chunk, for each host
+    /// and method: the first chunk with the path's own entry, each next
+    /// one for the request with its `Range`, its `Content-Range` among
+    /// what is certified. A chunk given for another's request, or with
+    /// another's `Content-Range`, is not the one certified there. Each
+    /// has its witness. A `Range` at a page answered whole is not read.
+    #[test]
+    fn a_file_past_one_answer_is_certified_chunk_by_chunk() {
+        let bytes = big_site("big", "big.example");
+        rebuild();
+        let here = HERE.unwrap();
+        let mut whole = Vec::new();
+        for chunk in 0..3 {
+            let range = format!("bytes={}-", chunk * site::CHUNK);
+            let asked = site::chunk_asked((chunk > 0).then_some(range.as_str()));
+            assert_eq!(asked, chunk);
+            let at_here = site::serve_url_chunk("/site/big/app.js", asked).unwrap();
+            let at_domain = site::serve_at_domain_chunk("big", "app.js", asked);
+            assert_eq!(at_here.status_code, 206);
+            whole.extend_from_slice(&at_domain.body);
+            for method in METHODS {
+                assert!(chunk_certified("/site/big/app.js", here, method, chunk, &at_here), "{chunk} {method}");
+                assert!(chunk_certified("/app.js", "big.example", method, chunk, &at_domain), "{chunk} {method}");
+                let (expr, tree, kind) = witness("/app.js", Some("big.example"), method, chunk).expect("a witness");
+                assert_eq!((tree.digest(), expr.as_slice(), kind == Kind::Chunk), (root(), ["http_expr", "app.js", "<$>"].map(String::from).as_slice(), chunk > 0));
+            }
+        }
+        assert_eq!(whole, bytes);
+        // Another chunk's body, or its place, for chunk 2's request.
+        let one = site::serve_url_chunk("/site/big/app.js", 1).unwrap();
+        assert!(!chunk_certified("/site/big/app.js", here, "GET", 2, &one));
+        let mut moved = site::serve_url_chunk("/site/big/app.js", 2).unwrap();
+        for (k, v) in moved.headers.iter_mut() {
+            if k == "Content-Range" {
+                *v = format!("bytes {}-{}/{}", site::CHUNK, 2 * site::CHUNK + 6, bytes.len());
+            }
+        }
+        assert!(!chunk_certified("/site/big/app.js", here, "GET", 2, &moved));
+        // The canister host's chunk is not the domain's (the sandbox).
+        let domain_two = site::serve_at_domain_chunk("big", "app.js", 2);
+        assert!(!chunk_certified("/site/big/app.js", here, "GET", 2, &domain_two));
+        // A Range at a page answered whole: the page's entry, for any.
+        let index = site::serve_url("/site/big/index.html").unwrap();
+        assert_eq!(lookup("/site/big/index.html", HERE, "GET", 1), lookup("/site/big/index.html", HERE, "GET", 0));
+        assert!(chunk_certified("/site/big/index.html", here, "GET", 0, &index));
+        // Entries for the file: 3 chunks x 2 methods at the canister host
+        // (one host here) and at the domain; the chunks past the first
+        // are kept apart from the path's own entry.
+        STATE.with(|s| {
+            let s = s.borrow();
+            assert_eq!(s.chunks["/site/big/app.js"].iter().map(|cs| cs.len()).sum::<usize>(), 4);
+            let d = &s.domains["big"];
+            assert_eq!(d.chunks.values().map(|cs| cs.len()).sum::<usize>(), 4);
+            assert_eq!(d.chunks.len(), 2);
+        });
+        // A change of the file takes its chunk entries with it: the tree
+        // is the one a rebuild makes of the site that is left.
+        let small = store::put_object(ObjectType::Blob, b"small");
+        let index = store::put_object(ObjectType::Blob, b"<div id=root></div>");
+        commit("big", &tree(&[("100644", "200.html", &index), ("100644", "app.js", &small), ("100644", "index.html", &index)]));
+        site_changed("big");
+        let changed = held();
+        assert!(STATE.with(|s| s.borrow().chunks.is_empty() && s.borrow().domains["big"].chunks.is_empty()));
+        rebuild();
+        assert_eq!(held(), changed);
+    }
+
+    /// Each chunk counts as a page against the caps: a site whose chunks
+    /// take it past `SITE_FILE_CAP` has no entries, as a site of that many
+    /// pages has none, even when found out part-way through its pages in
+    /// steps; past `DOMAIN_ENTRY_CAP`, it answers `site::too_large` at its
+    /// domains and keeps its entries at the canister host.
+    #[test]
+    fn chunks_count_against_the_caps() {
+        // Four pages (the bare root's two URLs are one) and two more
+        // chunks: six.
+        big_site("big", "big.example");
+        set_cap_for_tests(5);
+        pages_a_step(1);
+        super::rebuild(IN_UPDATE);
+        while step(IN_UPDATE) {}
+        assert!(STATE.with(|s| s.borrow().exact.keys().all(|url| !url.starts_with("/site/big"))));
+        assert!(STATE.with(|s| s.borrow().chunks.is_empty() && !s.borrow().sites.contains_key("big")));
+        assert!(!served_as_certified("/site/big/index.html"));
+        assert!(too_large_at_domains("big"));
+        assert!(served_at_domain_as_certified("big", "big.example", "GET", "app.js"));
+        assert!(lookup("/app.js", Some("big.example"), "GET", 1).is_some_and(|(_, _, k)| k == Kind::Full));
+        // At six, it fits; the domain's entries are 6 x 1 x 2 = 12.
+        set_cap_for_tests(6);
+        set_domain_cap_for_tests(11);
+        site_changed("big");
+        while step(IN_UPDATE) {}
+        assert!(served_as_certified("/site/big/index.html"));
+        assert!(chunk_certified("/site/big/app.js", HERE.unwrap(), "GET", 2, &site::serve_url_chunk("/site/big/app.js", 2).unwrap()));
+        assert!(too_large_at_domains("big"));
+        assert!(STATE.with(|s| s.borrow().domains["big"].chunks.is_empty() && s.borrow().domains["big"].exact.is_empty()));
+        set_domain_cap_for_tests(12);
+        site_changed("big");
+        while step(IN_UPDATE) {}
+        assert!(!too_large_at_domains("big"));
+        assert!(chunk_certified("/app.js", "big.example", "HEAD", 2, &site::serve_at_domain_chunk("big", "app.js", 2)));
+    }
+
+    /// A bundle's fallback page (site.rs `FALLBACK_PAGE`) is certified
+    /// where its 404 was: at the site's wildcard at the canister host and
+    /// at the root wildcard of each of its domains, with 200.
+    #[test]
+    fn a_fallback_page_is_certified_at_every_miss() {
+        big_site("spa", "spa.example");
+        rebuild();
+        for url in ["/site/spa/deep/link", "/site/spa/x/y/", "/site/spa/nope.js"] {
+            let res = site::serve_url(url).unwrap();
+            assert_eq!((res.status_code, res.body.as_slice()), (200, b"<div id=root></div>".as_slice()), "{url}");
+            assert!(served_as_certified(url), "{url}");
+            assert!(proves(url, &["http_expr", "site", "spa", "<*>"]), "{url}");
+        }
+        for method in METHODS {
+            for sub in ["deep/link", "x/y/", "nope.js"] {
+                assert_eq!(site::serve_at_domain("spa", sub).status_code, 200);
+                assert!(served_at_domain_as_certified("spa", "spa.example", method, sub), "{sub}");
+            }
+        }
+    }
+
     /// Three sites of seven pages, one with a domain, rebuilt three pages
     /// a step: the one with the domain first; what a step has not
     /// reached has no entry, and the verifying gateway refuses it, and
@@ -2032,7 +2390,7 @@ mod tests {
         }
         assert!(proves("/site/b/index.html", &["http_expr", "site", "<*>"]));
         assert!(served_at_domain_as_certified("b", "b.example", "GET", "app/main.js"));
-        assert!(lookup("/index.html", Some("b.example"), "GET").is_none());
+        assert!(lookup("/index.html", Some("b.example"), "GET", 0).is_none());
         // a and c wait: no entry, not even a 404 of their own.
         assert!(!served_as_certified("/site/a/index.html"));
         assert!(proves("/site/c/", &["http_expr", "site", "<*>"]));
@@ -2096,7 +2454,7 @@ mod tests {
         let c = Some("c.example");
         assert!(served_at_domain_as_certified("b", "b.example", "GET", "index.html"));
         for path in ["/", "/index.html", "/own.txt", "/nope"] {
-            assert!(lookup(path, c, "GET").is_none(), "{path}");
+            assert!(lookup(path, c, "GET", 0).is_none(), "{path}");
         }
         assert!(!served_at_domain_as_certified("c", "c.example", "GET", "own.txt"));
         // At the canister host its pages are refused too.
@@ -2393,11 +2751,11 @@ mod tests {
                 assert!(!in_tree(&path, &certify_full(method, url, "app.example", &full, hash).unwrap()), "{url}");
                 // Nor for another spelling of the canister's own.
                 for host in &elsewhere {
-                    assert!(lookup(url, Some(host), method).is_none(), "{host} {url}");
+                    assert!(lookup(url, Some(host), method, 0).is_none(), "{host} {url}");
                     assert!(!in_tree(&path, &certify_full(method, url, host, &full, hash).unwrap()), "{host} {url}");
                 }
             }
-            assert!(lookup(url, None, "GET").is_none(), "{url}");
+            assert!(lookup(url, None, "GET", 0).is_none(), "{url}");
         }
         // The domains file is the same answer on every host, and the one
         // entry that covers the response alone.
@@ -2654,7 +3012,7 @@ mod tests {
         // and what is served at the domain is refused.
         assert_eq!(site::host_of(Some("gone.example")), site::HostOf::Unheld);
         for path in ["/x", "/"] {
-            assert!(lookup(path, Some("gone.example"), "GET").is_none(), "{path}");
+            assert!(lookup(path, Some("gone.example"), "GET", 0).is_none(), "{path}");
         }
         site::set_domains("bare", vec![], vec![]).unwrap();
         assert!(STATE.with(|s| s.borrow().cross.is_empty()));

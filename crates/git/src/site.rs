@@ -17,8 +17,11 @@
 //! and the raw host passes it as before, where the clients verify by hash
 //! (the F2 story). One URL, one answer: `served` takes a bare blob path or
 //! a directory with or without its trailing slash, and anything else is
-//! the site's one miss, so the certified set is exactly the bundle. Blobs
-//! above the single-response cap are rejected rather than streamed.
+//! the site's one miss, so the certified set is exactly the bundle. A blob
+//! above the single-response cap (`MAX_BODY`), up to `MAX_FILE`, is
+//! answered in chunks, each certified (`chunk_asked`, docs/LARGE_SITES.md
+//! section 2); a larger one is refused. A bundle with a `200.html` at its
+//! root answers every miss with it (`FALLBACK_PAGE`).
 
 use crate::object;
 use crate::store::{self, ObjectType};
@@ -304,10 +307,71 @@ fn expressed(mut res: HttpResponse) -> HttpResponse {
 }
 
 /// Stay under the ~2 MiB ingress reply limit with headroom for headers.
-/// Bigger assets need the streaming rung. Public because the registry
-/// publisher must refuse to attest a body `serve` would answer 413 for --
-/// an attestation nobody can ever verify is worse than no attestation.
+/// A larger blob is answered in chunks of this size (`CHUNK`). Public
+/// because the registry publisher refuses to attest a body larger than
+/// one answer: its verifiers read a site's entrypoint whole.
 pub const MAX_BODY: usize = 1_900_000;
+
+/// The chunk a blob past `MAX_BODY` is answered in, as the verifying
+/// gateway reads it: the first chunk with status 206 and its
+/// `Content-Range` to a request without `Range`, and each next one to a
+/// request with `Range: bytes=<n>-`, `n` where the last ended, each
+/// certified on its own (certify.rs; DFINITY's asset certification answers
+/// the same way, dfinity/response-verification ic-asset-certification).
+pub const CHUNK: usize = MAX_BODY;
+
+/// The largest blob a site answers, in chunks: at most 18 of them. A
+/// chunk's answer inflates the whole blob it is cut from (the store keeps
+/// it deflated): measured (canbench 0.6, this workspace's release
+/// profile, 2026-12-11), any chunk of a 9.96 MB script is 1.09 billion
+/// instructions, about 110 a byte, so 32 MiB is about 3.7 billion of a
+/// query's 5 billion (docs/LARGE_SITES.md, "Measurements"). A larger blob
+/// is answered 413.
+pub const MAX_FILE: usize = 32 << 20;
+
+/// How many chunks a blob of `len` bytes is answered in: one for a blob
+/// answered whole, and for one past `MAX_FILE`, whose answer is the 413.
+pub(crate) fn chunks_of(len: usize) -> usize {
+    if len > MAX_BODY && len <= MAX_FILE {
+        len.div_ceil(CHUNK)
+    } else {
+        1
+    }
+}
+
+/// The chunk a request asks for by its `Range` header: `bytes=<n>-`
+/// exactly, as the verifying gateway asks for each chunk after the first,
+/// with `n` a whole number of chunks past 0 (no leading zero, no end).
+/// Anything else (no header, another form, an offset inside a chunk) is
+/// the first chunk's request: what a blob answered whole ignores, and
+/// what the first chunk is certified for, with no `Range` in its hash. A
+/// chunk past a blob's last is its first too (`answer`). One parse for
+/// the routers and for the certifier's lookup (certify.rs), so what is
+/// certified for a request is what is served to it.
+pub fn chunk_asked(range: Option<&str>) -> usize {
+    let Some(n) = range.and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.strip_suffix('-')) else {
+        return 0;
+    };
+    if n.is_empty() || n.len() > 12 || !n.bytes().all(|b| b.is_ascii_digit()) || n.starts_with('0') {
+        return 0;
+    }
+    match n.parse::<usize>() {
+        Ok(n) if n % CHUNK == 0 => n / CHUNK,
+        _ => 0,
+    }
+}
+
+/// The page of a site's bundle that answers every miss, with status 200,
+/// where it has one: `200.html` at the bundle's root, of at most
+/// `MAX_BODY` bytes (the convention of static hosts that serve
+/// single-page apps; a site copies its `index.html` there, which git
+/// stores once). Every miss gets it, a missing script among them, since
+/// the certification is by path prefix and cannot tell a page from an
+/// asset (docs/LARGE_SITES.md section 4). It is the commit's own: a
+/// governed repo's is approved with the rest of the commit, and a
+/// verifier reads it from the commit as it reads any page, by the
+/// `X-Ic-Git-Path` the answer names. Without one, a miss is the 404.
+pub const FALLBACK_PAGE: &str = "200.html";
 
 /// Byte offset of `needle` in `hay` at or after `from`.
 fn find_from(hay: &str, needle: &str, from: usize) -> Option<usize> {
@@ -1052,6 +1116,15 @@ fn content_type(path: &str) -> &'static str {
         "txt" | "md" => "text/plain; charset=utf-8",
         "woff2" => "font/woff2",
         "woff" => "font/woff",
+        "otf" => "font/otf",
+        "ttf" => "font/ttf",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
         _ => "application/octet-stream",
     }
 }
@@ -1070,13 +1143,61 @@ fn not_in_bundle() -> HttpResponse {
     plain(404, "not found in site bundle\n")
 }
 
-/// The 404 `serve` gives for a path the site does not answer: the one
-/// response certified for every such path of the site (certify.rs).
+/// What `serve` gives for a path the site does not answer: the one
+/// response certified for every such path of the site (certify.rs), its
+/// fallback page (`FALLBACK_PAGE`) or the 404.
 pub(crate) fn miss(repo: &str) -> HttpResponse {
-    expressed(match site_state(repo) {
-        Ok(_) => not_in_bundle(),
-        Err(res) => res,
-    })
+    match site_state(repo) {
+        Ok((cfg, commit)) => missed(repo, &cfg, &commit),
+        Err(res) => expressed(res),
+    }
+}
+
+/// The site's answer at a miss: its fallback page, or the 404.
+fn missed(repo: &str, cfg: &SiteConfig, commit: &store::Oid) -> HttpResponse {
+    fallback(repo, cfg, commit).unwrap_or_else(|| expressed(not_in_bundle()))
+}
+
+/// The bundle's fallback page (`FALLBACK_PAGE`), answered with 200, where
+/// it has one: a blob at the bundle's root no larger than one answer. Its
+/// size is read before its content, so a page too large is refused
+/// without being inflated, at every miss; and the last fallback answered
+/// is kept (`FALLBACK`), so that the certifier, which asks at every path a
+/// domain's site has (certify.rs `shadows`), and in order, reads a site's
+/// page once for all its misses rather than once for each.
+fn fallback(repo: &str, cfg: &SiteConfig, commit: &store::Oid) -> Option<HttpResponse> {
+    let path = in_bundle(cfg, FALLBACK_PAGE);
+    let oid = object::oid_at_path(commit, &path).ok()?;
+    let key = (repo.to_string(), *commit, path, oid);
+    if let Some(res) = FALLBACK.with(|f| f.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, res)| res.clone())) {
+        return res;
+    }
+    let res = store::get_object_stored(&oid)
+        .filter(|o| o.object_type == ObjectType::Blob && o.size as usize <= MAX_BODY)
+        .map(|o| {
+            #[cfg(test)]
+            FALLBACK_READS.with(|n| n.set(n.get() + 1));
+            answer(repo, commit, key.2.clone(), o.content(), oid, 0).0
+        });
+    FALLBACK.with(|f| *f.borrow_mut() = Some((key, res.clone())));
+    res
+}
+
+/// What a site's fallback answer is a function of: its repo, the commit
+/// served, the page's location in the commit's tree and its blob.
+type FallbackKey = (String, store::Oid, String, store::Oid);
+
+thread_local! {
+    /// The last fallback answered (`fallback`), with what it is a
+    /// function of: an object is never other than its id says, so the
+    /// answer stands for as long as the key does.
+    static FALLBACK: std::cell::RefCell<Option<(FallbackKey, Option<HttpResponse>)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The fallback pages read whole, for the tests.
+    static FALLBACK_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// What a site is serving from, or the 404 that says why not.
@@ -1104,12 +1225,7 @@ struct Resolved {
 /// config. One walk from the root -- a blob serves directly; a
 /// directory (including "" for the bundle root) serves the index.html inside.
 fn resolve_blob(commit: &store::Oid, cfg: &SiteConfig, path: &str) -> Option<Resolved> {
-    let rel = path.trim_matches('/');
-    let full = match (cfg.root.is_empty(), rel.is_empty()) {
-        (true, _) => rel.to_string(),
-        (false, true) => cfg.root.clone(),
-        (false, false) => format!("{}/{rel}", cfg.root),
-    };
+    let full = in_bundle(cfg, path);
     match object::node_at_path_oid(commit, &full) {
         Ok((oid, ObjectType::Blob, body)) => Some(Resolved { path: full, body, oid, index: false }),
         Ok((_, ObjectType::Tree, tree)) => object::tree_entries(&tree)
@@ -1126,6 +1242,16 @@ fn resolve_blob(commit: &store::Oid, cfg: &SiteConfig, path: &str) -> Option<Res
                 (ty == ObjectType::Blob).then_some(Resolved { path, body, oid, index: true })
             }),
         _ => None,
+    }
+}
+
+/// `path`'s location in the commit's tree: under the site's root.
+fn in_bundle(cfg: &SiteConfig, path: &str) -> String {
+    let rel = path.trim_matches('/');
+    match (cfg.root.is_empty(), rel.is_empty()) {
+        (true, _) => rel.to_string(),
+        (false, true) => cfg.root.clone(),
+        (false, false) => format!("{}/{rel}", cfg.root),
     }
 }
 
@@ -1154,14 +1280,27 @@ impl Bundle {
     /// One blob read where `served` reads the commit and each tree on the
     /// way again; a directory of 2,000 files was read 2,000 times. Where
     /// the entry is no blob (a tree no git writes), `served` is asked, as
-    /// it was for every page.
-    pub fn answer(&self, repo: &str, page: &Page) -> (HttpResponse, Option<store::Oid>) {
+    /// it was for every page. A blob answered in chunks (`CHUNK`) has an
+    /// answer for each chunk, in order, from one read of it; one past
+    /// `MAX_FILE` is answered 413 without being inflated.
+    pub fn answers(&self, repo: &str, page: &Page) -> (Vec<HttpResponse>, Option<store::Oid>) {
         if let Some(commit) = &self.commit {
-            if let Some((ObjectType::Blob, body)) = store::get_object_parsed(&page.oid) {
-                return answer(repo, commit, page.path.clone(), body, page.oid);
+            let stored = store::get_object_stored(&page.oid).filter(|o| o.object_type == ObjectType::Blob);
+            if stored.as_ref().is_some_and(|o| o.size as usize > MAX_FILE) {
+                return (vec![too_big()], None);
+            }
+            if let Some(body) = stored.map(|o| o.content()) {
+                let n = chunks_of(body.len());
+                if n > 1 {
+                    let all = (0..n).map(|i| chunk_answer(repo, commit, &page.path, &body, i)).collect();
+                    return (all, Some(page.oid));
+                }
+                let (res, blob) = answer(repo, commit, page.path.clone(), body, page.oid, 0);
+                return (vec![res], blob);
             }
         }
-        served(repo, &page.sub)
+        let (res, blob) = served(repo, &page.sub);
+        (vec![res], blob)
     }
 }
 
@@ -1648,6 +1787,11 @@ pub fn serve(repo: &str, path: &str) -> HttpResponse {
     served(repo, path).0
 }
 
+/// `serve`, for the chunk a request asks for (`chunk_asked`).
+pub fn serve_chunk(repo: &str, path: &str, chunk: usize) -> HttpResponse {
+    served_chunk(repo, path, chunk).0
+}
+
 /// GET at one of a site's own domains: `serve`'s answer, or, at every
 /// path of a site with more pages than are certified at its domains
 /// (certify.rs `too_large_at_domains`), `too_large`. A domain serves only
@@ -1655,10 +1799,15 @@ pub fn serve(repo: &str, path: &str) -> HttpResponse {
 /// answer there: a site's page with no entry is refused, and a domain
 /// has no raw host to read it at.
 pub fn serve_at_domain(repo: &str, path: &str) -> HttpResponse {
+    serve_at_domain_chunk(repo, path, 0)
+}
+
+/// `serve_at_domain`, for the chunk a request asks for (`chunk_asked`).
+pub fn serve_at_domain_chunk(repo: &str, path: &str, chunk: usize) -> HttpResponse {
     if crate::certify::too_large_at_domains(repo) {
         return too_large(repo);
     }
-    serve(repo, path)
+    serve_chunk(repo, path, chunk)
 }
 
 /// The one answer, at every path, of the domains of a site too large to
@@ -1696,8 +1845,13 @@ pub const SITE_SANDBOX: &str =
 /// except at `/site/<repo>` itself, the root with no trailing slash
 /// (`serve_bare`).
 pub fn serve_url(path: &str) -> Option<HttpResponse> {
+    serve_url_chunk(path, 0)
+}
+
+/// `serve_url`, for the chunk a request asks for (`chunk_asked`).
+pub fn serve_url_chunk(path: &str, chunk: usize) -> Option<HttpResponse> {
     let (repo, sub) = site_path(path)?;
-    Some(sandboxed(if sub.is_empty() && !path.ends_with('/') { serve_bare(repo) } else { serve(repo, sub) }))
+    Some(sandboxed(if sub.is_empty() && !path.ends_with('/') { serve_bare(repo) } else { serve_chunk(repo, sub, chunk) }))
 }
 
 /// `res` as the canister host's `/site` family answers it: with the
@@ -1735,6 +1889,13 @@ pub(crate) fn to_root(repo: &str) -> HttpResponse {
 /// `serve`, and the blob it answered with, for the certifier's body
 /// hashes (certify.rs).
 pub(crate) fn served(repo: &str, path: &str) -> (HttpResponse, Option<store::Oid>) {
+    served_chunk(repo, path, 0)
+}
+
+/// `served`, for a chunk (`chunk_asked`). A miss is no blob of the bundle
+/// whatever it answers with, the fallback page among them: `None`, as
+/// `serve_bare` and the certifier read it.
+fn served_chunk(repo: &str, path: &str, chunk: usize) -> (HttpResponse, Option<store::Oid>) {
     let (cfg, commit) = match site_state(repo) {
         Ok(s) => s,
         Err(res) => return (expressed(res), None),
@@ -1743,32 +1904,54 @@ pub(crate) fn served(repo: &str, path: &str) -> (HttpResponse, Option<store::Oid
     // is a miss, so that the certified set is exactly the bundle's files
     // and directories.
     if path.starts_with('/') || path.contains("//") {
-        return (expressed(not_in_bundle()), None);
+        return (missed(repo, &cfg, &commit), None);
     }
     let dir = path.ends_with('/');
     let Some(r) = resolve_blob(&commit, &cfg, path).filter(|r| r.index || !dir) else {
-        return (expressed(not_in_bundle()), None);
+        return (missed(repo, &cfg, &commit), None);
     };
-    answer(repo, &commit, r.path, r.body, r.oid)
+    answer(repo, &commit, r.path, r.body, r.oid, chunk)
 }
 
 /// The answer with a blob of the bundle: `served`'s, and the certifier's
-/// for a page of the bundle it walked (`Bundle::answer`), so that what is
+/// for a page of the bundle it walked (`Bundle::answers`), so that what is
 /// certified at a URL is what is served there.
-fn answer(repo: &str, commit: &store::Oid, path: String, body: Vec<u8>, oid: store::Oid) -> (HttpResponse, Option<store::Oid>) {
-    if body.len() > MAX_BODY {
-        return (expressed(plain(413, "file exceeds the single-response limit\n")), None);
+fn answer(repo: &str, commit: &store::Oid, path: String, body: Vec<u8>, oid: store::Oid, chunk: usize) -> (HttpResponse, Option<store::Oid>) {
+    if body.len() > MAX_FILE {
+        return (too_big(), None);
     }
-    let mut res = crate::git_response(200, content_type(&path), body);
-    // The provenance binding a verifier checks against the registry. Path is
-    // the actual location in the commit tree (site root and index.html
-    // fallback applied), so `git show <commit>:<path>` reproduces the body.
-    res.headers
-        .push(("X-Ic-Git-Repo".to_string(), repo.to_string()));
-    res.headers
-        .push(("X-Ic-Git-Commit".to_string(), store::oid_hex(commit)));
+    if body.len() > MAX_BODY {
+        let chunk = if chunk < chunks_of(body.len()) { chunk } else { 0 };
+        return (chunk_answer(repo, commit, &path, &body, chunk), Some(oid));
+    }
+    (provenance(crate::git_response(200, content_type(&path), body), repo, commit, path), Some(oid))
+}
+
+/// The answer for a blob past `MAX_FILE`.
+fn too_big() -> HttpResponse {
+    expressed(plain(413, &format!("file exceeds the largest a site serves, {MAX_FILE} bytes\n")))
+}
+
+/// One chunk of a blob past `MAX_BODY`: status 206, the chunk, and its
+/// place in the whole (`Content-Range`, which is certified: the gateway
+/// places the chunk's bytes by it).
+fn chunk_answer(repo: &str, commit: &store::Oid, path: &str, body: &[u8], chunk: usize) -> HttpResponse {
+    let start = chunk * CHUNK;
+    let end = (start + CHUNK).min(body.len());
+    let mut res = crate::git_response(206, content_type(path), body[start..end].to_vec());
+    res.headers.push(("Content-Range".to_string(), format!("bytes {start}-{}/{}", end - 1, body.len())));
+    provenance(res, repo, commit, path.to_string())
+}
+
+/// The provenance binding a verifier checks against the registry, and the
+/// expression. Path is the actual location in the commit tree (site root
+/// and index.html applied), so `git show <commit>:<path>` reproduces the
+/// body, whole or chunk by chunk.
+fn provenance(mut res: HttpResponse, repo: &str, commit: &store::Oid, path: String) -> HttpResponse {
+    res.headers.push(("X-Ic-Git-Repo".to_string(), repo.to_string()));
+    res.headers.push(("X-Ic-Git-Commit".to_string(), store::oid_hex(commit)));
     res.headers.push(("X-Ic-Git-Path".to_string(), path));
-    (expressed(res), Some(oid))
+    expressed(res)
 }
 
 #[cfg(test)]
@@ -1833,7 +2016,7 @@ mod tests {
     }
 
     /// The certifier's walk of a bundle answers at every page as `serve`
-    /// does there (`Bundle::answer`), with the site at the root and under
+    /// does there (`Bundle::answers`), with the site at the root and under
     /// a directory, and in trees git does not write: an empty name, a
     /// slash in one, a name twice (a file over a directory and the other
     /// way), an index.html that is a directory, a file's mode on a tree.
@@ -1885,30 +2068,33 @@ mod tests {
             // Each URL once.
             assert_eq!(subs.iter().collect::<std::collections::BTreeSet<_>>().len(), pages, "{site_root:?}: {subs:?}");
             for page in &bundle.pages {
-                let (walked, blob) = bundle.answer("walked", page);
-                let (asked, asked_blob) = served("walked", &page.sub);
-                let at = (site_root, &page.sub);
-                assert_eq!((walked.status_code, &walked.headers, &walked.body), (asked.status_code, &asked.headers, &asked.body), "{at:?}");
-                assert_eq!(blob, asked_blob, "{at:?}");
+                let (all, blob) = bundle.answers("walked", page);
+                for (i, walked) in all.iter().enumerate() {
+                    let (asked, asked_blob) = served_chunk("walked", &page.sub, i);
+                    let at = (site_root, &page.sub, i);
+                    assert_eq!((walked.status_code, &walked.headers, &walked.body), (asked.status_code, &asked.headers, &asked.body), "{at:?}");
+                    assert_eq!(blob, asked_blob, "{at:?}");
+                }
             }
         }
         for sub in ["linked", "gl", "gl/", "gl/index.html", "sub"] {
             assert_eq!(served("walked", sub).0.status_code, 404, "{sub}");
             assert!(!bundle("walked", 100).unwrap().pages.iter().any(|p| p.sub == sub), "{sub}");
         }
-        // And what it answers with is the bundle's own: a page, the 413,
+        // And what it answers with is the bundle's own: a page, a chunk,
         // the miss where no path leads.
         set_config("walked", String::new()).unwrap();
         let bundle = bundle("walked", 100).unwrap();
         let status = |sub: &str| {
             let page = bundle.pages.iter().find(|p| p.sub == sub).unwrap_or_else(|| panic!("no page {sub:?}"));
-            let (res, _) = bundle.answer("walked", page);
+            let (mut all, _) = bundle.answers("walked", page);
+            let res = all.swap_remove(0);
             (res.status_code, res.body)
         };
         assert_eq!(status("app/docs"), (200, b"docs".to_vec()));
         assert_eq!(status("app/x.js"), (200, b"x".to_vec()));
         assert_eq!(status("twice"), (200, b"first".to_vec()));
-        assert_eq!(status("big.bin").0, 413);
+        assert_eq!(status("big.bin").0, 206);
         assert_eq!(status("tree.txt"), (200, b"docs".to_vec()));
         assert!(!bundle.pages.iter().any(|p| p.sub.contains("only.txt")));
         // Past the cap: no bundle.
@@ -3253,6 +3439,193 @@ mod tests {
         assert_eq!(content_type("index.html"), "text/html; charset=utf-8");
         assert_eq!(content_type("a/b.wasm"), "application/wasm");
         assert_eq!(content_type("noext"), "application/octet-stream");
+        // What the Curve and Gitcoin builds ship beside their scripts.
+        for (path, ct) in [
+            ("modern-era-bold.otf", "font/otf"),
+            ("a.ttf", "font/ttf"),
+            ("ModernEra-Regular.woff", "font/woff"),
+            ("a.woff2", "font/woff2"),
+            ("sitemap.xml", "application/xml"),
+            ("terms.pdf", "application/pdf"),
+            ("a.webp", "image/webp"),
+            ("a.avif", "image/avif"),
+            ("a.mp4", "video/mp4"),
+            ("a.webm", "video/webm"),
+            ("a.mp3", "audio/mpeg"),
+        ] {
+            assert_eq!(content_type(path), ct, "{path}");
+        }
+    }
+
+    /// A site in a fresh repo of the files given, at the root.
+    fn site_of(repo: &str, files: &[(&str, &[u8])]) -> store::Oid {
+        store::create_repo(repo).unwrap();
+        crate::mirror::ungated_for_tests(repo);
+        let mut t = Vec::new();
+        let mut files = files.to_vec();
+        files.sort_by_key(|(name, _)| *name);
+        for (name, body) in files {
+            let oid = store::put_object(ObjectType::Blob, body);
+            t.extend_from_slice(format!("100644 {name}\0").as_bytes());
+            t.extend_from_slice(oid.as_slice());
+        }
+        let root = store::put_object(ObjectType::Tree, &t);
+        let commit = format!("tree {}\nauthor a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\n\nmsg\n", store::oid_hex(&root));
+        let commit = store::put_object(ObjectType::Commit, commit.as_bytes());
+        store::set_ref(repo, &store::head_target(repo).unwrap(), commit).unwrap();
+        set_config(repo, String::new()).unwrap();
+        commit
+    }
+
+    fn header<'a>(res: &'a HttpResponse, name: &str) -> Option<&'a str> {
+        res.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    /// The chunk a request names is the one the gateway asks for after
+    /// the first, `bytes=<n>-` at a chunk's start, and nothing else.
+    #[test]
+    fn the_chunk_asked_is_read_from_the_gateways_range_alone() {
+        let at = |n: usize| format!("bytes={n}-");
+        assert_eq!(chunk_asked(None), 0);
+        assert_eq!(chunk_asked(Some(&at(0))), 0);
+        assert_eq!(chunk_asked(Some(&at(CHUNK))), 1);
+        assert_eq!(chunk_asked(Some(&at(17 * CHUNK))), 17);
+        for other in [
+            at(CHUNK + 1),
+            at(CHUNK - 1),
+            format!("bytes=0{CHUNK}-"),
+            format!("bytes={CHUNK}-{}", 2 * CHUNK - 1),
+            format!("bytes=-{CHUNK}"),
+            format!("items={CHUNK}-"),
+            format!(" bytes={CHUNK}-"),
+            format!("bytes={CHUNK}-, {}-", 2 * CHUNK),
+            format!("bytes=+{CHUNK}-"),
+            "bytes=-".to_string(),
+            "bytes=99999999999999999999-".to_string(),
+        ] {
+            assert_eq!(chunk_asked(Some(&other)), 0, "{other}");
+        }
+    }
+
+    /// A file past one answer is served in chunks of `CHUNK`: 206 with
+    /// its place in the whole, the first to a request that names none,
+    /// and the chunks are the file. A chunk past the last is the first;
+    /// a file past `MAX_FILE` is the 413; one of `MAX_BODY` is whole.
+    #[test]
+    fn a_file_past_one_answer_is_served_in_chunks() {
+        let total = 2 * CHUNK + 7;
+        let big: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let edge = vec![7u8; MAX_BODY];
+        let commit = site_of("chunky", &[("app.js", &big), ("edge.bin", &edge), ("index.html", b"<h1>c</h1>")]);
+        let mut whole = Vec::new();
+        for i in 0..3 {
+            let res = serve_chunk("chunky", "app.js", i);
+            assert_eq!(res.status_code, 206, "{i}");
+            let start = i * CHUNK;
+            let end = (start + CHUNK).min(total) - 1;
+            assert_eq!(header(&res, "Content-Range"), Some(format!("bytes {start}-{end}/{total}").as_str()));
+            assert_eq!(header(&res, "Content-Type"), Some("text/javascript; charset=utf-8"));
+            assert_eq!(header(&res, "X-Ic-Git-Path"), Some("app.js"));
+            assert_eq!(header(&res, "X-Ic-Git-Commit"), Some(store::oid_hex(&commit).as_str()));
+            whole.extend_from_slice(&res.body);
+        }
+        assert_eq!(whole, big);
+        assert_eq!(serve("chunky", "app.js").body, serve_chunk("chunky", "app.js", 0).body);
+        assert_eq!(serve_chunk("chunky", "app.js", 3).body, serve_chunk("chunky", "app.js", 0).body);
+        assert_eq!(chunks_of(total), 3);
+        // At one answer's size, whole, and a Range changes nothing.
+        let res = serve_chunk("chunky", "edge.bin", 1);
+        assert_eq!((res.status_code, res.body.len(), header(&res, "Content-Range")), (200, MAX_BODY, None));
+        assert_eq!(chunks_of(MAX_BODY), 1);
+        assert_eq!(serve_chunk("chunky", "index.html", 1).body, b"<h1>c</h1>");
+        // The canister host and a domain answer the same chunks.
+        assert_eq!(serve_url_chunk("/site/chunky/app.js", 2).unwrap().body, serve_chunk("chunky", "app.js", 2).body);
+        assert_eq!(serve_at_domain_chunk("chunky", "app.js", 2).body, serve_chunk("chunky", "app.js", 2).body);
+        // Past `MAX_FILE`: refused, the walk of the bundle without
+        // inflating it.
+        assert_eq!(chunks_of(MAX_FILE), MAX_FILE.div_ceil(CHUNK));
+        assert_eq!(chunks_of(MAX_FILE + 1), 1);
+        site_of("huge", &[("huge.bin", &vec![0u8; MAX_FILE + 1])]);
+        assert_eq!(serve("huge", "huge.bin").status_code, 413);
+        let b = bundle("huge", 10).unwrap();
+        let (all, blob) = b.answers("huge", &b.pages[0]);
+        assert_eq!((all.len(), all[0].status_code, blob), (1, 413, None));
+    }
+
+    /// A bundle's `200.html` answers every miss with 200: a deep link of
+    /// a single-page app, at the canister host and at a domain, naming
+    /// itself as the path served. Without one, or with one too large for
+    /// one answer, a miss is the 404.
+    #[test]
+    fn a_fallback_page_answers_every_miss() {
+        let app = b"<div id=root></div>";
+        site_of("spa", &[("200.html", app), ("index.html", app), ("main.js", b"1")]);
+        for path in ["deep/link", "deep/link/", "nope.js", "main.js/", "a//b"] {
+            let res = serve("spa", path);
+            assert_eq!((res.status_code, res.body.as_slice()), (200, app.as_slice()), "{path}");
+            assert_eq!(header(&res, "X-Ic-Git-Path"), Some("200.html"), "{path}");
+            assert_eq!(miss("spa").body, res.body);
+        }
+        assert_eq!(serve_url("/site/spa/deep/link").unwrap().status_code, 200);
+        assert_eq!(serve_at_domain("spa", "deep/link").status_code, 200);
+        assert_eq!(serve("spa", "main.js").body, b"1");
+        // No fallback: the 404.
+        site_of("plain", &[("index.html", app)]);
+        assert_eq!(serve("plain", "deep/link").status_code, 404);
+        assert_eq!(miss("plain").status_code, 404);
+        // Too large for one answer: not a fallback.
+        site_of("wide", &[("200.html", &vec![b' '; MAX_BODY + 1]), ("index.html", app)]);
+        assert_eq!(serve("wide", "deep/link").status_code, 404);
+        // Under a site root, the root's own.
+        let mut root = Vec::new();
+        let page = store::put_object(ObjectType::Blob, b"under");
+        root.extend_from_slice(b"100644 200.html\0");
+        root.extend_from_slice(page.as_slice());
+        let dist = store::put_object(ObjectType::Tree, &root);
+        let mut top = Vec::new();
+        top.extend_from_slice(b"40000 dist\0");
+        top.extend_from_slice(dist.as_slice());
+        let top = store::put_object(ObjectType::Tree, &top);
+        let commit = format!("tree {}\nauthor a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\n\nmsg\n", store::oid_hex(&top));
+        let commit = store::put_object(ObjectType::Commit, commit.as_bytes());
+        store::set_ref("plain", &store::head_target("plain").unwrap(), commit).unwrap();
+        set_config("plain", "dist".into()).unwrap();
+        let res = serve("plain", "x/y");
+        assert_eq!((res.status_code, header(&res, "X-Ic-Git-Path")), (200, Some("dist/200.html")));
+    }
+
+    /// A fallback page is read once for every miss in a row, the
+    /// certifier's when it asks at each path a domain's site has; one too
+    /// large for an answer is never read whole; and a new page is read
+    /// as soon as it is the one served.
+    #[test]
+    fn a_fallback_page_is_read_once_and_one_too_large_never() {
+        let reads = || FALLBACK_READS.with(|n| n.get());
+        let app = b"<div id=root></div>";
+        site_of("spa", &[("200.html", app), ("index.html", app)]);
+        let first = serve_url("/site/spa/missing-0").unwrap();
+        for i in 1..200 {
+            let res = serve_url(&format!("/site/spa/missing-{i}")).unwrap();
+            assert_eq!((res.status_code, &res.headers, &res.body), (first.status_code, &first.headers, &first.body));
+        }
+        assert_eq!((first.status_code, reads()), (200, 1));
+        site_of("wide", &[("200.html", &vec![b' '; MAX_BODY + 1]), ("index.html", app)]);
+        for i in 0..200 {
+            assert_eq!(serve("wide", &format!("missing-{i}")).status_code, 404);
+        }
+        assert_eq!(reads(), 1);
+        // A push of another page: its own, read once.
+        let page = store::put_object(ObjectType::Blob, b"<p>new</p>");
+        let mut t = Vec::new();
+        t.extend_from_slice(b"100644 200.html\0");
+        t.extend_from_slice(page.as_slice());
+        let t = store::put_object(ObjectType::Tree, &t);
+        let commit = format!("tree {}\nauthor a <a@a> 0 +0000\ncommitter a <a@a> 0 +0000\n\nmsg\n", store::oid_hex(&t));
+        let commit = store::put_object(ObjectType::Commit, commit.as_bytes());
+        store::set_ref("spa", &store::head_target("spa").unwrap(), commit).unwrap();
+        assert_eq!(serve("spa", "deep").body, b"<p>new</p>");
+        assert_eq!(serve("spa", "deeper").body, b"<p>new</p>");
+        assert_eq!(reads(), 2);
     }
 
     /// The JS port (`readPage` in core/verifier.js) refuses the same pages,

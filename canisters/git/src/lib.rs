@@ -406,8 +406,18 @@ fn http_request(req: HttpRequest) -> HttpResponse {
     // too. Nothing is declared uncertified: an answer with no entry of
     // its own (the API, the git protocol) fails the verifying gateway's
     // check, and is read at the raw host.
-    certify::attach(&req.url, http::get_header(&req.headers, "host"), &req.method, &mut res);
+    certify::attach(
+        &req.url,
+        http::get_header(&req.headers, "host"),
+        &req.method,
+        http::get_header(&req.headers, "range"),
+        &mut res,
+    );
     res
+}
+
+fn chunk_asked(req: &HttpRequest) -> usize {
+    site::chunk_asked(http::get_header(&req.headers, "range"))
 }
 
 fn routed(req: &HttpRequest) -> HttpResponse {
@@ -440,8 +450,10 @@ fn routed(req: &HttpRequest) -> HttpResponse {
             ..
         } => http::upgrade_response(),
         Route::Rpc { repo, .. } => upload_pack(&repo, &req.body),
-        Route::Site { repo, path } => site::serve_at_domain(&repo, &path),
-        Route::SiteUrl { path } => site::serve_url(&path).unwrap_or_else(site::not_found),
+        // A file past one answer's size is answered in chunks, each to the
+        // request that names it by its Range (site.rs `chunk_asked`).
+        Route::Site { repo, path } => site::serve_at_domain_chunk(&repo, &path, chunk_asked(req)),
+        Route::SiteUrl { path } => site::serve_url_chunk(&path, chunk_asked(req)).unwrap_or_else(site::not_found),
         Route::Domains => site::domains_response(),
         Route::Api { url } => api_route(&url),
         Route::Index => site::index_response(),
