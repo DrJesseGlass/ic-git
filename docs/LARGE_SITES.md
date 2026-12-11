@@ -1,8 +1,9 @@
 # Large sites: serving a whole web app from ic-git
 
-Status: design, 2026-12-10. Built: leg 1, uploads (#266), and leg 2,
+Status: design, 2026-12-10. Built: leg 1, uploads (#266), leg 2,
 serving (2026-12-11: range chunks and the fallback page, sections 2
-and 4); the rest is design. The benchmark is
+and 4), and leg 3, site hosts (2026-12-11, section 1, "The site host");
+the rest is design. The benchmark is
 Curve's frontend (github.com/curvefi/curve-frontend, MIT, upstream
 commit d01f521e6b), built and tried locally only. Its bundle carries a
 clone detector that reports every copy served anywhere but
@@ -131,6 +132,32 @@ and for pages that use relative paths.
 - **Headers.** No sandbox: the origin is the site's own. The site's
   headers (a CSP among them) come from a file in the repo, as certified
   headers.
+
+Built 2026-12-11 (leg 3; docs/TENANCY.md, "Site hosts"), as above
+except:
+
+- The manifest is the commit's pages as the git canister walks them:
+  each URL, tree path, git blob id and size, hashed in order
+  (`ic_git_serve::host::manifest_hash`). Blobs are named by their git id
+  and checked against it by the site host once whole, so the git side
+  hashes nothing; the host keeps each chunk's sha256 as it takes it, so
+  certifying reads no body.
+- The host does not switch at `commit`: it certifies the next commit
+  beside the one it serves, in steps of 20 billion instructions (100
+  billion in an upgrade), and switches when that is done. Until then
+  the commit before is served whole, never a mix.
+- Top-ups are the authority's: its rent timer reads each host's
+  balance and sends cycles, charged to the owner, to one under the
+  floor. The git canister spends nothing of its own on a host; the
+  creation's cycles come with the authority's call.
+- The site's headers come from a `_headers` file at its root, in the
+  form static hosts use, for an allow-list of names
+  (`ic_git_serve::headers::SETTABLE`).
+- Who may turn one on: the owner or an operator, on governed repos too,
+  as `set_site_domains`: it chooses where the site is served, not what.
+- The record is `ic-git#site-host`, asked by the git canister after its
+  own `ic-git#git`, with the hash its code computes of the module it
+  carries (REPRODUCIBLE_BUILD.md, "The site host module").
 
 Considered and set aside:
 
@@ -449,9 +476,10 @@ The work, each leg one pull request, each usable alone:
    the bundle, section 4) and range chunks in the serving code (the git
    canister's `/site/` capped at 32 MiB a file), e2e through the local
    gateway.
-3. **Site hosts.** `canisters/site` on shared serving code; create,
-   copy, commit, upgrade and delete from the git canister; cycles from the
-   owner; the `ic-git#site-host` record from the release.
+3. **Site hosts.** Built 2026-12-11: `canisters/site` on shared serving
+   code (`crates/serve`); create, copy, commit, upgrade and delete from
+   the git canister; cycles from the owner; the `ic-git#site-host`
+   record from the release.
 4. **The verifier.** `judge` for site hosts, `/.well-known/ic-git-site`,
    the loader and both extensions; a core minor release and an extension
    release.
