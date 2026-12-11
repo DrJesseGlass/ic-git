@@ -273,6 +273,14 @@ struct StatusReply {
     cycles: candid::Nat,
 }
 
+/// What a site host holds, as the IC's `canister_status` tells this
+/// canister, its controller: it answers for a host that is frozen, which
+/// runs no call of its own. None if the read failed.
+pub async fn cycles_of(canister: Principal) -> Option<u128> {
+    let status: Result<StatusReply, String> = ic_dev_kit_rs::intercanister::call(management(), "canister_status", (Id { canister_id: canister },)).await;
+    status.ok().map(|s| u128::try_from(s.cycles.0).unwrap_or(u128::MAX))
+}
+
 fn management() -> Principal {
     Principal::management_canister()
 }

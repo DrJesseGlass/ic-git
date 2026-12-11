@@ -1282,10 +1282,12 @@ a push the site serves.
 Cycles are the owner's (section "Money"): turning one on charges 1.5
 trillion (`SITE_HOST_CYCLES`: the IC's creation fee, 500 billion on a
 13-node subnet, and the rest for the host), refunded if the git side
-refuses. The rent timer reads each host's balance, and one under 0.5
-trillion (`SITE_HOST_FLOOR`) gets 1 trillion (`SITE_HOST_TOP_UP`),
-charged to the owner; an owner who cannot pay is skipped, and a host
-never topped up eventually freezes and serves nothing until it is. An
+refuses. The rent timer reads each host's balance (the git canister, its
+controller, reads it from the IC's `canister_status`, which answers for a
+frozen host too), and one under 0.5 trillion (`SITE_HOST_FLOOR`) gets 1
+trillion (`SITE_HOST_TOP_UP`), charged to the owner; an owner who cannot
+pay is skipped, and a host never topped up eventually freezes and serves
+nothing until it is, at the next timer after the owner pays. An
 operator's call and an exempt repo pay nothing. A host's own costs are
 its storage (about 4 trillion cycles a GiB a year on a 13-node subnet)
 and the certification at each commit; queries are free.

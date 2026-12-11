@@ -356,6 +356,12 @@ pub struct SiteHostChange {
 pub struct SiteHostOf {
     pub repo: String,
     pub canister: Principal,
+    /// What it holds, as the IC's `canister_status` tells its controller,
+    /// the git side: read so, a host that is frozen, which answers no call
+    /// of its own, is still read, and topped up. None when the read failed,
+    /// and from a git side before 2026-12, which did not say.
+    #[serde(default)]
+    pub cycles: Option<u128>,
 }
 
 /// What a site host is created with, charged to its site's owner: the

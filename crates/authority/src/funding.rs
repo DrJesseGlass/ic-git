@@ -236,23 +236,48 @@ struct HostStatus {
 /// serves again once topped up. An exempt repo's host is topped up from
 /// this canister's own cycles. A deposit that fails is refunded.
 pub async fn top_up_site_hosts() {
-    use ic_git_types::git_side::{SITE_HOST_FLOOR, SITE_HOST_TOP_UP};
     let Ok(hosts) = crate::to_git::site_hosts().await else { return };
+    let own_status = async |c: Principal| -> Result<u128, String> {
+        let s: HostStatus = ic_dev_kit_rs::intercanister::call(c, "status", ()).await?;
+        Ok(u128::try_from(s.cycles.0).unwrap_or(u128::MAX))
+    };
+    let deposit = async |c: Principal, cycles: u64| -> Result<(), String> {
+        ic_dev_kit_rs::intercanister::call_with_payment(
+            Principal::management_canister(),
+            "deposit_cycles",
+            (crate::apps::CanisterIdArg { canister_id: c },),
+            cycles as u128,
+        )
+        .await
+    };
+    top_up_hosts(hosts, &own_status, &deposit).await;
+}
+
+/// `top_up_site_hosts` over what the git side listed. A host's cycles are
+/// what its controller, the git side, read from the IC's
+/// `canister_status`, which answers for a frozen host: one that froze is
+/// topped up, and serves again. Only from a git side that did not read
+/// them (one from before 2026-12) is the host asked itself, which a
+/// frozen one cannot answer.
+async fn top_up_hosts(
+    hosts: Vec<ic_git_types::git_side::SiteHostOf>,
+    own_status: &impl AsyncFn(Principal) -> Result<u128, String>,
+    deposit: &impl AsyncFn(Principal, u64) -> Result<(), String>,
+) {
+    use ic_git_types::git_side::{SITE_HOST_FLOOR, SITE_HOST_TOP_UP};
     for h in hosts {
-        let status: Result<HostStatus, String> = ic_dev_kit_rs::intercanister::call(h.canister, "status", ()).await;
-        let Ok(status) = status else { continue };
-        if status.cycles >= candid::Nat::from(SITE_HOST_FLOOR) {
+        let cycles = match h.cycles {
+            Some(c) => c,
+            None => match own_status(h.canister).await {
+                Ok(c) => c,
+                Err(_) => continue,
+            },
+        };
+        if cycles >= u128::from(SITE_HOST_FLOOR) {
             continue;
         }
         let Ok(payer) = crate::tenancy::charge_action(&h.repo, SITE_HOST_TOP_UP, "a site host's top-up") else { continue };
-        let sent: Result<(), String> = ic_dev_kit_rs::intercanister::call_with_payment(
-            Principal::management_canister(),
-            "deposit_cycles",
-            (crate::apps::CanisterIdArg { canister_id: h.canister },),
-            SITE_HOST_TOP_UP as u128,
-        )
-        .await;
-        if sent.is_err() {
+        if deposit(h.canister, SITE_HOST_TOP_UP).await.is_err() {
             crate::tenancy::refund_action(payer, SITE_HOST_TOP_UP);
         }
     }
@@ -288,6 +313,38 @@ mod tests {
         assert_eq!(due(0, T, 10 * T, T + 5), 5, "leaving this canister the floor");
         assert_eq!(due(0, T, 10 * T, T / 2), 0, "and nothing when it has less");
         assert_eq!(due(0, 0, 10 * T, 10 * T), 0, "a floor of 0 is no floor");
+    }
+
+    /// A site host is read by its controller, the git side, through the
+    /// IC's canister_status, which answers for a frozen host: such a host,
+    /// which answers no call of its own, is topped up from its owner's
+    /// balance. From a git side that does not say, the host is asked
+    /// itself, and one that does not answer is left.
+    #[test]
+    fn a_frozen_site_host_is_read_by_its_controller_and_topped_up() {
+        use ic_git_types::git_side::{SiteHostOf, SITE_HOST_FLOOR, SITE_HOST_TOP_UP};
+        let owner = Principal::from_slice(&[93; 8]);
+        crate::tenancy::credit(&owner, 10 * T);
+        block_on(crate::tenancy::create_repo("t-frozen-host", &owner, false)).unwrap();
+        let host = |n: u8, cycles: Option<u128>| SiteHostOf { repo: "t-frozen-host".into(), canister: Principal::from_slice(&[n; 10]), cycles };
+        let frozen = async |_: Principal| -> Result<u128, String> { Err("canister is frozen".into()) };
+        let sent = RefCell::new(Vec::new());
+        let deposit = async |c: Principal, n: u64| -> Result<(), String> {
+            sent.borrow_mut().push((c, n));
+            Ok(())
+        };
+        let before = crate::tenancy::balance(&owner);
+        let hosts = vec![host(1, Some(0)), host(2, Some(u128::from(SITE_HOST_FLOOR))), host(3, None)];
+        block_on(top_up_hosts(hosts, &frozen, &deposit));
+        assert_eq!(*sent.borrow(), [(host(1, None).canister, SITE_HOST_TOP_UP)], "the frozen one, read by its controller");
+        assert_eq!(crate::tenancy::balance(&owner), before - SITE_HOST_TOP_UP);
+        let answers = async |_: Principal| -> Result<u128, String> { Ok(0) };
+        block_on(top_up_hosts(vec![host(3, None)], &answers, &deposit));
+        assert_eq!(sent.borrow().len(), 2, "unread by a git side from before: the host's own answer");
+        let refused = async |_: Principal, _: u64| -> Result<(), String> { Err("refused".into()) };
+        let before = crate::tenancy::balance(&owner);
+        block_on(top_up_hosts(vec![host(1, Some(0))], &frozen, &refused));
+        assert_eq!(crate::tenancy::balance(&owner), before, "a deposit refused is refunded");
     }
 
     /// The pool is what charges put in, less what the timer sent.
