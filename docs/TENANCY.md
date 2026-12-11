@@ -1268,10 +1268,12 @@ The git canister makes and keeps it:
 - **Upgrade.** After the git canister is upgraded, a timer upgrades each
   site host to the module the new build carries, one at a time, and
   copies its site again if anything changed.
-- **Delete.** Off, the host sends the cycles it holds, less 1 billion
-  for the call, to the authority, which credits them to the owner's
-  balance; then the git canister stops and deletes it. A host too short
-  of cycles to send any is deleted all the same.
+- **Delete.** Off, the host sends the cycles it holds to the
+  authority, which credits them to the owner's balance, less what it
+  must keep against freezing and 100 billion for the call (which the IC
+  holds back until the call is answered); then the git canister stops
+  and deletes it. A host too short of cycles to send any is deleted all
+  the same.
 
 Only its controllers write to a site host, and the git canister is its
 only one: no person, not the operator, can change what it serves but by

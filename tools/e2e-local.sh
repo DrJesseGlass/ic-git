@@ -1045,7 +1045,10 @@ section "site hosts"
 host_of() { ic "$TEN" get_site_host '("e2e-large")' --query; }
 # A call to the site host, read with its interface (its module carries none).
 at_sh() { local who=$1 m=$2; shift 2; call "$who" "$SH" "$m" "$@" --candid "$ROOT/canisters/site/site.did"; }
-host_field() { host_of | tr -d '_' | sed -n "s/.*$1 = \\([^;]*\\);.*/\\1/p" | head -1; }
+# A field of it, its digit groups joined, its type and quotes gone.
+host_field() { host_of | sed -E 's/([0-9])_/\1/g' | sed -n "s/^ *$1 = \\(.*\\);\$/\\1/p" | head -1 | sed -E 's/ : [a-z0-9]+$//; s/^opt //; s/"//g'; }
+# The git canister's cycles.
+git_cycles() { call "$OP" git cycle_balance --query | sed -n 's/.*(\([0-9_]*\) : nat64).*/\1/p' | tr -d _; }
 host_commit() { host_of | sed -n 's/.*commit = opt "\([0-9a-f]*\)".*/\1/p'; }
 # Wait for the host to serve commit $1: the copy runs on a timer.
 host_serves() { for _ in $(seq 120); do [ "$(host_commit)" = "$1" ] && return 0; sleep 1; done; return 1; }
@@ -1053,7 +1056,7 @@ expect "a repo has no site host until its owner asks" "$(host_of)" '^\(null\)$'
 expect "  ...nobody else may ask" "$(ic "$V1" set_site_host '("e2e-large", true)')" 'Err'
 expect "  ...nor for a repo that serves no site" "$(ic "$TEN" set_site_host '("e2e-pulls", true)')" 'Err'
 BAL_H=$(ten_balance)
-GIT_CYC0=$(call "$OP" git cycle_balance --query 2>/dev/null | tr -dc '0-9')
+GIT_CYC0=$(git_cycles)
 OUT=$(ic "$TEN" set_site_host '("e2e-large", true)')
 expect "the owner turns one on" "$OUT" 'Ok = opt principal "'
 SH=$(printf '%s' "$OUT" | sed -n 's/.*principal "\([^"]*\)".*/\1/p')
@@ -1064,16 +1067,17 @@ expect "  ...the git canister its only controller" "$(flat "$INFO")" "Controller
 expect "  ...running the module the git canister carries" "$(flat "$INFO")" "Module hash: 0x$(ic "$TEN" site_host_module --query | sed -n 's/.*opt "\([0-9a-f]*\)".*/\1/p')"
 LARGE_TIP=$(git -C "$GW" rev-parse HEAD)
 host_serves "$LARGE_TIP" || true
-expect "  ...and copied the site" "$(host_of | tr -d '_' | tr '\n' ' ')" "commit = opt \"$LARGE_TIP\".*error = null.*sent_blobs = 4 "
+# Three blobs: 200.html is index.html, and git keeps it once.
+expect "  ...and copied the site" "$(host_field commit) $(host_field error) $(host_field sent_blobs)" "^$LARGE_TIP null 3\$"
 H1_INSTR=$(host_field instructions); H1_BYTES=$(host_field sent_bytes)
-GIT_CYC1=$(call "$OP" git cycle_balance --query 2>/dev/null | tr -dc '0-9')
+GIT_CYC1=$(git_cycles)
 SHL="http://$SH.localhost:$PORT"
 expect "at its own origin, the verifying gateway gives the script whole, every chunk checked" "$(fetched "$SHL/main.js") $(same_as "$GW/main.js")" '^200 6000000 same$'
 expect "  ...as a script" "$(hdr content-type)" '^text/javascript; charset=utf-8$'
 expect "  ...a range of it, certified for that Range" "$(fetched -H 'Range: bytes=1900000-' "$SHL/main.js") $(hdr content-range) $(same_as "$WORK/chunk1")" '^206 1900000 bytes 1900000-3799999/6000000 same$'
 expect "  ...the index at the root" "$(fetched "$SHL/") $(same_as "$GW/index.html")" '^200 [0-9]+ same$'
 expect "  ...a deep link is the 200.html" "$(fetched "$SHL/deep/link") $(same_as "$GW/index.html")" '^200 [0-9]+ same$'
-expect "  ...with no sandbox: the page keeps its origin" "$(hdr content-security-policy)" '^$'
+expect "  ...with no sandbox: the page keeps its origin" "[$(hdr content-security-policy)]" '^\[\]$'
 expect "  ...and says where it comes from" "$(curl -s "$SHL/.well-known/ic-git-site" | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d["repo"], d["commit"], d["git_canister"])')" "^e2e-large $LARGE_TIP $G\$"
 expect "  ...and so does the raw host" "$(fetched "http://$SH.raw.localhost:$PORT/main.js") $(same_as "$GW/main.js")" '^200 6000000 same$'
 expect "its writes are the git canister's alone" "$(at_sh "$TEN" drain "(principal \"$T\")")" 'only a controller'
@@ -1088,7 +1092,7 @@ git -C "$GW" -c user.name=E2E -c user.email=e2e@local commit -qm again
 expect "a push to the site" "$(cd "$ROOT" && node tools/ic-upload.mjs "http://ic:$GT@$HOST/e2e-large.git" main --dir "$GW" 2>&1)" ' -> main'
 LARGE_TIP2=$(git -C "$GW" rev-parse HEAD)
 host_serves "$LARGE_TIP2" || true
-expect "  ...is copied to the host, only what changed" "$(host_of | tr -d '_' | tr '\n' ' ')" "commit = opt \"$LARGE_TIP2\".*error = null.*sent_blobs = 2 "
+expect "  ...is copied to the host, only what changed" "$(host_field commit) $(host_field error) $(host_field sent_blobs)" "^$LARGE_TIP2 null 2\$"
 expect "  ...which serves it" "$(fetched "$SHL/") $(same_as "$GW/index.html")" '^200 [0-9]+ same$'
 expect "  ...with the site's own headers, certified" "$(hdr content-security-policy) | $(hdr x-frame-options)" "^default-src 'self' \\| DENY\$"
 expect "  ...and not the _headers file itself" "$(fetched "$SHL/_headers") $(hdr x-ic-git-path)" '^200 [0-9]+ 200.html$'

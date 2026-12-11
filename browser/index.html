@@ -1528,7 +1528,7 @@ const Console = (() => {
       // "app" names the repo's own app canister; the canister resolves it.
       onsubmit('f-deploy', async v => { await write('set_wasm_deploy', ['text', 'text', 'text'], [repo, 'app', v.path.trim()]); setTimeout(() => location.reload(), 800); return 'each push to the deploy branch now installs ' + v.path.trim(); });
       land('cfg-host', hostCfg, h => h === null ? 'none' : h.canister + (h.error ? ' (' + h.error + ')' : h.commit ? ', serving ' + h.commit.slice(0, 12) : ', copying'));
-      hostCfg.then(h => { const b = document.querySelector('#f-host button'); if (b && h !== undefined) b.textContent = h ? 'delete its site host' : 'serve from a site host of its own'; });
+      hostCfg.then(h => { const f = document.getElementById('f-host'); const b = f && f.querySelector('button'); if (b && h !== undefined) b.textContent = h ? 'delete its site host' : 'serve from a site host of its own'; });
       onsubmit('f-host', async () => {
         const h = await hostCfg;
         if (h === undefined) throw new Error('the site host could not be read; reload and try again');
