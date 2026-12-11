@@ -1178,6 +1178,47 @@ whole limit times the fee cap when it sends.
 `/api/<repo>/info` reports `governed`. ic-vote's poll canister is the first
 intended user (docs/GOVERNANCE.md, section 7).
 
+## Large files and deep links
+
+What a site serves is the files of its served commit, each with the
+headers that bind it to the commit (`X-Ic-Git-Repo`, `X-Ic-Git-Commit`,
+`X-Ic-Git-Path`). Two things a whole web app needs come with it
+(docs/LARGE_SITES.md, sections 2 and 4).
+
+A file past one answer, 1,900,000 bytes (crates/git/src/site.rs
+`MAX_BODY`), is served in chunks of that size, each certified on its
+own, as DFINITY's asset certification serves them: the first chunk as a
+206 with its `Content-Range`, to a request without `Range`; each next
+one to the request `Range: bytes=<n>-` that starts where the last
+ended, certified with that `Range` (and the Host) among the request's
+certified headers and its `Content-Range` among the response's. The
+verifying gateway asks for the chunks in turn, checks each, and gives
+the browser the file whole, with status 200; a client that asks for a
+range itself (a media player's `bytes=0-`, say) gets the chunk, as
+certified. A chunk given for another chunk's request, or with another's
+place in the file, fails the check. The raw host joins the chunks too.
+A file of more than 32 MiB (`MAX_FILE`) is answered 413: a chunk's
+answer inflates the whole file it is cut from, which the store keeps
+deflated, and 32 MiB is about 2.7 billion of a query's 5 billion
+instructions at worst. Each chunk counts as a file against the
+certification's caps (2,000 at the canister host, 6,000 entries at the
+domains), and is one entry for each host and method. Until 2026-12 a
+file past 1.9 MB was answered 413.
+
+A bundle with a `200.html` at its root (the site's root, where
+`set_site` puts it) answers every path it has no file at with that page,
+status 200, its `X-Ic-Git-Path` naming it: a single-page app's deep
+link loads the app, which routes it. The convention is that of static
+hosts that serve single-page apps; a build copies its `index.html` to
+`200.html`, which git stores once. It is certified where the 404 was:
+at the site's wildcard under `/site/<repo>` and at the root wildcard of
+each of its domains. Every miss gets it, a missing script among them,
+since a certificate's path is a prefix and cannot tell a page from an
+asset. A `200.html` larger than one answer is not a fallback. It is in
+the commit, so on a governed repo it is approved with the rest of the
+commit, and a verifier reads it there as it reads any page. Without
+one, a miss is the 404 it always was.
+
 ## Custom domains
 
 A site is served at `/site/<repo>/` on the canister's own host. It can

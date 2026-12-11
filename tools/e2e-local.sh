@@ -30,7 +30,10 @@
 # pushes (bound token unsigned, wrong key, unbound before and after
 # require_signed_push, GPG-signed with an unbound token); a history too
 # large for one push, uploaded with tools/ic-upload.mjs (a 3 MB file in
-# parts, the tip staged, a push of nothing); token listing and
+# parts, the tip staged, a push of nothing); a site with a 6 MB script,
+# served in certified chunks that the verifying gateway joins (GET, HEAD,
+# a range of it, at the canister host and at a domain), and its 200.html
+# at every miss; token listing and
 # revoke by id; the operator guard on the EVM, Solana and seeding calls;
 # the approval-gated site (hidden until approved, rollback on a withdrawn
 # approval); an approval-gated deploy of a .wat app into the
@@ -972,6 +975,62 @@ git -C "$W" checkout -q main
 git -C "$W" merge -q --ff-only back
 expect "a writer's merge -s ours back to the older approved commit: taken, a fast-forward" "$(signed "$URL")" 'main -> main'
 expect "  ...and the site stays on the newer one" "$(served)" "^200 $NEW"
+
+section "a large site"
+# docs/LARGE_SITES.md, section 2: a file past one answer (crates/git/src/
+# site.rs MAX_BODY) is answered in chunks, each certified on its own
+# (certify.rs): the first, 206, to a request without Range, and each next
+# one to the gateway's Range for it, its Content-Range certified with it.
+# The verifying gateway asks for them in turn, checks each, and gives the
+# client the file whole. Section 4: a bundle's 200.html answers every
+# miss, with 200, so a single-page app's deep links load.
+ic "$TEN" create_repo '("e2e-large")' >/dev/null
+GT=$(ic "$TEN" create_push_token '("e2e-large", null, null)' | ok_text)
+GW=$WORK/large
+git init -q -b main "$GW"
+head -c 6000000 /dev/urandom >"$GW/main.js"
+printf '<!doctype html><title>large</title><div id=root></div>\n' >"$GW/index.html"
+cp "$GW/index.html" "$GW/200.html"
+printf 'OTTO' >"$GW/font.otf"
+git -C "$GW" add -A
+git -C "$GW" -c user.name=E2E -c user.email=e2e@local commit -qm large
+expect "a site with a 6 MB script, uploaded" "$(cd "$ROOT" && node tools/ic-upload.mjs "http://ic:$GT@$HOST/e2e-large.git" main --dir "$GW" 2>&1)" ' -> main'
+expect "  ...served" "$(ic "$TEN" set_site '("e2e-large", "")')" 'Ok'
+LG="http://$NHOST/site/e2e-large"
+# "<status> <bytes>" of a fetch, its headers in $WORK/lh and its body in
+# $WORK/lb; hdr NAME reads a header of it.
+fetched() { curl -s -D "$WORK/lh" -o "$WORK/lb" -w '%{http_code} %{size_download}' "$@" || true; }
+hdr() { tr -d '\r' <"$WORK/lh" | grep -i "^$1:" | head -1 | cut -d' ' -f2-; }
+same_as() { cmp -s "$1" "$WORK/lb" && echo same || echo differs; }
+expect "the verifying gateway gives the script whole, every chunk checked" "$(fetched "$LG/main.js")" '^200 6000000$'
+expect "  ...the committed bytes" "$(same_as "$GW/main.js")" '^same$'
+expect "  ...as a script, named in the commit" "$(hdr content-type) $(hdr x-ic-git-path) $(hdr x-ic-git-commit)" "^text/javascript; charset=utf-8 main.js $(git -C "$GW" rev-parse HEAD)\$"
+expect "  ...and HEAD" "$(curl -s -I -o /dev/null -w '%{http_code}' "$LG/main.js")" '^200$'
+expect "  ...of its length" "$(curl -s -I "$LG/main.js" | tr -d '\r' | grep -i '^content-length:' | cut -d' ' -f2)" '^6000000$'
+expect "the raw host gives it whole too" "$(fetched "http://$HOST/site/e2e-large/main.js") $(same_as "$GW/main.js")" '^200 6000000 same$'
+head -c 3800000 "$GW/main.js" | tail -c 1900000 >"$WORK/chunk1"
+expect "a range of it, as a player asks: the chunk, certified for that Range" "$(fetched -H 'Range: bytes=1900000-' "$LG/main.js") $(hdr content-range) $(same_as "$WORK/chunk1")" '^206 1900000 bytes 1900000-3799999/6000000 same$'
+expect "  ...the last, shorter" "$(fetched -H 'Range: bytes=5700000-' "$LG/main.js") $(hdr content-range)" '^206 300000 bytes 5700000-5999999/6000000$'
+expect "a font, as a font" "$(fetched "$LG/font.otf") $(hdr content-type)" '^200 4 font/otf$'
+expect "a deep link is the site's 200.html, certified" "$(fetched "$LG/deep/link") $(hdr x-ic-git-path) $(same_as "$GW/index.html")" '^200 [0-9]+ 200.html same$'
+expect "  ...and HEAD" "$(curl -s -I -o /dev/null -w '%{http_code}' "$LG/deep/link")" '^200$'
+expect "  ...as is every miss, a missing script's too" "$(fetched "$LG/gone.js") $(hdr x-ic-git-path)" '^200 [0-9]+ 200.html$'
+expect "  ...while a site without one keeps its 404" "$(at_gateway /site/e2e-app/deep/link)" '^not found in site bundle +404$'
+# At a domain, the Host is in every chunk's certificate too; the local
+# gateway routes by canister id alone, so http_request is asked itself.
+chunk_at() { flat "$(call "$OP" git http_request "(record { method = \"${4:-GET}\"; url = \"$2\"; headers = vec { record { \"host\"; \"$1\" }; record { \"range\"; \"$3\" } }; body = blob \"\" })" --query | grep -v '^ *body = ')"; }
+cp "$DNS_RECORDS" "$WORK/dns-before"
+dns '{"a": {"_ic-git.large.example": ["e2e-large"]}, "b": {"_ic-git.large.example": ["e2e-large"]}}'
+expect "at its domain" "$(ic "$TEN" set_site_domains '("e2e-large", vec { "large.example" })')" 'Ok'
+LAST=$(chunk_at large.example /main.js 'bytes=5700000-')
+expect "  ...a chunk is certified for the Host and the Range" "$LAST" 'certified_request_headers:\[\\"host\\",\\"range\\"\].*"IC-Certificate"'
+expect "  ...with its place in the file" "$LAST" '"Content-Range"; "bytes 5700000-5999999/6000000".*status_code = 206'
+expect "  ...and for HEAD" "$(chunk_at large.example /main.js 'bytes=5700000-' HEAD)" 'certified_request_headers:\[\\"host\\",\\"range\\"\].*"IC-Certificate".*status_code = 206'
+DEEP=$(at_host large.example /deep/link)
+expect "  ...a deep link there is the 200.html, certified by its Host" "$DEEP" '"X-Ic-Git-Path"; "200.html".*certified_request_headers:\[\\"host\\"\].*"IC-Certificate".*status_code = 200'
+expect "  ...at the root wildcard" "$DEEP" 'expr_path=:2dn3gmlodHRwX2V4cHJjPCo\+:'
+expect "the domain is given up again" "$(ic "$TEN" set_site_domains '("e2e-large", vec {})')" 'Ok'
+cp "$WORK/dns-before" "$DNS_RECORDS"
 
 section "approval-gated deploy and announce"
 if [ -n "$NAMES_WASM" ]; then

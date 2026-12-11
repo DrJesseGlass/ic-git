@@ -1,6 +1,8 @@
 # Large sites: serving a whole web app from ic-git
 
-Status: design, 2026-12-10. Nothing here is built. The benchmark is
+Status: design, 2026-12-10. Built: leg 1, uploads (#266), and leg 2,
+serving (2026-12-11: range chunks and the fallback page, sections 2
+and 4); the rest is design. The benchmark is
 Curve's frontend (github.com/curvefi/curve-frontend, MIT, upstream
 commit d01f521e6b), built and tried locally only. Its bundle carries a
 clone detector that reports every copy served anywhere but
@@ -205,6 +207,22 @@ answered in chunks of `MAX_BODY`, the first as 206, each certified as
 above (with `host` too where the entries cover the Host, certify.rs
 `full_cel`). Each chunk is one more entry per host and method.
 
+Built in leg 2 (site.rs `CHUNK`, `chunk_asked`; certify.rs `chunk_cel`):
+the first chunk has the path's own entry, in the full form with
+`Content-Range` now among every entry's certified response headers;
+each next chunk an entry in the chunk form, `host` and `range` in the
+request hash, answered only to `Range: bytes=<n>-` at a chunk's start
+(any other `Range` is the first chunk's request, which the first
+chunk's entry covers, since `range` is not in its hash). Each chunk
+counts as a file against `SITE_FILE_CAP` and as a page against
+`DOMAIN_ENTRY_CAP`; a blob's size is known only once it is read, so
+a site its chunks take past a cap is found out part-way through its
+certification and dropped, as a site of that many files is. A chunk is
+no new path, so `CROSS_CAP` is unchanged. A file of `MAX_FILE` (32 MiB)
+or less is served; a larger one 413, without being inflated. The
+verifying gateway joins the chunks and answers 200 with the whole
+body; a client's own `Range` gets the chunk as a 206.
+
 - **At a site host** bodies are stored raw, so a chunk is a slice: a file
   may be as large as 1,000 chunks, about 1.9 GB, and the git canister's
   `pack::MAX_OBJECT` (64 MiB) is the real bound until that is raised.
@@ -336,6 +354,30 @@ the certification is by path prefix and cannot tell a page from an asset.
 Unset, a miss stays the certified 404. This is the asset certification's
 `fallback_for` (asset_router.rs), one scope per site.
 
+Built in leg 2 as a page of the bundle rather than a setting: a
+`200.html` at the site's root is the fallback (site.rs
+`FALLBACK_PAGE`), answered with 200 and its own `X-Ic-Git-Path`; a build
+copies `index.html` there, which git stores once. Why not a setting:
+
+- On a governed repo a setting that picks which approved page users
+  load is the voters' (the site root is, `PolicyChange::SiteRoot`, with
+  its rounds of application to the git side, tenancy.rs
+  `apply_site_root`). A fallback setting would be one more such change,
+  with its own rounds, consent text and console form. A page in the
+  commit is approved with the commit.
+- A verifier (leg 4) reads the fallback from the commit it already
+  checks, as it reads any page; a setting it would have to read from
+  the canister besides the record.
+- A site host (leg 3) copies the bundle and nothing else.
+- No interface changes: a field on `SiteConfig` would also have had to
+  sort after `root` (its Candid hash) or the published core's
+  `get_site` reading, which takes the record's first field as the root,
+  would have read the fallback there instead.
+
+What it costs: the name is fixed, and a site that already had a
+`200.html` for another purpose now answers its misses with it; the
+convention is Surge's for single-page apps. A `200.html` larger than one answer is not a fallback.
+
 ## 5. Server routes
 
 ic-git serves files. A route whose answer is computed per request is the
@@ -381,6 +423,7 @@ The ceilings, nearest first:
 | entries one message makes | 40B / 1.1M | about 36,000 | steps across messages, as certify.rs `rebuild` |
 | a push's walk of the repo's whole commit history | pack.rs `history_in`, within the read's 30 billion (`MAX_READ_INSTRUCTIONS`) | measured in leg 1 (PR #266): about 9.5 billion instructions a push for the benchmark's 19,990 commits, almost all of it the walk, so a history about three times as long cannot be pushed to | a persisted record of commits known whole, so a push walks only what it brings |
 | a clone or fetch of a whole history | the pack is built in one query, at most 5 billion instructions | measured in leg 1: a clone of the benchmark's history answers 503; no shallow fetch | a fetch over several requests, and shallow fetches |
+| one file at the git canister's `/site/` | site.rs `MAX_FILE`, a chunk's answer inflating the whole file | 32 MiB, about 3.7 billion instructions a chunk of a query's 5 billion | site hosts, where a chunk is a slice of a raw body |
 | one file | gateway, 1,000 range calls | about 1.9 GB | none at the verifying gateway |
 | one object in a push or upload | pack.rs `MAX_OBJECT` | 64 MiB | raise it with a chunked object read |
 | one canister's stable memory | resource-limits.mdx | 500 GiB | about 1,000 histories of the benchmark's size per git canister; more git canisters |
@@ -394,17 +437,18 @@ ic-git's own module, controlled by the git canister alone, holding a
 copy of the served bundle, judged by the verifier from a certified
 `read_state` and a record. Histories of any size come in as objects
 uploaded whole, with the ref moved by an ordinary push. Bodies of any
-size are served in certified range chunks. A fallback page is a per-site
-setting. Backends stay the app's.
+size are served in certified range chunks. A fallback page is a
+`200.html` in the bundle. Backends stay the app's.
 
 The work, each leg one pull request, each usable alone:
 
 1. **Uploads.** `ic-objects` and `ic-stage` on the git canister,
    `tools/ic-upload.mjs`, e2e with a repo holding a 3 MB object, and the
    benchmark's whole history pushed into a local replica.
-2. **Serving.** The fallback setting and range chunks in the serving code
-   (the git canister's `/site/` capped at 32 MiB a file), e2e through the
-   local gateway.
+2. **Serving.** Built 2026-12-11: the fallback page (a `200.html` in
+   the bundle, section 4) and range chunks in the serving code (the git
+   canister's `/site/` capped at 32 MiB a file), e2e through the local
+   gateway.
 3. **Site hosts.** `canisters/site` on shared serving code; create,
    copy, commit, upgrade and delete from the git canister; cycles from the
    owner; the `ic-git#site-host` record from the release.
@@ -440,6 +484,29 @@ All 2026-12-10, on this machine.
   (local commit 8b30f5484a, `apps/main/vite.mirror.config.ts`): 411 files
   in 5 directories, 14.25 MB, 5.33 MB at gzip -9, largest 1.13 MB.
   Without it one chunk is 2.41 MB. Two clean builds were identical.
+- Leg 2, 2026-12-11 (canbench 0.6, the release profile, a canister
+  holding Gitcoin Grants Stack's unsplit `main.js`, 9,957,475 bytes,
+  deflated at level 6 to 3.36 MB, six chunks): serving any chunk, its
+  witness included, is 1.09 billion instructions, the first chunk and
+  the last alike, since each inflates the whole file; a small page is
+  3.5 million. Certifying a site of that file and two small pages at
+  the canister host is 2.30 billion the first time (inflating and
+  hashing the file; 14 million for the same site with a small
+  `main.js`) and 1.18 billion at each later change (its hashes kept,
+  the file inflated again), naming a domain among them. The file is
+  12 entries at the canister host (6 chunks, GET and HEAD) and 12 more
+  at each domain.
+- Leg 2, the same build whole in a local replica (dfx 0.31, the split
+  canisters): Gitcoin's grant-explorer build at cfa37381 without its
+  source maps, 238 files, 35.0 MB, with a `200.html` copied from
+  `index.html`, uploaded with `tools/ic-upload.mjs` (29.7 MB sent in
+  51 s) and served at `/site/gitcoin/`. Loaded through the local
+  verifying gateway in Chrome for Testing, every host but the local
+  ones resolved to nowhere: `main.js` arrived with 200 and all
+  9,957,475 bytes, its sha256 the build's, and the 8.8 MB wasm module
+  likewise with curl; a deep path answered `200.html`. The app then
+  stopped at its first `localStorage` read, which the sandbox of the
+  canister host refuses: it needs an origin of its own (leg 3).
 - The router's origin rule: a GET of
   `https://www.curve.finance/api/router/v1/tokens?chainId=1` with an
   `Origin` header of another site, and one without, both answered 403
