@@ -1,0 +1,199 @@
+use super::*;
+use ic_git_serve::host::Page;
+use ic_git_serve::{CHUNK, MAX_BODY};
+
+fn oid_of(body: &[u8]) -> Vec<u8> {
+    let mut h = sha1_checked::Sha1::new();
+    sha1_checked::Digest::update(&mut h, format!("blob {}\0", body.len()).as_bytes());
+    sha1_checked::Digest::update(&mut h, body);
+    h.try_finalize().hash().to_vec()
+}
+
+fn git() -> Principal {
+    Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap()
+}
+
+fn fresh() {
+    store::reset_for_tests();
+    serve::STEP_PAGES.with(|p| p.set(usize::MAX));
+    store::save(&store::State { git_canister: Some(git()), ..Default::default() });
+    serve::restart();
+}
+
+/// Put a body whole, chunk by chunk.
+fn upload(body: &[u8]) -> Vec<u8> {
+    let oid = oid_of(body);
+    let n = ic_git_serve::chunk_count(body.len());
+    for i in 0..n {
+        let span = ic_git_serve::chunk_span(body.len(), i);
+        let whole = store::put(Put { oid: ByteBuf::from(oid.clone()), size: body.len() as u64, chunk: i as u32, bytes: ByteBuf::from(body[span].to_vec()) }).unwrap();
+        assert_eq!(whole, i + 1 == n);
+    }
+    oid
+}
+
+fn page(url: &str, path: &str, body: &[u8]) -> Page {
+    Page { url: url.into(), path: path.into(), oid: ByteBuf::from(upload(body)), size: body.len() as u64 }
+}
+
+fn release(commit: &str, pages: Vec<Page>) -> Result<bool, String> {
+    let n = pages.len() as u32;
+    let manifest = ByteBuf::from(manifest_hash(&pages).to_vec());
+    stage_pages(Stage { reset: true, pages })?;
+    commit_staged(git(), Commit { repo: "web".into(), commit: commit.repeat(40 / commit.len()), pages: n, manifest })
+}
+
+fn get(path: &str) -> HttpResponse {
+    serve::http_request(path, "GET", None)
+}
+
+fn header<'a>(res: &'a HttpResponse, name: &str) -> Option<&'a str> {
+    res.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+#[test]
+fn a_blob_is_taken_whole_and_checked() {
+    fresh();
+    let body = vec![7u8; CHUNK + 10];
+    let oid = oid_of(&body);
+    let put = |chunk: u32, bytes: Vec<u8>, size: u64| store::put(Put { oid: ByteBuf::from(oid.clone()), size, chunk, bytes: ByteBuf::from(bytes) });
+    assert!(put(2, vec![7; 10], body.len() as u64).unwrap_err().contains("past them"));
+    assert!(put(1, vec![7; 9], body.len() as u64).unwrap_err().contains("not 9"));
+    assert!(!put(1, vec![7; 10], body.len() as u64).unwrap());
+    assert!(!store::has(&oid, body.len() as u64));
+    assert!(put(0, vec![7; CHUNK], body.len() as u64).unwrap());
+    assert!(store::has(&oid, body.len() as u64));
+    assert!(put(0, vec![7; CHUNK], body.len() as u64).unwrap(), "again: whole already");
+
+    // Bytes that are not the blob named are dropped, chunks and all.
+    let wrong = oid_of(b"something else");
+    let e = store::put(Put { oid: ByteBuf::from(wrong.clone()), size: 3, chunk: 0, bytes: ByteBuf::from(b"abc".to_vec()) }).unwrap_err();
+    assert!(e.contains("not"), "{e}");
+    assert!(store::blob(&wrong).is_none() && store::chunk(&wrong, 0).is_none());
+    assert!(missing(vec![(ByteBuf::from(oid.clone()), body.len() as u64), (ByteBuf::from(wrong.clone()), 3)]) == vec![ByteBuf::from(wrong)]);
+}
+
+#[test]
+fn a_commit_is_served_and_certified() {
+    fresh();
+    // Before any commit: one certified 404 everywhere.
+    assert_eq!(get("/").status_code, 404);
+    assert!(serve::certified("/anything", "GET", None));
+
+    let big: Vec<u8> = (0..2 * CHUNK + 100).map(|i| (i % 251) as u8).collect();
+    let pages = vec![
+        page("", "dist/index.html", b"<h1>home</h1>"),
+        page("index.html", "dist/index.html", b"<h1>home</h1>"),
+        page("app.js", "dist/app.js", &big),
+        page("docs", "dist/docs/index.html", b"<p>docs</p>"),
+        page("docs/", "dist/docs/index.html", b"<p>docs</p>"),
+        page("200.html", "dist/200.html", b"<div id=app></div>"),
+        page("_headers", "dist/_headers", b"/*\n  Content-Security-Policy: default-src 'self'\n/app.js\n  Cache-Control: max-age=60\n"),
+    ];
+    assert_eq!(release("ab", pages), Ok(true));
+
+    let home = get("/");
+    assert_eq!(home.status_code, 200);
+    assert_eq!(home.body, b"<h1>home</h1>");
+    assert_eq!(header(&home, "X-Ic-Git-Commit"), Some("ab".repeat(20).as_str()));
+    assert_eq!(header(&home, "X-Ic-Git-Path"), Some("dist/index.html"));
+    assert_eq!(header(&home, "X-Ic-Git-Repo"), Some("web"));
+    assert_eq!(header(&home, "Content-Security-Policy"), Some("default-src 'self'"), "the site's own, not the sandbox");
+    assert_eq!(header(&home, "Cache-Control"), Some("no-cache"));
+    for url in ["/", "/index.html", "/docs", "/docs/", "/200.html", "/.well-known/ic-git-site", "/nope", "/docs//x"] {
+        assert!(serve::certified(url, "GET", None), "{url}");
+    }
+
+    // The large file: chunk by chunk, each certified for its Range.
+    let first = get("/app.js");
+    assert_eq!(first.status_code, 206);
+    assert_eq!(first.body, big[..CHUNK]);
+    assert_eq!(header(&first, "Content-Range"), Some(format!("bytes 0-{}/{}", CHUNK - 1, big.len()).as_str()));
+    assert_eq!(header(&first, "Cache-Control"), Some("max-age=60"));
+    for i in 1..3 {
+        let range = format!("bytes={}-", i * CHUNK);
+        let res = serve::http_request("/app.js", "GET", Some(&range));
+        assert_eq!(res.body, big[ic_git_serve::chunk_span(big.len(), i)]);
+        for method in ["GET", "HEAD"] {
+            assert!(serve::certified("/app.js", method, Some(&range)), "{i} {method}");
+        }
+    }
+    assert_eq!(serve::http_request("/app.js", "GET", Some(&format!("bytes={}-", 9 * CHUNK))).body, big[..CHUNK], "past the last: the first");
+
+    // A miss is the fallback page; _headers itself is not served.
+    for miss in ["/nope", "/_headers", "/docs//x"] {
+        let res = get(miss);
+        assert_eq!((res.status_code, res.body.as_slice()), (200, &b"<div id=app></div>"[..]), "{miss}");
+    }
+    let wk = get("/.well-known/ic-git-site");
+    let v: serde_json::Value = serde_json::from_slice(&wk.body).unwrap();
+    assert_eq!(v["repo"], "web");
+    assert_eq!(v["commit"], "ab".repeat(20));
+    assert_eq!(v["git_canister"], git().to_text());
+
+    // An upgrade certifies it again from stable memory.
+    serve::restart();
+    assert_eq!(get("/docs/").body, b"<p>docs</p>");
+    assert!(serve::certified("/docs/", "GET", None) && serve::certified("/app.js", "HEAD", Some(&format!("bytes={CHUNK}-"))));
+    let st = status_now();
+    assert_eq!((st.pages, st.next, st.error), (7, None, None));
+}
+
+#[test]
+fn a_large_commit_is_served_once_it_is_certified_whole() {
+    fresh();
+    assert_eq!(release("aa", vec![page("", "index.html", b"one"), page("a", "a", b"a1")]), Ok(true));
+    serve::STEP_PAGES.with(|p| p.set(1));
+    let next = vec![page("", "index.html", b"two"), page("b", "b", b"b2"), page("c", "c", b"c2")];
+    assert_eq!(release("bb", next), Ok(false));
+    // The commit before is served, certified, until the steps end.
+    assert_eq!(get("/").body, b"one");
+    assert!(serve::certified("/", "GET", None) && serve::certified("/a", "GET", None));
+    assert_eq!(status_now().next, Some("bb".repeat(20)));
+    // Its blobs are kept while it is served.
+    assert!(store::has(&oid_of(b"a1"), 2));
+    while !serve::run_timer_for_tests() {}
+    assert_eq!(get("/").body, b"two");
+    assert!(serve::certified("/c", "GET", None));
+    assert_eq!(get("/a").status_code, 404, "no fallback page: the 404");
+    assert!(serve::certified("/a", "GET", None));
+    // What only the commit before had is gone.
+    assert!(!store::has(&oid_of(b"a1"), 2) && !store::has(&oid_of(b"one"), 3));
+    assert_eq!(status_now().blobs, 3);
+}
+
+#[test]
+fn a_commit_out_of_form_is_refused() {
+    fresh();
+    let a = page("", "index.html", b"a");
+    // Not what was staged.
+    stage_pages(Stage { reset: true, pages: vec![a.clone()] }).unwrap();
+    let wrong = Commit { repo: "web".into(), commit: "cc".repeat(20), pages: 1, manifest: ByteBuf::from(vec![0; 32]) };
+    assert!(commit_staged(git(), wrong).unwrap_err().contains("not the ones named"));
+    let two = Commit { repo: "web".into(), commit: "cc".repeat(20), pages: 2, manifest: ByteBuf::from(manifest_hash(&[a.clone()]).to_vec()) };
+    assert!(commit_staged(git(), two).unwrap_err().contains("1 pages are staged"));
+    // A blob not here.
+    let absent = Page { url: "x".into(), path: "x".into(), oid: ByteBuf::from(oid_of(b"never sent")), size: 10 };
+    assert!(release("dd", vec![a.clone(), absent]).unwrap_err().contains("is not here"));
+    // Two pages at one URL, a headers file out of form.
+    assert!(release("dd", vec![a.clone(), a.clone()]).unwrap_err().contains("two pages"));
+    let bad = page("_headers", "_headers", b"/*\n  Content-Type: text/plain\n");
+    assert!(release("dd", vec![a.clone(), bad]).unwrap_err().contains("not a header a site sets"));
+    assert!(status_now().error.is_some());
+    assert_eq!(get("/").status_code, 404, "still nothing served");
+    // A copy left unfinished is dropped at the next commit.
+    let half = vec![1u8; CHUNK + 1];
+    store::put(Put { oid: ByteBuf::from(oid_of(&half)), size: half.len() as u64, chunk: 0, bytes: ByteBuf::from(half[..CHUNK].to_vec()) }).unwrap();
+    assert_eq!(release("ee", vec![a]), Ok(true));
+    assert!(store::blob(&oid_of(&half)).is_none());
+    assert_eq!(status_now().error, None);
+}
+
+#[test]
+fn the_fallback_is_one_answer_at_most() {
+    fresh();
+    let big = vec![b'x'; MAX_BODY + 1];
+    assert_eq!(release("ff", vec![page("", "index.html", b"i"), page("200.html", "200.html", &big)]), Ok(true));
+    assert_eq!(get("/nope").status_code, 404, "a 200.html past one answer is no fallback");
+    assert!(serve::certified("/nope", "GET", None));
+}

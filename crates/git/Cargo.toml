@@ -44,6 +44,7 @@ ic-git-types = { path = "../types" }
 # and it brings serde_cbor, excepted there with the reason.
 ic-http-certification = "4.0.1"
 ic-certification = "4.0.1"
+ic-git-serve = { path = "../serve" }
 
 [dev-dependencies]
 ic-git-common = { path = "../common", features = ["testing"] }

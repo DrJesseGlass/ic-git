@@ -130,9 +130,8 @@ use crate::store::Oid;
 use ic_certification::HashTree;
 use ic_dev_kit_rs::http::HttpResponse;
 use ic_http_certification::{
-    DefaultCelBuilder, DefaultFullCelExpression, DefaultResponseCertification, DefaultResponseOnlyCelExpression,
-    HttpCertification, HttpCertificationPath, HttpCertificationTree, HttpCertificationTreeEntry,
-    HttpRequest as CertRequest, HttpResponse as CertResponse, Method, StatusCode, CERTIFICATE_EXPRESSION_HEADER_NAME,
+    DefaultFullCelExpression, DefaultResponseOnlyCelExpression, HttpCertification, HttpCertificationPath,
+    HttpCertificationTree, HttpCertificationTreeEntry, HttpRequest as CertRequest,
 };
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -173,24 +172,13 @@ pub const DOMAIN_ENTRY_CAP: usize = 6_000;
 /// check rather than passing certified.
 pub const CROSS_CAP: usize = 4_000;
 
-/// The response headers the certificate covers: what a client reads. The
-/// body and the status are always covered. `Content-Range` places a
-/// chunk's bytes in the whole (site.rs `CHUNK`): a gateway that reads it
-/// uncertified could be made to put a chunk where another belongs.
-const CERTIFIED_HEADERS: [&str; 8] = [
-    "Content-Type",
-    "Cache-Control",
-    "Location",
-    "X-Ic-Git-Repo",
-    "X-Ic-Git-Commit",
-    "X-Ic-Git-Path",
-    "Content-Security-Policy",
-    "Content-Range",
-];
+/// The response headers the certificate covers: what a client reads
+/// (shared with the site hosts, ic_git_serve::cert).
+use ic_git_serve::cert::CERTIFIED_HEADERS;
 
 /// The methods a domain's entries are made for: the request's method is
 /// in its hash.
-const METHODS: [&str; 2] = ["GET", "HEAD"];
+use ic_git_serve::cert::METHODS;
 
 /// The canister's own hosts at the verifying gateway: its id under
 /// `icp0.io`, as a browser spells it. Its answers there are certified
@@ -281,26 +269,13 @@ fn delete_all(path: &HttpCertificationPath, cs: &Certs) {
 
 fn cel() -> &'static DefaultResponseOnlyCelExpression<'static> {
     static CEL: OnceLock<DefaultResponseOnlyCelExpression<'static>> = OnceLock::new();
-    CEL.get_or_init(|| {
-        DefaultCelBuilder::response_only_certification()
-            .with_response_certification(DefaultResponseCertification::certified_response_headers(
-                CERTIFIED_HEADERS.to_vec(),
-            ))
-            .build()
-    })
+    CEL.get_or_init(|| ic_git_serve::cert::response_only(&CERTIFIED_HEADERS))
 }
 
 /// The domain form: the request's Host and method are in the hash too.
 fn full_cel() -> &'static DefaultFullCelExpression<'static> {
     static CEL: OnceLock<DefaultFullCelExpression<'static>> = OnceLock::new();
-    CEL.get_or_init(|| {
-        DefaultCelBuilder::full_certification()
-            .with_request_headers(vec!["host"])
-            .with_response_certification(DefaultResponseCertification::certified_response_headers(
-                CERTIFIED_HEADERS.to_vec(),
-            ))
-            .build()
-    })
+    CEL.get_or_init(|| ic_git_serve::cert::full(&["host"], &CERTIFIED_HEADERS))
 }
 
 /// The form of a chunk past the first: the request's `Range` is in the
@@ -310,14 +285,7 @@ fn full_cel() -> &'static DefaultFullCelExpression<'static> {
 /// path's own entry, in the full form.
 fn chunk_cel() -> &'static DefaultFullCelExpression<'static> {
     static CEL: OnceLock<DefaultFullCelExpression<'static>> = OnceLock::new();
-    CEL.get_or_init(|| {
-        DefaultCelBuilder::full_certification()
-            .with_request_headers(vec!["host", "range"])
-            .with_response_certification(DefaultResponseCertification::certified_response_headers(
-                CERTIFIED_HEADERS.to_vec(),
-            ))
-            .build()
-    })
+    CEL.get_or_init(|| ic_git_serve::cert::full(&["host", "range"], &CERTIFIED_HEADERS))
 }
 
 fn cel_text() -> &'static str {
@@ -340,13 +308,10 @@ fn chunk_text() -> &'static str {
 /// site.rs puts it on every answer of `serve` and on the pages beside
 /// it; `attach` replaces it when the entry it found covers otherwise.
 pub fn expression_header() -> (String, String) {
-    (CERTIFICATE_EXPRESSION_HEADER_NAME.to_string(), cel_text().to_string())
+    ic_git_serve::cert::expression_header(cel_text())
 }
 
-fn set_expression(res: &mut HttpResponse, text: &str) {
-    res.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(CERTIFICATE_EXPRESSION_HEADER_NAME));
-    res.headers.push((CERTIFICATE_EXPRESSION_HEADER_NAME.to_string(), text.to_string()));
-}
+use ic_git_serve::cert::set_expression;
 
 /// What an entry's certificate covers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -546,14 +511,6 @@ thread_local! {
 /// holds to its message (`site_entries`).
 const BODY_CACHE: usize = 20_000;
 
-fn cert_response(res: &HttpResponse) -> CertResponse<'_> {
-    CertResponse::builder()
-        .with_status_code(StatusCode::from_u16(res.status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
-        .with_headers(res.headers.clone())
-        .with_body(res.body.as_slice())
-        .build()
-}
-
 /// The request a domain's entry is made for: the method and the Host,
 /// which are what its hash covers (the path is the tree's).
 fn request(method: &str, path: &str, host: &str) -> CertRequest<'static> {
@@ -561,11 +518,7 @@ fn request(method: &str, path: &str, host: &str) -> CertRequest<'static> {
 }
 
 fn request_with(method: &str, path: &str, headers: Vec<(String, String)>) -> CertRequest<'static> {
-    CertRequest::builder()
-        .with_method(Method::from_bytes(method.as_bytes()).unwrap_or(Method::GET))
-        .with_url(path.to_string())
-        .with_headers(headers)
-        .build()
+    ic_git_serve::cert::request(method, path, headers)
 }
 
 /// The request for the chunk at byte `start`, as the gateway sends it:
@@ -574,7 +527,7 @@ fn chunk_request(method: &str, path: &str, host: &str, start: usize) -> CertRequ
     request_with(
         method,
         path,
-        vec![("host".to_string(), host.to_string()), ("range".to_string(), format!("bytes={start}-"))],
+        vec![("host".to_string(), host.to_string()), ic_git_serve::cert::range_header(start)],
     )
 }
 
@@ -582,15 +535,15 @@ fn chunk_request(method: &str, path: &str, host: &str, start: usize) -> CertRequ
 /// `None` only for a response without the expression header, which none
 /// of theirs is.
 fn certify(res: &HttpResponse, body_hash: Option<[u8; 32]>) -> Option<HttpCertification> {
-    HttpCertification::response_only(cel(), &cert_response(res), body_hash).ok()
+    ic_git_serve::cert::certify_response(cel(), res, body_hash)
 }
 
 fn certify_full(method: &str, path: &str, host: &str, res: &HttpResponse, body_hash: Option<[u8; 32]>) -> Option<HttpCertification> {
-    HttpCertification::full(full_cel(), &request(method, path, host), &cert_response(res), body_hash).ok()
+    ic_git_serve::cert::certify_full(full_cel(), &request(method, path, host), res, body_hash)
 }
 
 fn certify_chunk(method: &str, path: &str, host: &str, start: usize, res: &HttpResponse, body_hash: Option<[u8; 32]>) -> Option<HttpCertification> {
-    HttpCertification::full(chunk_cel(), &chunk_request(method, path, host, start), &cert_response(res), body_hash).ok()
+    ic_git_serve::cert::certify_full(chunk_cel(), &chunk_request(method, path, host, start), res, body_hash)
 }
 
 /// The body hash of a blob, or of its chunk `chunk` when it is answered
@@ -1512,15 +1465,7 @@ fn data_certificate() -> Option<Vec<u8>> {
     }
 }
 
-/// The IC-Certificate header: the certificate, the witness and the
-/// expression path, each CBOR then base64, as the gateway reads them.
-fn certificate_header(cert: &[u8], tree: &HashTree, expr_path: &[String]) -> (String, String) {
-    use ic_http_certification::utils::{build_v2_certificate_header_value, cbor_encode_to_base64};
-    (
-        ic_http_certification::CERTIFICATE_HEADER_NAME.to_string(),
-        build_v2_certificate_header_value(cert, tree, &cbor_encode_to_base64(&expr_path)),
-    )
-}
+use ic_git_serve::cert::certificate_header;
 
 #[cfg(test)]
 pub(crate) fn set_cap_for_tests(cap: usize) {

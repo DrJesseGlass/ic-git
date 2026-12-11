@@ -831,6 +831,7 @@ dependencies = [
  "ic-certification",
  "ic-dev-kit-rs",
  "ic-git-common",
+ "ic-git-serve",
  "ic-git-types",
  "ic-http-certification",
  "ic-multisig",
@@ -839,6 +840,20 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+ "sha2",
+]
+
+[[package]]
+name = "ic-git-serve"
+version = "0.1.0"
+dependencies = [
+ "candid",
+ "hex",
+ "ic-certification",
+ "ic-dev-kit-rs",
+ "ic-http-certification",
+ "serde",
+ "serde_bytes",
  "sha2",
 ]
 
@@ -1300,6 +1315,26 @@ name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
+name = "site_canister"
+version = "0.1.0"
+dependencies = [
+ "candid",
+ "hex",
+ "ic-cdk",
+ "ic-cdk-timers",
+ "ic-certification",
+ "ic-dev-kit-rs",
+ "ic-git-serve",
+ "ic-http-certification",
+ "ic-stable-structures",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha1-checked",
+ "sha2",
+]
 
 [[package]]
 name = "slab"
