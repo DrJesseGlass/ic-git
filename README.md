@@ -90,6 +90,10 @@ tools/console-routes-test.mjs
 tools/console-escape-test.mjs
                         the browser and console against hostile /api and query
                         answers: no markup written, gas ledgers pinned; offline
+tools/console-names-test.mjs
+                        the console's Candid field names against the .did of
+                        each method it calls, so no field it reads decodes
+                        unnamed (as undefined); offline
 core/verifier.js        the verification core: the loader inlines it and the
                         extension copies it (both synced by tools/sync-core.mjs);
                         readCanisterState reads a canister's module hash and
