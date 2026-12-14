@@ -2,8 +2,10 @@
 
 Status: design, 2026-12-10. Built: leg 1, uploads (#266), leg 2,
 serving (2026-12-11: range chunks and the fallback page, sections 2
-and 4), and leg 3, site hosts (2026-12-11, section 1, "The site host");
-the rest is design. The benchmark is
+and 4), leg 3, site hosts (2026-12-11, section 1, "The site host"), and
+leg 4, the verifier (2026-12-11, "The verifier"); all four live on
+mainnet since v0.3.28 (2026-12-13, VERIFIED.md), the first site host
+ic-vote's (2026-12-14). The rest is design. The benchmark is
 Curve's frontend (github.com/curvefi/curve-frontend, MIT, upstream
 commit d01f521e6b), built and tried locally only. Its bundle carries a
 clone detector that reports every copy served anywhere but

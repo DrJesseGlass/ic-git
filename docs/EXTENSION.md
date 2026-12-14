@@ -559,8 +559,11 @@ decoded as other text.
   that the git canister made with the core's `readSiteHost`, against
   the replica's root key. The core takes it for a site host of that git
   canister, and of no other.
-- No site host is live on mainnet yet, so the browser suites have no
-  site host case. Each step was checked by hand on 2026-12-11, in Chrome
+- The browser suites have no site host case yet. The first site host
+  on mainnet went live on 2026-12-14, ic-vote's
+  `jbylq-daaaa-aaaab-ahhla-cai`, and the core's `verify({ siteHost })`
+  reads it VERIFIED; the cases are a next step (below). Each step was
+  checked by hand on 2026-12-11, in Chrome
   for Testing 159 and Firefox 162, headless, with a local server answering
   for a mainnet canister that is not a site host, the ICP ledger
   (`ryjl3-tyaaa-aaaaa-aaaba-cai`):
@@ -820,9 +823,12 @@ where 0.3.0 still pins the first two and, since the handover of
 2026-11-29, judges both canisters "ungoverned". It asks for three
 permissions more: the `ic-git.com` host and `browsingData` in both, and
 `declarativeNetRequest` in Firefox (docs/STORE.md).
-0.5.0, not yet published, carries the core as package 1.2.0 and learns
+0.5.0, published on 2026-12-13 with the release that brought site hosts
+(v0.3.28, VERIFIED.md), carries the core as package 1.2.0 and learns
 site hosts ("Site hosts"). It asks for `scripting` in both, and in Chrome
-for `webRequest` and the `*.icp0.io` host, and needs Chrome 128.
+for `webRequest` and the `*.icp0.io` host, and needs Chrome 128. The
+live suites passed against that release, strict: Chrome 71/71, Firefox
+54/54.
 
 | Date | Package | Version | Commit | sha256 of SHA256SUMS | Registry tx | Chrome store id |
 |---|---|---|---|---|---|---|
@@ -838,6 +844,8 @@ for `webRequest` and the `*.icp0.io` host, and needs Chrome 128.
 | 2026-11-16 | Firefox (`ic-git-extension-firefox`) | 0.3.0 | `64a6c75730a9586598d18a171e7f9146faf19f0f` | `fd84d305d45e434acb6c9babb829f75c5ea0e1d25665501ec58516ba0c6a9d7d` | [`0x61ffae38...1a0e`](https://sepolia.etherscan.io/tx/0x61ffae38f014fc79dc5009cf68cf04729a2c4c06d538ad5ddf3a01c0aeb31a0e) (Sepolia 12147966) | n/a |
 | 2026-12-09 | Chrome (`ic-git-extension`) | 0.4.0 | `8145691fd23c4adf63ecfae51dee3fb1025c0134` | `8b471aa240ca8f1ae193ad99121f38463e1131ee837080115b9c5b600ee804f8` | [`0x27f82536...b48f`](https://sepolia.etherscan.io/tx/0x27f8253652eb80cc17d940d06b9864569c9782bb8fe1f901a33a26f02da3b48f) (Sepolia 12304456) | `fdcegfanhmpdnbcalfjdlboebhknkhco` |
 | 2026-12-09 | Firefox (`ic-git-extension-firefox`) | 0.4.0 | `8145691fd23c4adf63ecfae51dee3fb1025c0134` | `0fe053a3feb096b7f17798b3bab4977ab067438e020781416d880711b8ad9ed1` | [`0x027a0788...6772`](https://sepolia.etherscan.io/tx/0x027a07884dc0966cb901792cd594bfe5c0a9441fa3e7a88f4a3bb02217fd6772) (Sepolia 12304462) | n/a |
+| 2026-12-13 | Chrome (`ic-git-extension`) | 0.5.0 | `20f52b60ba92519d1237b6a6fc30334ff31f1267` | `a3213684e27a360a551189e5f891abccbf1d05bd9ba74fc35a02a9c33b560980` | [`0x28f37e9c...18c8`](https://sepolia.etherscan.io/tx/0x28f37e9cdc431e2f969ea4be42a5d765409fe6824f1346a815d8bf5c47a018c8) (Sepolia 12332574) | `fdcegfanhmpdnbcalfjdlboebhknkhco` |
+| 2026-12-13 | Firefox (`ic-git-extension-firefox`) | 0.5.0 | `20f52b60ba92519d1237b6a6fc30334ff31f1267` | `417e3e62ba7976970c96decb76154c913676341a2844e208347d2b6669551750` | [`0xb40f5d4a...08ef`](https://sepolia.etherscan.io/tx/0xb40f5d4a5aced76854130849d547746dd1fa26f104ad8353e4d28acac9ab08ef) (Sepolia 12332576) | n/a |
 
 ## Next
 
@@ -861,8 +869,9 @@ for `webRequest` and the `*.icp0.io` host, and needs Chrome 128.
   ic-git "ungoverned", which is the safe direction. Twice so far: the
   handovers of 2026-11-29 and 2026-12-09, both pinned by 0.4.0.
 - Browser cases at a site host, in `tools/extension-test.mjs` and
-  `tools/extension-firefox-test.mjs`, once one is live on mainnet: found
-  on a first visit, the tab loaded again covered, the page run at its own
+  `tools/extension-firefox-test.mjs`, against ic-vote's
+  (`jbylq-daaaa-aaaab-ahhla-cai`, live since 2026-12-14): found on a
+  first visit, the tab loaded again covered, the page run at its own
   origin with a wallet, tampering stopped, and its other spellings
   stopped. Until then the steps were checked by hand (Testing).
 - The K-of-N attestations (docs/ATTESTATION.md) behind the same stop page.
