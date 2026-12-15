@@ -47,6 +47,90 @@ records it under `git_canister`.
 | 2026-12-06 | `cabd3c9` | `v0.3.24` | `3ec25725afaee8808f94f7feaa79d6bd3195b528d22f935df499483e695c913e` (gz) | MATCH by the governor's log, recorded 2026-12-08 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47679407953](https://github.com/DrJesseGlass/ic-git/actions/runs/47679407953), identical hash; installed by governor egbya's proposal 6 |
 | 2026-12-08 | `0dda441` | `v0.3.25` | `d921a11ae972adc57febbec6a9abe2889bf82e8ae7ccc5ddba91729ab9a3c2af` (gz) | MATCH, 2026-12-08 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 48111716607](https://github.com/DrJesseGlass/ic-git/actions/runs/48111716607), identical hash; installed by governor egbya's proposal 7 |
 | 2026-12-09 | `aba98c7` | `v0.3.26` | `35b9fcfe8e0afe3e3ddb51e14ad850d8d2a974cdb1be1b3971b8d5c56955487c` (gz) | MATCH, 2026-12-09 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 48345165977](https://github.com/DrJesseGlass/ic-git/actions/runs/48345165977), identical hash; installed by governor egbya's proposal 8, and again by its successor kdnwp's proposal 1 |
+| 2026-12-13 | `20f52b6` | `v0.3.28` | `99b403b38ca464c3f04d16f759d94cf7c54f0467ddfd379e21c89d5b610451cb` (gz) | MATCH, 2026-12-13 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 49385027265](https://github.com/DrJesseGlass/ic-git/actions/runs/49385027265), identical hash; installed by governor kdnwp's proposal 2 |
+
+## v0.3.28, both canisters -- 2026-12-13
+
+Both canisters from one tag, `20f52b6`, the merge of #271: site hosts
+(docs/LARGE_SITES.md, legs 1 to 4). v0.3.27 (`4b8cb2a`) was tagged and
+built (CI [run 48734167822](https://github.com/DrJesseGlass/ic-git/actions/runs/48734167822))
+but never installed; its changes come with this one. The git canister
+takes: a page's certified answer covers the Host it was asked at, for
+the canister's own host alone (#264); a history too large for one push,
+and a push of nothing (#266); files past one answer served in certified
+range chunks, and a bundle's `200.html` answering every miss (#267);
+the site host canister, on serving code shared with `/site/`
+(`crates/serve`, #268), which the git canister creates, fills and alone
+controls once a site's owner turns it on (#269), and carries as a
+module built from the same commit (#270). The authority takes the other
+half: `set_site_host`, charged to the repo's owner, and the timer's
+top-up of each host from its owner's balance (#269); and
+`publish_site_host_record`, the `ic-git#site-host` record, sent once
+`ic-git#git` has gone out for the module the git canister runs (#270).
+Both take ic-dev-kit-rs 0.4.3 from crates.io (#262). #271 changes no
+canister: it is the verifier core 1.2.0 and extensions 0.5.0.
+
+The pinned container built `20f52b6` to `99b403b3...51cb` (gz; raw
+`bbb29197...a6cb`) for the authority, `cfd036ec...2d87` (gz; raw
+`fe508c5e...2d90`) for the git canister and `4cf39614...f2ac` (gz; raw
+`45a7d91d...80a4`) for the site host module the git canister embeds;
+CI built the tag on a GitHub Actions x86_64 runner
+([run 49385027265](https://github.com/DrJesseGlass/ic-git/actions/runs/49385027265)) and agreed byte for byte on
+every module. The combined build, the rollback artifact, built to
+`eeb84a39...57b8`; the tree's governor to `f8755f36...de8d`, which
+neither governor runs (both are immutable). The e2e passed on `20f52b6`,
+each the first run: combined 621/0 with the upgrade from v0.3.26, the
+release both canisters ran, and split 506/0.
+
+The authority went first: the git canister's upgrade asks it, once, for
+`ic-git#site-host`, a method v0.3.26 does not have. Governor kdnwp's
+proposal 2 (1,281.9 G cycles read before), three chunks, one approval;
+the new code published `ic-git#canister` in Sepolia tx
+`0xb06d089f...ee77`, block 12329547. Then git governor b53er's proposal
+2 (797.1 G read before), two chunks, one approval; the authority
+published `ic-git#git` (commit `20f52b6`, `cfd036ec...2d87`) in tx
+`0x4a3bd559...6c01`, block 12330968, and `ic-git#site-host` (commit
+`20f52b6`, `4cf39614...f2ac`, what the git canister's
+`site_host_module` reports) in tx `0xddbde148...bdd3`, block 12330969.
+Right after, a clone of ic-git from the raw host was fsck-clean (3,730
+objects), `/api/ic-git/pulls` answered, and ic-git.com and
+vote.jesse.glass were served; evm-test.jesse.glass served `evm-demo`'s
+only file, `contract.hex` (its root answers 404: `evm-demo` holds no
+`index.html`). `tools/check-module-hash.sh` reads MATCH for both
+canisters and both governors against this record.
+
+Then the pages. main went to the canister's own `ic-git` repo and
+`ic-git#site` named `20f52b6` (block 12331906). The extensions' live
+suites passed against the release, strict: Chrome 71/71 and Firefox
+54/54 (Firefox's first run stopped at its fifth case on a refused
+connection to the suite's own proxy; the rerun was clean). Extensions
+0.5.0 were published: `ic-git-extension#site` (block 12332574) and
+`ic-git-extension-firefox#site` (block 12332576), both VERIFIED by
+`tools/verify.mjs` (docs/EXTENSION.md, "Releases"). On 2026-12-14
+ic-vote's owner turned on the first site host,
+`jbylq-daaaa-aaaab-ahhla-cai`, paying 1.5 T cycles from the owner's
+balance after an ICP deposit: its certified controllers are the git
+canister alone, its module is `4cf39614...f2ac`, its
+`/.well-known/ic-git-site` is certified and names ic-vote at `bed2ced`,
+and core 1.2.0's `verify({ siteHost })` reads it VERIFIED against
+`ic-vote#site`. The console showed that host as "undefined", a field
+name its Candid decoder lacked (#273); main at `5b65016` went to the
+`ic-git` repo with the fix, and `ic-git#site` named it (block
+12338191).
+
+On 2026-12-15 ic-vote moved to its host: its `HOME` names
+`https://jbylq-daaaa-aaaab-ahhla-cai.icp0.io`, and `ic-vote#site` and
+`ic-vote#app` name `4e0fd44`, which the host serves and the core reads
+VERIFIED there. Extension 0.5.0, unpacked from main, read the live host
+in Chrome for Testing 159 and Firefox 162: found on a first visit and
+then OK ("ic-vote verified at commit 4e0fd44dd926"), the page running
+at its own origin, OK again with no reload, its raw spelling stopped,
+http upgraded. The same day the two tenant domains went:
+`vote.jesse.glass` (ic-vote's, which the host replaces) and
+`evm-test.jesse.glass` (evm-demo's, the domain test of 2026-11-18), each
+by `set_site_domains` with an empty list, its DNS records removed, and
+its gateway registration deleted (the status request answers 404).
+`ic-git.com`, the console's, is the one domain the git canister serves.
 
 ## The governor handover -- 2026-12-09
 
@@ -837,6 +921,7 @@ sites are read from and keeps v0.3.8.
 | 2026-11-30 | `e203942` | `v0.3.18` | `9b9b45a142876f89b49dbdc8d91b1efcf8394a0f128b87ae9632274918d9ca3f` (gz) | MATCH, 2026-11-30 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 46483087564](https://github.com/DrJesseGlass/ic-git/actions/runs/46483087564), identical hash; installed by git governor eba6u's proposal 2 |
 | 2026-12-05 | `248cb37` | `v0.3.23` | `0527b27cfd754913f3a4762ec2fcc678687021458b659b22b6f3dfb93c77b810` (gz) | MATCH, 2026-12-05 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 47413717413](https://github.com/DrJesseGlass/ic-git/actions/runs/47413717413), identical hash; installed by git governor eba6u's proposal 3 |
 | 2026-12-09 | `aba98c7` | `v0.3.26` | `becf16f2246a9c38884f59c557f23217b7b8521880543ae9b7b605da0e6ddcce` (gz) | MATCH, 2026-12-09 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 48345165977](https://github.com/DrJesseGlass/ic-git/actions/runs/48345165977), identical hash; installed by git governor eba6u's proposal 4, and again by its successor b53er's proposal 1 |
+| 2026-12-13 | `20f52b6` | `v0.3.28` | `cfd036eccff53816777e70a0d9f188bf123daab544ba63346349aab111282d87` (gz) | MATCH, 2026-12-13 | deployer (pinned container, macOS arm64 host under emulation); GitHub Actions amd64 runner, [run 49385027265](https://github.com/DrJesseGlass/ic-git/actions/runs/49385027265), identical hash; installed by git governor b53er's proposal 2 |
 
 The pinned container built `28288c9`, the merge of #135, to
 `d5b5bba7...49a7` (gz; raw `f25d202c...98fd`) for the git canister;
