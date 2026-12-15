@@ -562,8 +562,12 @@ decoded as other text.
 - The browser suites have no site host case yet. The first site host
   on mainnet went live on 2026-12-14, ic-vote's
   `jbylq-daaaa-aaaab-ahhla-cai`, and the core's `verify({ siteHost })`
-  reads it VERIFIED; the cases are a next step (below). Each step was
-  checked by hand on 2026-12-11, in Chrome
+  reads it VERIFIED; the cases are a next step (below). On 2026-12-15
+  0.5.0, unpacked, read it by hand in Chrome for Testing 159 and Firefox
+  162: found on a first visit (Chrome's badge: the claim, then the
+  record check, then OK), the page run at its own origin, OK again with
+  no reload, the raw spelling stopped, http upgraded. Before it was
+  live, each step was checked by hand on 2026-12-11, in Chrome
   for Testing 159 and Firefox 162, headless, with a local server answering
   for a mainnet canister that is not a site host, the ICP ledger
   (`ryjl3-tyaaa-aaaaa-aaaba-cai`):

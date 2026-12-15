@@ -118,6 +118,20 @@ name its Candid decoder lacked (#273); main at `5b65016` went to the
 `ic-git` repo with the fix, and `ic-git#site` named it (block
 12338191).
 
+On 2026-12-15 ic-vote moved to its host: its `HOME` names
+`https://jbylq-daaaa-aaaab-ahhla-cai.icp0.io`, and `ic-vote#site` and
+`ic-vote#app` name `4e0fd44`, which the host serves and the core reads
+VERIFIED there. Extension 0.5.0, unpacked from main, read the live host
+in Chrome for Testing 159 and Firefox 162: found on a first visit and
+then OK ("ic-vote verified at commit 4e0fd44dd926"), the page running
+at its own origin, OK again with no reload, its raw spelling stopped,
+http upgraded. The same day the two tenant domains went:
+`vote.jesse.glass` (ic-vote's, which the host replaces) and
+`evm-test.jesse.glass` (evm-demo's, the domain test of 2026-11-18), each
+by `set_site_domains` with an empty list, its DNS records removed, and
+its gateway registration deleted (the status request answers 404).
+`ic-git.com`, the console's, is the one domain the git canister serves.
+
 ## The governor handover -- 2026-12-09
 
 Both canisters changed governors again, for three findings of the

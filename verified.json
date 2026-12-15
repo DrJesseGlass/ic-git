@@ -910,7 +910,7 @@
           "id": "jbylq-daaaa-aaaab-ahhla-cai",
           "repo": "ic-vote",
           "created": "2026-12-14",
-          "note": "the first site host: turned on by ic-vote's owner (set_site_host, signed in OISY at ic-git.com), 1.5 T cycles charged to the owner's balance. Checked the same day: certified controllers [34koz-jyaaa-aaaab-ahejq-cai] alone, module hash 4cf39614...f2ac; /.well-known/ic-git-site certified, naming ic-vote at bed2ced and the git canister; the page byte for byte the site's; core 1.2.0's verify({ siteHost }) VERIFIED against ic-vote#site (H1, H2, R, B, D, E)"
+          "note": "the first site host: turned on by ic-vote's owner (set_site_host, signed in OISY at ic-git.com), 1.5 T cycles charged to the owner's balance. Checked the same day: certified controllers [34koz-jyaaa-aaaab-ahejq-cai] alone, module hash 4cf39614...f2ac; /.well-known/ic-git-site certified, naming ic-vote at bed2ced and the git canister; the page byte for byte the site's; core 1.2.0's verify({ siteHost }) VERIFIED against ic-vote#site (H1, H2, R, B, D, E); on 2026-12-15 ic-vote's HOME moved here (ic-vote#site and ic-vote#app at 4e0fd44), extension 0.5.0 read it OK in Chrome for Testing 159 and Firefox 162, and vote.jesse.glass, the domain it replaces, was taken down"
         }
       ]
     }
