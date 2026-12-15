@@ -828,7 +828,7 @@ permissions more: the `ic-git.com` host and `browsingData` in both, and
 site hosts ("Site hosts"). It asks for `scripting` in both, and in Chrome
 for `webRequest` and the `*.icp0.io` host, and needs Chrome 128. The
 live suites passed against that release, strict: Chrome 71/71, Firefox
-54/54.
+54/54. Submitted to both stores on 2026-12-15.
 
 | Date | Package | Version | Commit | sha256 of SHA256SUMS | Registry tx | Chrome store id |
 |---|---|---|---|---|---|---|
