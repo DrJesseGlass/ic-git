@@ -853,18 +853,15 @@ live suites passed against that release, strict: Chrome 71/71, Firefox
 
 ## Next
 
-- Check the first store-installed copy of each package (0.2.1) with
-  `--digest` before users are told to rely on it (docs/STORE.md).
-  Chrome: done 2026-10-27. 0.2.1 installed from the Chrome Web Store
-  (id `fdcegfanhmpdnbcalfjdlboebhknkhco`) digests to `ad388dea...f5dc`,
-  the record's `bundleHash`, so the store changed nothing the tool's
-  rules do not account for; `tools/verify.mjs ic-git-extension /
-  --record site` reads the same hash from the registry and VERIFIED.
-  Firefox: not yet checked. Mozilla approved and signed 0.2.1 on
-  2026-10-21, minutes after it was submitted, and addons.mozilla.org does
-  not list `verifier@ic-git.dev` publicly: it is distributed unlisted
-  (docs/STORE.md, "listed or unlisted"), so the copy to check is the
-  signed `.xpi` from the developer hub, installed into Firefox.
+- Check each store-installed release with `--digest` before users are
+  told to rely on it (docs/STORE.md). 0.5.0: done 2026-12-16 for both.
+  Chrome: the copy the Chrome Web Store installed (id
+  `fdcegfanhmpdnbcalfjdlboebhknkhco`, `0.5.0_0`) digests to
+  `a3213684...0980`, the record's `bundleHash`. Firefox: the signed
+  `verifier@ic-git.dev.xpi` Mozilla approved, installed into Firefox and
+  unzipped, digests to `417e3e62...1750`, the record's `bundleHash`. So
+  neither store changed anything the tool's rules do not account for.
+  Earlier: Chrome 0.2.1 checked 2026-10-27 (`ad388dea...f5dc`).
 - The extension hashing its own files and showing whether they match the
   record: catches an unpublished update, not a tampered extension, which
   would lie about itself.
