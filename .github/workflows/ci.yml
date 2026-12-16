@@ -47,9 +47,25 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          arguments: --locked
+      # cargo-deny from its release binary, pinned by version and sha256,
+      # not cargo-deny-action: the action builds a Docker image on every
+      # run, and a Docker Hub outage (2026-12-16, 429 and 401 on the
+      # runner's anonymous pull) failed the gate without checking anything.
+      # Dependabot does not see this pin: bump the version and the sum
+      # together, the sum from the release's .sha256 asset.
+      - name: Install cargo-deny
+        env:
+          DENY_VERSION: "0.22.2"
+          DENY_SHA256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+        run: |
+          name="cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$name.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY_VERSION}/$name.tar.gz"
+          echo "$DENY_SHA256  $RUNNER_TEMP/$name.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
+          install -m 0755 "$RUNNER_TEMP/$name/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+      - name: cargo deny
+        run: cargo deny --locked check
 
   # The verification clients: core/verifier.js and the BLS bundle are the
   # one source the loader and both extensions carry copies of, and each
