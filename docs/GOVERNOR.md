@@ -200,7 +200,8 @@ Before approving an Upgrade:
    a ballot names only the proposal's id). A governor from before
    2026-12 has no `review`; there, `status`.
 2. Rebuild that commit: `git checkout <commit> && tools/reproducible-build.sh --docker`.
-   The `built module sha256` line must equal `module_sha256`.
+   The `authority sha256` line (ic-git's governor) or the `git sha256`
+   line (the git canister's) must equal `module_sha256`.
 3. Read what changed since the commit ic-git runs now
    (`verified.json`'s newest entry).
 

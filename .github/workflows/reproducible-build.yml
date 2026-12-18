@@ -105,7 +105,7 @@ jobs:
             echo '## Reproducible build'
             echo
             echo '```'
-            grep -E '^(source commit|built module sha256|raw wasm sha256|artifact|base image digest|governor|authority|git (raw sha256|sha256|artifact)|site host|on-chain module hash|MATCH|MISMATCH)' "$RUNNER_TEMP/build.log" || tail -20 "$RUNNER_TEMP/build.log"
+            grep -E '^(source commit|built module sha256|raw wasm sha256|artifact|base image digest|governor|authority|git (raw sha256|sha256|artifact)|site host|combined sha256|on-chain module hash|MATCH|MISMATCH)' "$RUNNER_TEMP/build.log" || tail -20 "$RUNNER_TEMP/build.log"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

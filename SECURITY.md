@@ -68,8 +68,6 @@ it stays, for the reason given. Anything not listed was fixed.
 | The hourly refill tick scans every gas account | crates/authority/src/gas.rs | accept until accounts number in the thousands |
 | After an upgrade in the middle of a send, the next send can sign over a pending transaction until an operator resets the nonce | crates/evm-signer/src/signer.rs | accept: stated in the code; the operator path exists |
 | A git canister that never imported may still freeze and import | crates/git/src/transfer.rs | accept: controller-only, and a successor needs it |
-| `tools/reproducible-build.sh --check` compares the combined module, which no mainnet canister runs; REPRODUCIBLE_BUILD.md is stale there | tools/, REPRODUCIBLE_BUILD.md | fix |
-| The build image fetches dfx with `curl \| sh`, unhashed | Dockerfile.build | fix: pin the release archive by sha256 |
 
 ### With a compromised git canister
 

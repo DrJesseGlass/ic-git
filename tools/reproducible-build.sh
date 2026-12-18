@@ -8,7 +8,9 @@
 #                                          exports target/reproducible/combined_canister-<commit>.wasm
 #                                          and, since the canister split (step 12), the
 #                                          authority and git canister modules beside it
-#   tools/reproducible-build.sh --check    also diff the result vs the IC module hash
+#   tools/reproducible-build.sh --check    also diff the authority and git canister
+#                                          modules vs the hashes the IC reports for
+#                                          umobs and 34koz
 #   tools/reproducible-build.sh --allow-dirty  build a tree with uncommitted edits
 #
 # The IC module hash is the sha256 of the deployed wasm module, so a matching
@@ -22,12 +24,16 @@
 # applies the --remap-path-prefix mapping that makes the hash machine-
 # independent, which a bare `dfx build` does not.
 #
-# Exit codes: 0 match (or no --check), 1 mismatch, 2 usage, 3 could not read
+# Exit codes: 0 both match (or no --check), 1 either mismatches, 2 usage, 3 could not read
 # the on-chain hash (which is NOT a mismatch and must not be reported as one).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-CANISTER=umobs-yiaaa-aaaab-agyrq-cai
+# Since the cut (docs/CANISTER_SPLIT.md, step 16, 2026-11-16) umobs runs the
+# authority module and 34koz the git canister module; the combined module,
+# still built for the e2e and older records, runs on neither.
+AUTHORITY=umobs-yiaaa-aaaab-agyrq-cai
+GIT=34koz-jyaaa-aaaab-ahejq-cai
 cleanup_paths=()
 cleanup() { [ ${#cleanup_paths[@]} -eq 0 ] || rm -rf "${cleanup_paths[@]}"; }
 trap cleanup EXIT
@@ -40,7 +46,7 @@ for arg in "$@"; do
     --docker) use_docker=1 ;;
     --check)  do_check=1 ;;
     --allow-dirty) allow_dirty=1 ;;
-    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     *) echo "unknown arg: $arg" >&2; exit 2 ;;
   esac
 done
@@ -139,6 +145,7 @@ if [ "$use_docker" = 1 ]; then
     printf '%-20s: %s\n' "$label raw sha256" "$split_wasm"
     printf '%-20s: %s\n' "$label sha256" "$split_gz"
     printf '%-20s: %s\n' "$label artifact" "$split_out.gz"
+    printf -v "built_$label" '%s' "$split_gz"
   done
   # The governor, built in the same container run (Dockerfile.build).
   gov_wasm=$(echo "$hashes" | awk '$2=="governor.wasm"{print $1}')
@@ -205,46 +212,62 @@ else
     label=${name%_canister}
     split_wasm=.dfx/local/canisters/$name/$name.wasm
     printf '%-20s: %s\n' "$label raw sha256" "$(shasum -a 256 "$split_wasm" | awk '{print $1}')"
-    printf '%-20s: %s\n' "$label sha256" "$(gzip -9 -n -c "$split_wasm" | shasum -a 256 | awk '{print $1}')"
+    split_gz=$(gzip -9 -n -c "$split_wasm" | shasum -a 256 | awk '{print $1}')
+    printf '%-20s: %s\n' "$label sha256" "$split_gz"
+    printf -v "built_$label" '%s' "$split_gz"
   done
   if [ "$(shasum -a 256 Cargo.lock | awk '{print $1}')" != "$lock_before" ]; then
     echo "Cargo.lock changed during the build; see above." >&2
     exit 1
   fi
 fi
-echo "built module sha256 : $built"  # sha256 of the artifact to install
+echo "combined sha256     : $built  (the e2e's; no mainnet canister runs it)"
 
 if [ "$do_check" = 1 ]; then
-  # `|| onchain=""` is load-bearing: a plain assignment takes the pipeline's
-  # status, so under `set -e`/`pipefail` a missing dfx or a failed boundary-node
-  # call would kill the run here and print no verdict at all. Keep stderr so the
-  # reason is visible instead of silently discarded.
+  # Each split module against the hash the IC reports for its canister.
+  # A read needs no identity, and dfx refuses insecurely stored ones on
+  # mainnet (a fresh CI runner's default identity is exactly that), so ask
+  # as anonymous unless the caller says otherwise. dfx still verifies the
+  # certificate, so the hash is the subnet's word, not the boundary node's.
+  # The native path's .gz is this machine's gzip's, which may not be the
+  # container's: only --docker hashes are the ones a record names.
   info_err=$(mktemp)
   cleanup_paths+=("$info_err")
-  # A read needs no identity, and dfx refuses insecurely stored ones on
-  # mainnet (a fresh CI runner's default identity is exactly that), so ask as
-  # anonymous unless the caller says otherwise. dfx still verifies the
-  # certificate, so the hash is the subnet's word, not the boundary node's.
-  onchain=$(dfx canister --network ic --identity "${DFX_IDENTITY:-anonymous}" info "$CANISTER" 2>"$info_err" \
-            | awk '/Module hash/{sub(/^0x/, "", $3); print $3}') || onchain=""
-  if [ -z "$onchain" ]; then
-    echo "on-chain module hash: <unreadable>"
-    echo "could not read the on-chain module hash -- this is NOT a mismatch." >&2
-    if command -v dfx >/dev/null; then
-      sed 's/^/  dfx: /' "$info_err" >&2 || true
-    else
-      echo "  dfx not found on PATH (the --docker build does not require it," >&2
-      echo "  but --check does; install dfx or read the hash yourself:" >&2
-      echo "  https://dashboard.internetcomputer.org/canister/$CANISTER)" >&2
+  verdict=0
+  for pair in "authority:$AUTHORITY" "git:$GIT"; do
+    label=${pair%%:*} id=${pair#*:}
+    want_var="built_$label"
+    want=${!want_var:-}
+    if [ -z "$want" ]; then
+      echo "no $label module was built (a recipe before the split); nothing to compare for $id" >&2
+      [ "$verdict" = 1 ] || verdict=3
+      continue
     fi
-    exit 3
-  fi
-  echo "on-chain module hash: $onchain"
-  if [ "$built" = "$onchain" ]; then
-    echo "MATCH -- $CANISTER is running exactly this source."
-  else
-    echo "MISMATCH -- deployed code differs from this source tree."
-    echo "(expected after local edits; rebuild from the attested commit to compare.)"
-    exit 1
-  fi
+    # `|| onchain=""` is load-bearing: a plain assignment takes the
+    # pipeline's status, so under set -e/pipefail a failed read would end
+    # the run here with no verdict at all.
+    onchain=$(dfx canister --network ic --identity "${DFX_IDENTITY:-anonymous}" info "$id" 2>"$info_err" \
+              | awk '/Module hash/{sub(/^0x/, "", $3); print $3}') || onchain=""
+    if [ -z "$onchain" ]; then
+      printf 'on-chain module hash: %s <unreadable>\n' "$label"
+      echo "could not read $id's module hash -- this is NOT a mismatch." >&2
+      if command -v dfx >/dev/null; then
+        sed 's/^/  dfx: /' "$info_err" >&2 || true
+      else
+        echo "  dfx not found on PATH (--docker does not need it, --check does;" >&2
+        echo "  or read it at https://dashboard.internetcomputer.org/canister/$id)" >&2
+      fi
+      [ "$verdict" = 1 ] || verdict=3
+      continue
+    fi
+    printf 'on-chain module hash: %s %s\n' "$label" "$onchain"
+    if [ "$want" = "$onchain" ]; then
+      echo "MATCH -- $id ($label) is running exactly this source."
+    else
+      echo "MISMATCH -- $id ($label) runs other code than this tree builds."
+      echo "(expected mid-release, or after local edits; rebuild the commit its record names to compare.)"
+      verdict=1
+    fi
+  done
+  exit "$verdict"
 fi

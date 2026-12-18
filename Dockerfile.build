@@ -24,7 +24,10 @@ FROM --platform=linux/amd64 ${BASE_IMAGE}
 # metadata) into the exact artifact installed on-chain, so its version is part
 # of the output hash.
 ARG DFX_VERSION=0.31.0
-ENV DFXVM_INIT_YES=true
+# The sha256 of dfinity/sdk's release archive dfx-x86_64-unknown-linux-gnu.tar.gz
+# for DFX_VERSION, as the release publishes it beside the archive (checked
+# against a download on 2026-12-18). A new DFX_VERSION needs its own.
+ARG DFX_SHA256=548a0914fee5ecebe75719618d8d7ad96ba9e023cf91383bb546586b0e10931b
 
 # CARGO_HOME and RUSTUP_HOME are deliberately NOT overridden. The official
 # rust:*-slim base installs its toolchain under RUSTUP_HOME=/usr/local/rustup
@@ -41,11 +44,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN rustup target add wasm32-unknown-unknown
 
-# Pinned dfx. This is a live network fetch of an installer script, so the exact
-# bytes are not pinned by this file -- DFX_VERSION pins what it installs, and
-# the resulting dfx version is what the BuildDescriptor records.
-RUN DFX_VERSION=${DFX_VERSION} sh -ci "$(curl -fsSL https://internetcomputer.org/install.sh)"
-ENV PATH=/root/.local/share/dfx/bin:${PATH}
+# Pinned dfx, by the hash of its release archive: the build stops if the
+# download is anything else. (Until 2026-12-18 an installer script fetched
+# it, so only the version was pinned, not the bytes.)
+RUN curl -fsSL -o /tmp/dfx.tar.gz \
+      "https://github.com/dfinity/sdk/releases/download/${DFX_VERSION}/dfx-x86_64-unknown-linux-gnu.tar.gz" \
+    && echo "${DFX_SHA256}  /tmp/dfx.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/dfx.tar.gz -C /tmp \
+    && install -m 0755 /tmp/dfx-x86_64-unknown-linux-gnu/dfx /usr/local/bin/dfx \
+    && rm -rf /tmp/dfx.tar.gz /tmp/dfx-x86_64-unknown-linux-gnu \
+    && dfx --version
 
 # A fixed build path so no host-specific source path leaks into the wasm.
 WORKDIR /build

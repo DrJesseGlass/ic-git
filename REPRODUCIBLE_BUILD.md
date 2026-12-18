@@ -26,7 +26,7 @@ The output wasm is a deterministic function of exactly these inputs:
 |---|---|---|
 | Rust compiler | `rust-toolchain.toml` (`1.94.1`) | the rust version is embedded in the module's `icp:public dfx` metadata, so it is literally part of the hash |
 | Dependencies | `Cargo.lock` (committed; a real `--locked` preflight, plus a post-build check that the lock did not move) | ic-cdk `0.20.2` etc. -- see below |
-| Post-processing | dfx `0.31.0` | dfx's bundled `ic-wasm` runs `shrink` + adds candid/dfx metadata; the deployed artifact is this post-processed wasm, not raw `cargo` output |
+| Post-processing | dfx `0.31.0`, its release archive pinned by sha256 in `Dockerfile.build` (`DFX_SHA256`) | dfx's bundled `ic-wasm` runs `shrink` + adds candid/dfx metadata; the deployed artifact is this post-processed wasm, not raw `cargo` output |
 | Compression | `gzip -9 -n` in the container (the base image's gzip) | the installed artifact is the gzipped module; the IC reports the hash of the compressed bytes, so that is the hash a MATCH compares. The raw wasm hash is printed too |
 | Build path | fixed `/build` in the container | keeps the source tree's own paths out of the wasm |
 | Dependency paths | `tools/build-env.sh` | see below -- this, not the build path, is the main cross-machine non-determinism |
@@ -71,8 +71,14 @@ Portable (fixes the toolchain, dfx version, platform, and all paths):
 tools/reproducible-build.sh --docker --check
 ```
 
-This builds inside the pinned container and diffs the resulting sha256 against
-the module hash the IC reports for the canister. A `MATCH` line is the proof.
+This builds inside the pinned container and diffs each module against the
+hash the IC reports for the canister that runs it: the authority module
+against `umobs-yiaaa-aaaab-agyrq-cai`, the git canister module against
+`34koz-jyaaa-aaaab-ahejq-cai` (docs/CANISTER_SPLIT.md). A `MATCH` line for
+each is the proof. The combined module is still built and printed, for the
+e2e and for records from before the split (2026-11-16), but no mainnet
+canister runs it. Mid-release, when one canister is upgraded and the other
+not yet, one line says `MISMATCH`.
 
 Native convenience build (only meaningful if your host already matches the
 pins):
@@ -85,9 +91,10 @@ Read the on-chain hash yourself, independently, at any time:
 
 ```bash
 dfx canister --network ic info umobs-yiaaa-aaaab-agyrq-cai | grep 'Module hash'
+dfx canister --network ic info 34koz-jyaaa-aaaab-ahejq-cai | grep 'Module hash'
 ```
 
-Exit codes: `0` match, `1` mismatch, `2` usage or dirty tree, `3` the on-chain
+Exit codes: `0` both match, `1` either mismatches, `2` usage or dirty tree, `3` the on-chain
 hash could not be read. `3` is deliberately distinct: "I could not reach the
 chain" is not evidence of a mismatch and must never be reported as one.
 
