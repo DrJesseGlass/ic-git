@@ -29,6 +29,8 @@ const EXT = fileURLToPath(new URL('../extension', import.meta.url));
 const GW = 'https://34koz-jyaaa-aaaab-ahejq-cai.raw.icp0.io';
 const VOTE = GW + '/site/ic-vote/';
 const CONSOLE = GW + '/site/ic-git/';
+// ic-vote's site host, the first on mainnet (ic-vote #30, 2026-12-15).
+const SITE_HOST = 'https://jbylq-daaaa-aaaab-ahhla-cai.icp0.io';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const INJECT = '<script>window.__pwned = 1;</script><script src="' + GW + '/api/repos"></script>';
 // The console's home, a domain the core pins (Verifier.DEFAULTS.domains).
@@ -41,9 +43,11 @@ const HOME = 'https://ic-git.com/';
 // extension alike fetch through it. Its certificate is self-signed, so the
 // browser runs with --ignore-certificate-errors -- as a machine that trusts
 // the proxy's root does. `rewrite(path, text, headers)` returns the body to
-// serve instead, or { body, type } to serve it as another content type, or
-// null to pass the response through.
-async function proxy(dir, rewrite) {
+// serve instead, or { body, type } to serve it as another content type
+// (with `headers` and `status` too, if given), or null to pass the
+// response through. `origin`: the host it stands in
+// for, the git canister's by default.
+async function proxy(dir, rewrite, origin = GW) {
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=proxy',
     '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem')], { stdio: 'ignore' });
   const server = createServer({ key: readFileSync(join(dir, 'key.pem')), cert: readFileSync(join(dir, 'cert.pem')) }, async (req, res) => {
@@ -51,14 +55,14 @@ async function proxy(dir, rewrite) {
       const chunks = [];
       for await (const c of req) chunks.push(c);
       const headers = Object.fromEntries(Object.entries(req.headers).filter(([k]) => !['host', 'connection', 'accept-encoding'].includes(k)));
-      const up = await fetch(GW + req.url, { method: req.method, headers, body: chunks.length ? Buffer.concat(chunks) : undefined, redirect: 'manual' });
+      const up = await fetch(origin + req.url, { method: req.method, headers, body: chunks.length ? Buffer.concat(chunks) : undefined, redirect: 'manual' });
       let body = Buffer.from(await up.arrayBuffer());
       const got = rewrite(req.url, body.toString('utf8'), req.headers);
       if (got !== null) body = Buffer.from(typeof got === 'string' ? got : got.body);
       const out = {};
       up.headers.forEach((v, k) => { if (!['content-encoding', 'content-length', 'transfer-encoding', 'connection'].includes(k)) out[k] = v; });
-      if (got !== null && typeof got !== 'string') out['content-type'] = got.type;
-      res.writeHead(up.status, out);
+      if (got !== null && typeof got !== 'string') Object.assign(out, { 'content-type': got.type }, got.headers || {});
+      res.writeHead((got && got.status) || up.status, out);
       res.end(body);
     } catch (e) { res.writeHead(502); res.end(String(e)); }
   });
@@ -106,14 +110,15 @@ const honest = async path => {
 const wallet = b => b.evaluate("(document.getElementById('wallet') || {}).innerText || ''");
 
 // `profile`: a profile directory to use, and keep, instead of a fresh one;
-// `extension: false`: the browser without the extension.
-async function open({ mitm, home, profile, extension = true } = {}) {
+// `extension: false`: the browser without the extension; `mitmOrigin`: the
+// host the man in the middle stands in for (the git canister's by default).
+async function open({ mitm, mitmOrigin = GW, home, profile, extension = true } = {}) {
   const dir = profile || mkdtempSync(join(tmpdir(), 'ext-test-'));
-  const server = mitm ? await proxy(dir, mitm) : null;
+  const server = mitm ? await proxy(dir, mitm, mitmOrigin) : null;
   const homeLog = [];
   const homeServer = home ? await domain(dir, home, homeLog) : null;
   const maps = [
-    ...(server ? [`MAP ${new URL(GW).host}:443 127.0.0.1:${server.address().port}`] : []),
+    ...(server ? [`MAP ${new URL(mitmOrigin).host}:443 127.0.0.1:${server.address().port}`] : []),
     ...(homeServer ? [HOME, FRAMER, WWW].map(u => `MAP ${new URL(u).host}:443 127.0.0.1:${homeServer.address().port}`) : []),
   ];
   const net = maps.length ? [`--host-resolver-rules=${maps.join(', ')}`, '--ignore-certificate-errors'] : [];
@@ -749,6 +754,81 @@ self.addEventListener('fetch', e => {
       } finally { await b.close(); }
     } finally { rmSync(profile, { recursive: true, force: true, maxRetries: 5 }); }
   }
+}
+
+// 9. Site hosts, live (docs/EXTENSION.md, "Site hosts"), at ic-vote's,
+// the first on mainnet. Found at a first visit, read, then covered as a
+// pinned domain is: its root runs under its pinned policy and no other
+// page there runs, its other spellings are stopped, and a man in the
+// middle there changes nothing that runs. A canister that says it is an
+// ic-git site but is not a site host runs nothing.
+{
+  // ic-vote's own script replaces the static CHECKING with its verdict,
+  // so another word there is the proof that the page's script ran.
+  const verdict = b => b.evaluate("(document.getElementById('verdict-badge') || {}).textContent || ''");
+  const ran = v => v !== '' && v !== 'CHECKING';
+  const known = b => b.evaluate("chrome.storage.local.get('siteHosts').then(r => Object.keys((r && r.siteHosts) || {}))", b.sw);
+  const ID = new URL(SITE_HOST).host.split('.')[0];
+  const b = await open();
+  try {
+    await b.go(SITE_HOST + '/', 30_000);
+    let s = await b.state(), v = await verdict(b);
+    report('a site host at a first visit: found, read, kept, and its tab loaded again covered',
+      (await known(b)).includes(ID) && s.loads >= 2, { known: await known(b), loads: s.loads });
+    // The first answer, not yet covered, ran no script (rule 18), so the
+    // console holds that load's refusals; the checked page then ran.
+    report('  ...its page checked and its own script run under its pinned policy, badge OK in green',
+      !s.overlay && ran(v) && s.pwned === 0 && s.badge === 'OK' && s.color === '26,127,55', { verdict: v, ...s });
+    b.refused.length = 0;
+    await b.go(SITE_HOST + '/', 15_000);
+    s = await b.state(); v = await verdict(b);
+    report('  ...a second visit: no reload, the page runs and nothing of it is refused, badge OK',
+      !s.overlay && ran(v) && s.loads === 1 && b.refused.length === 0 && s.badge === 'OK', { verdict: v, refused: b.refused.slice(0, 2), ...s });
+    await b.go(SITE_HOST + '/elsewhere.html', 10_000);
+    s = await b.state();
+    report('  ...another page there: covered by no record, stop page, nothing runs', s.overlay && s.pwned === 0, s);
+    const stopped = {};
+    for (const u of [`https://${ID}.raw.icp0.io/`, `https://${ID}.ic0.app/`, `https://${ID}.icp0.io./`]) {
+      const r = await b.send('Page.navigate', { url: u }, b.page);
+      await sleep(3_000);
+      stopped[u] = r.errorText || 'loaded';
+    }
+    report('  ...its other spellings are stopped (the raw host, another gateway domain, a trailing dot)',
+      Object.values(stopped).every(e => e === 'net::ERR_BLOCKED_BY_CLIENT'), stopped);
+    await b.go(`http://${ID}.icp0.io/`, 20_000);
+    const at = await b.evaluate('location.href');
+    report('  ...plain http is asked for over https', at.startsWith(SITE_HOST + '/'), at);
+  } finally { await b.close(); }
+}
+{
+  // A man in the middle at the site host from the first visit on: its
+  // root carries a script of its own. A site host's page is checked as the
+  // host serves it (unlike a pinned domain's, whose checked bytes come
+  // from the git canister), so the check fails: stop page, nothing runs,
+  // and no "open anyway", as at a pinned domain.
+  const m = await open({ mitmOrigin: SITE_HOST, mitm: (path, text) => /^\/(index\.html)?(\?|$)/.test(path) ? text.replace('</head>', INJECT + '</head>') : null });
+  try {
+    await m.go(SITE_HOST + '/', 30_000);
+    const s = await m.state();
+    const labels = await m.buttons();
+    report('a site host behind a man in the middle: stop page, the injected script never runs, no "open anyway", badge "!"',
+      s.overlay && s.pwned === 0 && !labels.some(l => /anyway/i.test(l)) && s.badge === '!', { labels, ...s });
+  } finally { await m.close(); }
+}
+{
+  // A canister that says it is an ic-git site but is not a site host: the
+  // ICP ledger's id, its pages answered by a server of our own. Its
+  // certified controllers are not the git canister alone.
+  const LEDGER = 'https://ryjl3-tyaaa-aaaaa-aaaba-cai.icp0.io';
+  const EVIL = '<!doctype html><title>ic-vote</title><script>window.__pwned = 1;</script><p>HACKED: a site host of no one</p>';
+  const n = await open({ mitmOrigin: LEDGER, mitm: () => ({ status: 200, type: 'text/html', body: EVIL, headers: { 'x-ic-git-repo': 'ic-vote', 'x-ic-git-commit': 'b6c0c0917a8ce6cb4f29939a73c6bdabceb4ab2f' } }) });
+  try {
+    await n.go(LEDGER + '/', 25_000);
+    const s = await n.state();
+    const kept = await n.evaluate("chrome.storage.local.get('siteHosts').then(r => Object.keys((r && r.siteHosts) || {}))", n.sw);
+    report('a canister that says it is an ic-git site but is not a site host: nothing runs, not kept, badge "!"',
+      s.pwned === 0 && !kept.includes('ryjl3-tyaaa-aaaaa-aaaba-cai') && s.badge === '!', { kept, ...s });
+  } finally { await n.close(); }
 }
 
 console.log(failed ? `\n${failed} failed` : '\nall passed' + (skipped ? ` (${skipped} skipped; --strict, before a release, runs them or fails)` : ''));

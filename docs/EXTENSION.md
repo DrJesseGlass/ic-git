@@ -528,6 +528,16 @@ decoded as other text.
   Both also check the domain over `http`, under other spellings, in a
   frame and an object, and (Chrome) with a user name. The domain's
   stand-in answers for `www.` too, so no case reaches the real host.
+  At a site host, ic-vote's (`jbylq-daaaa-aaaab-ahhla-cai`, the first
+  on mainnet): found on a first visit and its tab loaded again covered
+  (Chrome also shows it kept), its page checked and its own script run
+  at its own origin, a second visit, another page there stopped, its
+  other spellings (the raw host, `ic0.app`, a trailing dot) stopped,
+  `http` asked for over `https`; behind a man in the middle, the stop
+  page with no "open anyway", since a site host's page is checked as the
+  host serves it; and a canister that says it is an ic-git site but is
+  not a site host (the proxy answers for the ICP ledger's id) runs
+  nothing (Chrome: not kept, badge "!").
 - `--strict` makes a SKIP a failure; the last line counts the SKIPs.
   Before a release, both suites run with `--strict`.
 - `node tools/extension-domains-test.mjs` holds both packages to the
@@ -559,10 +569,10 @@ decoded as other text.
   that the git canister made with the core's `readSiteHost`, against
   the replica's root key. The core takes it for a site host of that git
   canister, and of no other.
-- The browser suites have no site host case yet. The first site host
-  on mainnet went live on 2026-12-14, ic-vote's
-  `jbylq-daaaa-aaaab-ahhla-cai`, and the core's `verify({ siteHost })`
-  reads it VERIFIED; the cases are a next step (below). On 2026-12-15
+- The browser suites run their site host cases (above) at the first
+  site host on mainnet, live since 2026-12-14, ic-vote's
+  `jbylq-daaaa-aaaab-ahhla-cai`, which the core's `verify({ siteHost })`
+  reads VERIFIED. The cases came on 2026-12-18. On 2026-12-15
   0.5.0, unpacked, read it by hand in Chrome for Testing 159 and Firefox
   162: found on a first visit (Chrome's badge: the claim, then the
   record check, then OK), the page run at its own origin, OK again with
@@ -869,12 +879,6 @@ live suites passed against that release, strict: Chrome 71/71, Firefox
   pin in the core and a package release; until then the old pin judges
   ic-git "ungoverned", which is the safe direction. Twice so far: the
   handovers of 2026-11-29 and 2026-12-09, both pinned by 0.4.0.
-- Browser cases at a site host, in `tools/extension-test.mjs` and
-  `tools/extension-firefox-test.mjs`, against ic-vote's
-  (`jbylq-daaaa-aaaab-ahhla-cai`, live since 2026-12-14): found on a
-  first visit, the tab loaded again covered, the page run at its own
-  origin with a wallet, tampering stopped, and its other spellings
-  stopped. Until then the steps were checked by hand (Testing).
 - The K-of-N attestations (docs/ATTESTATION.md) behind the same stop page.
 - Safari (no `filterResponseData`; CSP injection unexamined), other
   hosting, and pages outside `/site/`.
