@@ -238,11 +238,13 @@ pub fn commit_of(repo: &str, oid: &Oid, cap: usize) -> bool {
         if seen.len() > cap {
             return false;
         }
-        // An annotated tag is followed to what it names; anything else
-        // that is no commit ends there.
+        // An annotated tag is followed to what it names, read off its first
+        // line (StoredObject::tag_target), not inflated whole: this walk
+        // runs for the authority's has_commit, which nobody is charged for.
+        // Anything else that is no commit ends there.
         match store::get_object_stored(&at) {
             Some(s) if s.object_type == ObjectType::Commit => queue.extend(s.parents().unwrap_or_default()),
-            Some(s) if s.object_type == ObjectType::Tag => queue.extend(object::tag_target(&s.content()).ok()),
+            Some(s) if s.object_type == ObjectType::Tag => queue.extend(s.tag_target()),
             _ => {}
         }
     }
@@ -350,7 +352,7 @@ pub fn standings(repo: &str, keys: &[String]) -> Vec<Standing> {
                 place(&at, Standing::Held, &mut left, &mut out);
                 queue.extend(s.parents().unwrap_or_default());
             }
-            Some(s) if s.object_type == ObjectType::Tag => queue.extend(object::tag_target(&s.content()).ok()),
+            Some(s) if s.object_type == ObjectType::Tag => queue.extend(s.tag_target()),
             _ => {}
         }
     }
