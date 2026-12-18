@@ -379,6 +379,8 @@ mod tests {
     #[test]
     fn a_job_this_side_cannot_run_is_refused_for_good() {
         let repo = "refuse";
+        // A status is kept only for a repo this side created.
+        crate::tenancy::test_repo(repo);
         let commit = "0000000000000000000000000000000000000002";
         let status = || crate::deploy::get_status(repo).expect("a status");
 

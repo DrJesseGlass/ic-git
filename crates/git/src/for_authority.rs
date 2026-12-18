@@ -18,7 +18,7 @@ use candid::Principal;
 use ic_git_types::git_side::{Attested, Cover, DeployConfigs, GitSide, PushPolicy, RecordKind, Release, Retry, SiteHostChange, SiteHostOf, Standing};
 use ic_git_types::oid::Oid;
 use ic_git_types::side::{ready, Fut, Reply};
-use ic_git_types::wire::{pieces, Staged, MAX_CHUNK};
+use ic_git_types::wire::{pieces, Staged, MAX_CHUNK, MAX_STAGED_BYTES};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
@@ -36,6 +36,9 @@ thread_local! {
 /// is the head alone; a larger one's body waits under the handle.
 fn stage<T: candid::CandidType>(reply: &T) -> Result<Staged, String> {
     let body = candid::encode_one(reply).map_err(|e| format!("the reply does not encode: {e}"))?;
+    if body.len() > MAX_STAGED_BYTES {
+        return Err(format!("the reply is {} bytes; at most {MAX_STAGED_BYTES} can be carried across", body.len()));
+    }
     let more = (pieces(&body).len() - 1) as u32;
     if more == 0 {
         return Ok(Staged { handle: 0, more, head: body });
@@ -271,6 +274,11 @@ mod tests {
         }
         forget_staged_replies();
         assert!(reply_chunk(handles[0], 1).is_err());
+
+        // A reply over what a staged one can carry is not staged: the
+        // authority would refuse its head anyway.
+        let Err(e) = stage(&vec![0u8; MAX_STAGED_BYTES]) else { panic!("staged") };
+        assert!(e.contains("at most"), "{e}");
 
         let small = store::commit_file_for_tests(repo, "app.wasm", b"small", Some(tip));
         store::set_ref(repo, &store::head_target(repo).unwrap(), small).unwrap();

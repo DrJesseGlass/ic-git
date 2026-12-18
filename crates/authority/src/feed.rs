@@ -191,8 +191,24 @@ pub fn notify(event: GitEvent) {
         GitEvent::Pushed { repo, branch, tip_before, tip } => {
             let Ok(tip) = parse_oid(&tip) else { return };
             let tip_before = tip_before.and_then(|h| parse_oid(&h).ok());
-            after_push(&repo, &branch, tip_before, tip);
+            after_push(&repo, branch_text(&branch), tip_before, tip);
         }
+    }
+}
+
+/// The most bytes of a branch name an entry quotes.
+pub const MAX_BRANCH_TEXT: usize = 255;
+
+/// The branch name as an entry says it: the name the git side sent, if it
+/// is one a ref could be (at most `MAX_BRANCH_TEXT` bytes, no control
+/// characters), and otherwise "the deploy branch". The name is the git
+/// side's word, and an entry is kept in every reader's feed: a name of a
+/// megabyte, or one that breaks the feed's lines, would be kept with it.
+fn branch_text(branch: &str) -> &str {
+    if branch.len() <= MAX_BRANCH_TEXT && !branch.chars().any(char::is_control) {
+        branch
+    } else {
+        "the deploy branch"
     }
 }
 
@@ -767,6 +783,16 @@ pub fn rfc3339(ns: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A branch name the git side sent that no ref could have -- too long,
+    /// or with a control character -- is not quoted in the feed.
+    #[test]
+    fn a_branch_name_no_ref_could_have_is_not_quoted() {
+        assert_eq!(branch_text("refs/heads/main"), "refs/heads/main");
+        assert_eq!(branch_text(&"a".repeat(MAX_BRANCH_TEXT)).len(), MAX_BRANCH_TEXT);
+        assert_eq!(branch_text(&"a".repeat(MAX_BRANCH_TEXT + 1)), "the deploy branch");
+        assert_eq!(branch_text("main\n<entry>"), "the deploy branch");
+    }
     use crate::store;
 
     fn p(n: u8) -> Principal {

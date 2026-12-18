@@ -35,6 +35,17 @@ pub const MAX_CHUNK: usize = 1 << 20;
 /// drops it.
 pub const MAX_JOB_BYTES: usize = 32 << 20;
 
+/// The most bytes a staged reply's body may come to, which both sides
+/// hold to: a job at its most and one piece to spare for the reply's own
+/// framing. The git side stages nothing larger, and the authority asks
+/// for no more pieces than it takes (`MAX_STAGED_PIECES`), whatever the
+/// head says: what the head claims is the git side's word, and the
+/// authority would otherwise call for, and hold, as many as it named.
+pub const MAX_STAGED_BYTES: usize = MAX_JOB_BYTES + MAX_CHUNK;
+
+/// The most pieces past the head a staged reply has (`Staged::more`).
+pub const MAX_STAGED_PIECES: u32 = (MAX_STAGED_BYTES.div_ceil(MAX_CHUNK) - 1) as u32;
+
 /// One call across the boundary: its argument, where it goes, what comes
 /// back.
 pub trait Message: CandidType {

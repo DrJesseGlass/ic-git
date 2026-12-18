@@ -217,6 +217,12 @@ pub fn queue_len() -> usize {
 /// past that is refused, and its status says why. Returns whether the job
 /// was queued.
 pub fn accept(repo: &str, commit: Oid, job: Job) -> bool {
+    // A job for a repo this side never created is dropped before it
+    // leaves a trace (a day's count, a queued job, a status) that a name
+    // the git side made up could multiply.
+    if !crate::tenancy::repo_exists(repo) {
+        return false;
+    }
     let hex = oid_hex(&commit);
     let cfg = crate::configs::get(repo);
     let mut jobs = queue_load();
@@ -306,6 +312,13 @@ pub fn held(repo: &str, tip_hex: &str) {
 /// Not while a deploy runs: the running one's status is what `accept`
 /// reads to queue nothing twice, and it writes its own outcome.
 pub fn refuse_submitted(repo: &str, commit_hex: &str, why: &str) {
+    // Only a repo this side knows has a status to say it in: a name the
+    // git side made up would otherwise be a status kept for good, and
+    // every one is read again after an upgrade (`resume_pending`), so a
+    // compromised git canister could grow that without end.
+    if !crate::tenancy::repo_exists(repo) {
+        return;
+    }
     if get_status(repo).is_some_and(|s| s.message == DEPLOYING) {
         return;
     }
@@ -615,6 +628,17 @@ async fn install(
     Ok(label)
 }
 
+/// Whether `commit_hex` may still be installed for `repo`, asked again just
+/// before `install_code`: approved when the job started is not approved
+/// now if a voter withdrew an approval, or the policy rose, meanwhile.
+fn still_approved(repo: &str, commit_hex: &str) -> Result<(), String> {
+    if crate::tenancy::approved(repo, commit_hex) {
+        Ok(())
+    } else {
+        Err(format!("{commit_hex} is no longer approved (an approval was withdrawn while it was built), so it was not installed"))
+    }
+}
+
 /// The fallible steps of a deploy: resolve the source blob, build it, install
 /// it. Fills in `st`'s wasm summary as soon as the build succeeds, so failed
 /// installs still record what was built. Returns the success message.
@@ -641,9 +665,15 @@ async fn attempt(
     st.wasm_sha256 = info.sha256_hex;
     // This canister controls every repo's app canister, so that it controls
     // the target says nothing of whose the target is: the repo's own, or
-    // one its owner controls, and no other (tenancy::may_install).
+    // one its owner controls, and no other (tenancy::may_install). And the
+    // commit is approved still: `run` checked it before the build, but a
+    // voter may withdraw an approval (or the policy rise) while this job
+    // awaits the commit point and the target's status, and a withdrawn
+    // approval stops the install, as it takes a site back.
+    let commit_hex = st.commit.clone();
     let label = install(target, wasm, cfg.mode, |controllers| {
         kind_now()?;
+        still_approved(repo, &commit_hex)?;
         crate::tenancy::may_install(repo, &target, controllers)
     })
     .await?;
@@ -1234,6 +1264,38 @@ mod tests {
             block_on(crate::tenancy::vote(repo, &owner, &oid_hex(&c), true)).unwrap();
         }
         (owner, old, new)
+    }
+
+    /// A refusal names a repo this side knows, or is not kept: a status for
+    /// a name the git side made up would outlive it, and post_upgrade reads
+    /// them all (SECURITY.md, "Known residuals").
+    #[test]
+    fn a_refusal_for_a_repo_nobody_created_is_not_kept() {
+        crate::tenancy::test_repo("known-refused");
+        refuse_submitted("known-refused", &"1".repeat(40), "too big");
+        assert!(get_status("known-refused").is_some_and(|s| s.message.contains("too big")));
+        refuse_submitted("made-up-name", &"1".repeat(40), "too big");
+        assert!(get_status("made-up-name").is_none());
+        let job = Job { wasm: None, evm: None };
+        assert!(!accept("made-up-name", parse_oid(&"2".repeat(40)).unwrap(), job));
+        assert!(get_status("made-up-name").is_none() && queue_load().iter().all(|j| j.repo != "made-up-name"));
+        assert!(crate::kv::get_json::<(u64, u32)>(&format!("{SUBMITTED_PREFIX}made-up-name")).is_none());
+    }
+
+    /// An approval withdrawn after a deploy started stops its install: the
+    /// check just before install_code asks again (SECURITY.md, "Known
+    /// residuals").
+    #[test]
+    fn a_withdrawn_approval_stops_the_install() {
+        use futures::executor::block_on;
+        let (owner, _, new) = gated_with_two_approvals("withdrawn", 101);
+        let hex = oid_hex(&new);
+        assert!(still_approved("withdrawn", &hex).is_ok());
+        crate::clock::set_test_now(1_800_000_000_000_000_000 + 3);
+        block_on(crate::tenancy::vote("withdrawn", &owner, &hex, false)).unwrap();
+        let e = still_approved("withdrawn", &hex).unwrap_err();
+        assert!(e.contains("no longer approved"), "{e}");
+        ic_git_git::to_authority::set_test_side(None);
     }
 
     /// The git side's submissions queue so many jobs a day for a repo, and

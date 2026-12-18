@@ -257,9 +257,24 @@ impl<T: Transport> Git<T> {
 
     /// The rest of a staged reply, chunk by chunk, decoded as `R`.
     async fn fetch<R: candid::CandidType + for<'de> Deserialize<'de>>(&self, head: Staged) -> Reply<Result<R, String>> {
+        // The head's count, its pieces' sizes and the whole are the git
+        // side's word: each is held to what a staged reply can be
+        // (wire::MAX_STAGED_BYTES) before anything more is asked for.
+        if head.more > wire::MAX_STAGED_PIECES || head.head.len() > wire::MAX_CHUNK {
+            return Ok(Err(format!(
+                "the reply claims {} more pieces after a head of {} bytes; at most {} of {} bytes each can be carried across",
+                head.more,
+                head.head.len(),
+                wire::MAX_STAGED_PIECES,
+                wire::MAX_CHUNK
+            )));
+        }
         let mut body = head.head;
         for index in 1..=head.more {
             match send(&self.transport, wire::ReplyChunk { handle: head.handle, index }).await? {
+                Ok(chunk) if chunk.len() > wire::MAX_CHUNK || body.len() + chunk.len() > wire::MAX_STAGED_BYTES => {
+                    return Ok(Err(format!("piece {index} of the reply is {} bytes, more than a staged reply can carry", chunk.len())));
+                }
                 Ok(chunk) => body.extend_from_slice(&chunk),
                 Err(e) => return Ok(Err(e)),
             }
@@ -752,6 +767,37 @@ mod tests {
             Ok(Err("stated c@m".into())),
             "the git record's ask crosses, and the answer comes back as it was"
         );
+    }
+
+    /// A staged reply's head is the git side's word: one that claims more
+    /// pieces than a staged reply can have is refused before any piece is
+    /// asked for, and a piece larger than a piece can be stops the fetch
+    /// (SECURITY.md, "Known residuals").
+    #[test]
+    fn a_staged_reply_is_held_to_what_one_can_carry() {
+        use std::cell::Cell;
+        struct Pieces {
+            asked: Cell<u32>,
+            piece: usize,
+        }
+        impl Transport for Pieces {
+            fn call<'a>(&'a self, method: &'static str, _arg: Vec<u8>) -> Fut<'a, Reply<Vec<u8>>> {
+                assert_eq!(method, "reply_chunk");
+                self.asked.set(self.asked.get() + 1);
+                let piece: Result<Vec<u8>, String> = Ok(vec![0u8; self.piece]);
+                ic_git_types::side::ready(Ok(candid::encode_one(piece).unwrap()))
+            }
+        }
+        let git = Git { transport: Pieces { asked: Cell::new(0), piece: 1 } };
+        let claims = Staged { handle: 1, more: u32::MAX, head: vec![] };
+        let e = block_on(git.fetch::<u64>(claims)).unwrap().unwrap_err();
+        assert!(e.contains("claims"), "{e}");
+        assert_eq!(git.transport.asked.get(), 0, "no piece is asked for");
+
+        let git = Git { transport: Pieces { asked: Cell::new(0), piece: wire::MAX_CHUNK + 1 } };
+        let e = block_on(git.fetch::<u64>(Staged { handle: 1, more: 3, head: vec![] })).unwrap().unwrap_err();
+        assert!(e.contains("piece 1"), "{e}");
+        assert_eq!(git.transport.asked.get(), 1, "the first oversized piece stops it");
     }
 
     /// The git canister's balance is asked as a plain call with no

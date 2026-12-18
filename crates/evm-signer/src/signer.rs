@@ -801,7 +801,14 @@ fn fee_pair(hist: &FeeHistory) -> Result<(u128, u128), String> {
     let mut tips: Vec<u128> = hist.reward.iter().filter_map(|r| r.first().copied()).collect();
     tips.sort_unstable();
     let tip = tips.get(tips.len() / 2).copied().unwrap_or(0).max(1_000_000_000);
-    Ok((3 * base + tip, tip))
+    // The fees are the providers' word: a base fee or tip no chain could
+    // charge would wrap (and in release builds, which do not trap on
+    // overflow, become a small cap) rather than be refused.
+    let max_fee = base
+        .checked_mul(3)
+        .and_then(|b| b.checked_add(tip))
+        .ok_or_else(|| format!("eth_feeHistory: a base fee of {base} wei and a tip of {tip} wei are past any fee cap"))?;
+    Ok((max_fee, tip))
 }
 
 // --- sign and broadcast ------------------------------------------------------
@@ -2350,6 +2357,14 @@ mod tests {
             base_fee_per_gas: vec![],
         };
         assert!(fee_pair(&empty).is_err());
+        // A base fee past what a cap can hold is refused, not wrapped.
+        let absurd = FeeHistory {
+            reward: vec![vec![u128::MAX]; 5],
+            gas_used_ratio: vec![1.0; 5],
+            oldest_block: 100,
+            base_fee_per_gas: vec![u128::MAX / 2; 6],
+        };
+        assert!(fee_pair(&absurd).unwrap_err().contains("past any fee cap"));
     }
 
     /// A deploy's gas limit has a floor and a ceiling: the EOA is shared,
