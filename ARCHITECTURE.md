@@ -62,7 +62,7 @@ flowchart LR
   `canisters/combined` builds both sides into one module: the local build
   (`dfx deploy git`) and the rollback artifact. Rust, `ic-cdk` +
   `ic-stable-structures` +
-  [`ic-dev-kit-rs`](https://github.com/DrJesseGlass/ic-dev-kit-rs): HTTP
+  [`ic-dev-kit-rs`](https://github.com/attested-labs/ic-dev-kit-rs): HTTP
   endpoints, pkt-line codec,
   packfile reader/writer, object store, refs, push auth, deploy trigger.
   Multi-repo: path prefix `/<repo>.git/...` keys everything.

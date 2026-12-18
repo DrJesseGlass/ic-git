@@ -2,7 +2,7 @@ ic-git verifier for Firefox -- source and build instructions
 
 This archive is the Firefox package, extension-firefox/, with what it is
 built from, taken from the ic-git repository
-(https://github.com/DrJesseGlass/ic-git) by git archive; the commit is
+(https://github.com/attested-labs/ic-git) by git archive; the commit is
 this zip's comment (unzip -z). Nothing in the package is minified.
 
 Every file in the package is hand-written source, except one:

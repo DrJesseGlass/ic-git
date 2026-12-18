@@ -48,6 +48,6 @@ call (so a verified page loads without another check). Nothing is kept
 after the browser closes.
 
 **Source.** The extension's code is public at
-https://github.com/DrJesseGlass/ic-git (`extension/`,
+https://github.com/attested-labs/ic-git (`extension/`,
 `extension-firefox/`), and the hash of every file in each release is
 recorded on chain (docs/EXTENSION.md, "Releases").
