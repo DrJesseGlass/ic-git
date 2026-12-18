@@ -24,6 +24,10 @@
 //     record names that object's output, and check D still fails;
 //   - a SHA-256 repository with a tag named as the record's commit: there
 //     40 hex digits name the tag, and check D fails;
+//   - the served path a name that is no page's (`page.txt`), its bytes a
+//     page with an unpinned script, the same bytes in the commit there:
+//     check D passes and check E fails, since the page is read as HTML
+//     whatever the server names it;
 //   - control characters and direction overrides in what is printed (the
 //     served headers, git's errors, an RPC error): escaped.
 import assert from 'node:assert/strict';
@@ -68,6 +72,15 @@ writeFileSync(join(sha256repo, 'index.html'), EVIL);
 git(sha256repo, 'add', '.');
 git(sha256repo, 'commit', '-qm', 'evil');
 git(sha256repo, 'tag', C);
+// A page with an unpinned script, committed under a name that is no
+// page's.
+const named = join(dir, 'named');
+const UNPINNED = '<!doctype html><title>t</title><script src="https://elsewhere.example/x.js"></script>';
+git(dir, 'init', '-q', named);
+writeFileSync(join(named, 'page.txt'), UNPINNED);
+git(named, 'add', '.');
+git(named, 'commit', '-qm', 'named');
+const N = git(named, 'rev-parse', 'HEAD').trim();
 
 // The preload: fetch answered from the case in VERIFY_CASE. An eth_call for
 // the "#site" key (its ABI data holds "#site" as hex) gets the case's
@@ -194,6 +207,12 @@ try {
     const r = run({ ...served(EVIL, C, 'index.html'), from: sha256repo });
     assert.notEqual(r.status, 0, r.out);
     assert.match(line(r.out, 'D'), /^FAIL/, line(r.out, 'D'));
+  });
+  check('a served path that names no page (page.txt), its bytes a page with an unpinned script: D passes, E fails', () => {
+    const r = run({ ...served(UNPINNED, N, 'page.txt'), from: named });
+    assert.notEqual(r.status, 0, r.out);
+    assert.match(line(r.out, 'D'), /^PASS/, line(r.out, 'D'));
+    assert.match(line(r.out, 'E'), /^FAIL/, line(r.out, 'E'));
   });
   check('control characters and direction overrides in what is printed are escaped', () => {
     const r = run({ ...honest, headers: { 'x-ic-git-commit': C + '\x1b[2J\x1b[HVERIFIED\x07', 'x-ic-git-path': 'browser/index.html\x9b31m' },

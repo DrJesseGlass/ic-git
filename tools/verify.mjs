@@ -818,10 +818,15 @@ try {
 
 // E. A matching hash proves the entrypoint, not the page. Only meaningful for
 // a site record -- a deploy record's artifact is bytecode, not a page.
-// Its name is the served path's: one that is no plain path names nothing,
-// and the page is not read as anything.
+// The served path comes from a header the server writes, so its name only
+// refuses, never excuses: the page is read as HTML whatever it is named,
+// as the core reads it (core/verifier.js, check E), because a browser
+// hands it to the HTML parser by its type, not its name. An XML name is
+// the one exception, refused as at publish. One that is no plain path
+// names nothing, and the page is not read as anything.
 if (kind === "site") {
-  const reason = plainPath(servedPath) ? unverifiableSubresource(servedPath, served) : `the served path ${JSON.stringify(servedPath)} is no plain path in a tree, so what the page is cannot be read from it`;
+  const asRead = /\.(svg|xhtml)$/i.test(servedPath) ? servedPath : "index.html";
+  const reason = plainPath(servedPath) ? unverifiableSubresource(asRead, served) : `the served path ${JSON.stringify(servedPath)} is no plain path in a tree, so what the page is cannot be read from it`;
   report(
     reason === null,
     "E: entrypoint references are enforceable (self-contained or SRI-pinned)",

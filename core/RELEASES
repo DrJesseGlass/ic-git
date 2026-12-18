@@ -53,3 +53,12 @@
   counts a site's site host among its canisters. The Candid reader
   takes nat16, nat, bool, variants and func types. Nothing 1.1.0 took
   is refused.
+
+1.3.0 89a6d921d59f4719319db541bd557949409bd752b9fdaa8deb6f6ecb7ee3a172 8fb4c84407fd30642cead2738ea58c25c9fbfa016ab2aaa424461eda76357dac
+  A record read through the RPC endpoint (no wallet, or a wallet on
+  another chain) is read only once that endpoint says it is on the
+  pinned chain (eth_chainId, asked once per endpoint), as the wallet's
+  chain was already checked: before, a misconfigured or lying endpoint
+  on another chain could answer for the registry (SECURITY.md, "Known
+  residuals"). A read from such an endpoint is refused, which 1.2.0
+  took, hence the minor. Nothing else changes.
