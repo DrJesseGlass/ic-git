@@ -702,9 +702,9 @@ dependencies = [
 
 [[package]]
 name = "ic-certification"
-version = "4.0.1"
+version = "4.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d41cabeea5bd5004599c306e77cca0c64c44d8a74416fdae54ea6262da804b19"
+checksum = "c2b78aeb3eb512ff3c467f0aa33f356f2aa14e03b19a0d4c0f24574ec20320db"
 dependencies = [
  "hex",
  "serde",
