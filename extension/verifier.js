@@ -30,7 +30,7 @@
 // fails until VERSION and core/RELEASES say so (`--release`).
 const Verifier = (() => {
   'use strict';
-  const VERSION = '1.2.0';
+  const VERSION = '1.3.0';
   const te = new TextEncoder(), td = new TextDecoder();
   // The IC's DER wrapping of a 96-byte BLS12-381 G2 public key: a fixed
   // 37-byte prefix, the algorithm identifier, then the key.
@@ -545,7 +545,20 @@ function unverifiableSubresource(servedPath, body) {
       // back to one would quietly drop that requirement.
       if (o.providerOnly) throw new Error(note);
     }
+    // The endpoint's chain, as the wallet's is checked above: a record read
+    // on another chain is no record. Asked once per endpoint.
+    const chain = await chainOf(o);
+    if (chain !== o.chainId) throw new Error(new URL(o.rpc).host + ' is on chain ' + chain + ', not ' + o.chainId);
     return { ret: await rpc(o, 'eth_call', params), via: new URL(o.rpc).host, note };
+  }
+  const CHAINS = new Map();
+  function chainOf(o) {
+    if (!CHAINS.has(o.rpc)) {
+      const p = rpc(o, 'eth_chainId', []).then(c => parseInt(c, 16));
+      CHAINS.set(o.rpc, p);
+      p.catch(() => CHAINS.delete(o.rpc));
+    }
+    return CHAINS.get(o.rpc);
   }
 
   // --- IC: anonymous queries. Replies are one replica's unsigned word, which
@@ -1293,8 +1306,9 @@ function unverifiableSubresource(servedPath, body) {
     check('E', why === null, 'everything the page loads is inline or SRI-pinned', why || '');
 
     out.verified = checks.every(c => c.ok);
-    // What an extension pins; the loader does not need it. Check E made the
-    // same walk, so a page that verifies is one this pins.
+    // What an extension pins, and what the loader writes ahead of a page
+    // it runs. Check E made the same walk, so a page that verifies is one
+    // this pins.
     if (out.verified) {
       try { out.policy = await derivePolicy(served, out.url); } catch (e) { out.policyError = e.message; }
     }

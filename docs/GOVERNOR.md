@@ -204,7 +204,10 @@ Before approving an Upgrade:
 3. Read what changed since the commit ic-git runs now
    (`verified.json`'s newest entry).
 
-Then `tools/governor.sh vote <id> approve`, or `object "<reason>"`.
+Then `tools/governor.sh vote <id> approve`, or `object "<reason>"`. It
+shows the proposal as `review` does, certified, and casts the ballot only
+once you say yes (`YES=1` skips the question), so the ballot is never cast
+on what one replica showed.
 
 ## Rehearsal
 

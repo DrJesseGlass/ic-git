@@ -3,7 +3,8 @@
 //   - its unverifiableSubresource block is byte-identical to tools/verify.mjs's;
 //   - run in node against mainnet (canister, Sepolia registry), it verifies the
 //     live sites, reads the registry through an EIP-1193 provider when one is
-//     on the right chain and falls back to the RPC when not, and refuses a
+//     on the right chain and falls back to the RPC when not, reads nothing
+//     through an RPC endpoint on another chain, and refuses a
 //     tampered page and a repo with no record;
 //   - its core is core/verifier.js, byte-identical (tools/sync-core.mjs);
 //   - derivePolicy pins exactly the scripts and styles a page loads: fixed
@@ -11,7 +12,8 @@
 //     exactly the pages check E refuses, for the same reason;
 //   - with --browser, in headless Chrome: the crossorigin edit "run it" makes
 //     is refused whenever it would change anything but the pinned tags, the
-//     page runs when opened from disk, and derivePolicy agrees with a second
+//     page runs when opened from disk, a verified page it runs keeps to its
+//     pinned policy, and derivePolicy agrees with a second
 //     derivation from the browser's own parser on both live pages.
 //
 //   node tools/loader-test.mjs            # all of it (needs the network)
@@ -442,6 +444,18 @@ pass('a provider on Sepolia is used for the registry read', r.verified && r.via 
 r = await Verifier.verify({ repo: 'ic-vote', provider: provider(1) });
 pass('a provider on another chain falls back to the RPC, and says so', r.verified && r.via !== 'wallet' && /chain 1\b/.test(r.note), r);
 
+// The RPC endpoint itself on another chain (here it says mainnet): no
+// record is read through it, so nothing verifies. Its own URL, so the
+// answer the core keeps for the default endpoint is not this one.
+const otherChain = rpc + '?chain-test';
+const onMainnet = async (url, init) => {
+  if (String(url) === otherChain && /eth_chainId/.test(String(init?.body))) return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0x1' }));
+  return fetch(url, init);
+};
+r = await Verifier.verify({ repo: 'ic-vote', rpc: otherChain, fetch: onMainnet }).catch(e => ({ verified: false, error: e.message }));
+pass('an RPC endpoint on another chain: no record is read through it, nothing verifies',
+  !r.verified && /chain 1\b/.test(r.error || (r.checks || []).map(c => c.detail).join(' ')), r);
+
 // One byte appended to the served page: both the hash and the git walk must
 // catch it, and nothing may call it verified.
 const tampered = async (url, init) => {
@@ -563,6 +577,28 @@ async function domCases(bin) {
     const loads = page === want && thrown.length === 0;
     console.log(`${loads ? 'PASS' : 'FAIL'}  loader/index.html opened from disk: scripts run, ?repo= fills the form and starts a check${loads ? '' : ` (got ${page}; ${thrown.join(' | ') || 'no exceptions'})`}`);
     if (!loads) process.exitCode = 1;
+
+    // A verified page run from the loader (?run=1 runs it once verified):
+    // ic-vote's, whose script writes a link to its own origin, so the link
+    // is the proof that its pinned script ran. It runs under the policy the
+    // extensions pin, written ahead of it, so a script added afterwards
+    // (here by the test, as an injected one would be) does not run.
+    thrown.length = 0;
+    const ran = new Promise(r => { loaded = () => r(true); setTimeout(() => r(false), 60_000).unref(); });
+    await send('Page.navigate', { url: new URL('../loader/index.html?repo=ic-vote&run=1', import.meta.url).href });
+    await ran;
+    let run;
+    for (let i = 0; i < 60; i++) {
+      await sleep(1_000);
+      run = JSON.parse((await send('Runtime.evaluate', { returnByValue: true, expression:
+        "JSON.stringify({ policy: (document.querySelector('meta[http-equiv=\"Content-Security-Policy\"]') || {}).content || '', text: document.body ? document.body.innerText.replace(/\\s+/g, ' ').slice(0, 160) : '' })" })).result.value);
+      if (/The ballot page is at/.test(run.text)) break;
+    }
+    run.injected = (await send('Runtime.evaluate', { returnByValue: true, expression:
+      "(() => { const s = document.createElement('script'); s.textContent = 'window.__injected = 1'; document.head.appendChild(s); return window.__injected || 0; })()" })).result.value;
+    const pinned = /The ballot page is at https:\/\//.test(run.text) && /^script-src /.test(run.policy) && run.injected === 0;
+    console.log(`${pinned ? 'PASS' : 'FAIL'}  a verified page run from the loader: its pinned script runs, under the pinned policy, and a script added after it does not${pinned ? '' : ` (got ${JSON.stringify(run)})`}`);
+    if (!pinned) process.exitCode = 1;
 
     // derivePolicy against a second derivation written from the browser's
     // own parser, on both live pages: the scripts and styles the DOM holds,

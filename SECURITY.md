@@ -57,7 +57,6 @@ it stays, for the reason given. Anything not listed was fixed.
 
 | Residual | Where | Plan |
 |---|---|---|
-| The loader writes a checked page with no policy: it derives the pinned policy (`derivePolicy`) and never applies it, so the page's subresources are not held to it as the extensions hold them | loader/index.html, `run` | fix: write the policy as a meta element ahead of the page |
 | An approval withdrawn during a deploy's awaits does not stop the install: `approved()` is checked before them, not again in the install step | crates/authority/src/deploy.rs | fix: check again before installing |
 | The git canister hashes objects with plain SHA-1, without collision detection (crates/types already uses `sha1-checked`) | crates/git, store.rs, pack.rs | fix: use `sha1-checked` |
 | Ref names are checked only for the `refs/` prefix | crates/git/src/receive.rs | fix: git's check-ref-format rules |
@@ -87,9 +86,6 @@ The authority is meant to hold even then (docs/CANISTER_SPLIT.md).
 
 | Residual | Where | Plan |
 |---|---|---|
-| `tools/verify.mjs` check E trusts the served file name, so another path of the commit with the same bytes passes it | tools/verify.mjs | fix: take the path from the record |
-| The core's `rpc()` fallback does not check `eth_chainId` (the wallet path does) | core/verifier.js | fix |
-| `tools/governor.sh vote` reads nothing certified first; `review` does, but an approver must run it | tools/governor.sh | fix: `vote` runs `review` first |
 | The fee cap is `3 * base + tip` with no overflow check (a majority of RPC providers must lie, and a wrap needs an absurd base fee) | crates/evm-signer/src/signer.rs | fix: saturating arithmetic |
 | A custom domain's list of names is certified response-only | crates/git/src/certify.rs | accept (#264) |
 

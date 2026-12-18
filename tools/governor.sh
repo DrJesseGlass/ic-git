@@ -13,8 +13,10 @@
 #                                                  holds it, by an update: a
 #                                                  certified answer, where
 #                                                  status is one replica's word
-#   tools/governor.sh vote <id> approve|reject     cast or replace your ballot
-#   tools/governor.sh vote <id> object "<reason>"
+#   tools/governor.sh vote <id> approve|reject     show the proposal as review
+#   tools/governor.sh vote <id> object "<reason>"   does, then, once you say
+#                                                  yes, cast or replace your
+#                                                  ballot (YES=1: no question)
 #   tools/governor.sh execute <id>                 retry a reached proposal
 #   tools/governor.sh withdraw <id>                drop your own proposal, or
 #                                                  one the approvers turned down
@@ -28,7 +30,7 @@
 # default icgit-admin-encrypt), NETWORK (default https://icp-api.io). Each
 # update call is signed by the approver's identity, so an encrypted identity
 # asks for its passphrase per call: one to propose, one per 1 MiB of module,
-# one per ballot.
+# two per ballot (the review, then the vote).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -145,7 +147,18 @@ case "$cmd" in
   review) gov review "(${1:?proposal id} : nat64)" ;;
   vote)
     id=${1:?proposal id}
-    case "${2:-}" in
+    case "${2:-}" in approve|reject|object) ;; *) echo "approve, reject or object" >&2; exit 2 ;; esac
+    # What the ballot is on, as the governor holds it, certified: status
+    # and the log are one replica's word, and a ballot cast on what one
+    # replica showed is cast blind. Compare its commit and module_sha256
+    # with your own build before saying yes.
+    echo "proposal $id, as the governor holds it (certified):"
+    gov review "($id : nat64)"
+    if [ "${YES:-0}" != 1 ]; then
+      read -r -p "cast $2 on proposal $id? [y/N] " answer
+      case "$answer" in y|Y|yes) ;; *) echo "no ballot cast" >&2; exit 1 ;; esac
+    fi
+    case "$2" in
       approve) gov vote "($id : nat64, variant { Approve }, null)" ;;
       reject) gov vote "($id : nat64, variant { Reject }, null)" ;;
       object)
