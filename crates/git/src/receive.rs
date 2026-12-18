@@ -96,13 +96,19 @@ fn parse_command(line: &str) -> Result<Command, String> {
             store::parse_oid(hex).map(Some)
         }
     };
-    // The store keeps refs under refs/ only (`store::set_ref`). Said here,
-    // where the request is read and nothing has been charged: `handle`
-    // took a command for applicable once `check_command` passed it, which
-    // never looked at the name, so a push naming `HEAD` or `main` trapped
-    // there, after its owner had paid for it.
-    if !refname.starts_with("refs/") {
-        return Err(format!("{refname}: a ref is pushed under refs/ (refs/heads/..., refs/tags/...)"));
+    // The store keeps only names git takes, under refs/ (`store::set_ref`,
+    // `check_ref_name`). Said here, where the request is read and nothing
+    // has been charged: `handle` took a command for applicable once
+    // `check_command` passed it, which never looked at the name, so a push
+    // naming `HEAD` or `main` trapped there, after its owner had paid for
+    // it. A deletion is held to the prefix only, so a ref kept before the
+    // rules can still be deleted.
+    if new == ZERO_OID {
+        if !refname.starts_with("refs/") {
+            return Err(format!("{refname}: a ref is pushed under refs/ (refs/heads/..., refs/tags/...)"));
+        }
+    } else {
+        store::check_ref_name(refname)?;
     }
     Ok(Command {
         old: parse(old)?,
@@ -600,6 +606,15 @@ mod tests {
             let report = String::from_utf8(refuse(&request, e)).unwrap();
             assert!(report.contains("unpack") && report.contains("under refs/"), "{report}");
         }
+        // A name under refs/ that git refuses is refused as one outside it;
+        // deleting one is not, so a ref kept before the rules can go.
+        for bad in ["refs/heads/a..b", "refs/heads/x.lock", "refs/heads/a b"] {
+            let line = format!("{ZERO_OID} {NEW} {bad}");
+            let Err(e) = parse_command(&line) else { panic!("{bad} taken") };
+            assert!(e.contains("not a ref name git takes"), "{bad}: {e}");
+            assert!(parse_command(&format!("{NEW} {ZERO_OID} {bad}")).is_ok(), "deleting {bad}");
+        }
+
         // One bad name among good ones refuses the push whole.
         let mut body = pkt_line(format!("{ZERO_OID} {NEW} refs/heads/main\0 report-status\n").as_bytes());
         body.extend_from_slice(&pkt_line(format!("{ZERO_OID} {NEW} HEAD\n").as_bytes()));
@@ -617,7 +632,7 @@ mod tests {
         ];
         let out = apply("ref-outside", Request { commands, cert: None, pack_start: 0, op: None }, &[]);
         let report = String::from_utf8(out.report).unwrap();
-        assert!(report.contains("ng HEAD refname must start with refs/"), "{report}");
+        assert!(report.contains("ng HEAD \"HEAD\" is not a ref name git takes: a ref is kept under refs/"), "{report}");
         assert!(report.contains("ok refs/tags/v1"), "{report}");
         assert_eq!(store::get_ref("ref-outside", "refs/tags/v1"), Some(tip));
         assert_eq!(store::get_ref("ref-outside", &branch), Some(tip), "the branch is where it was");

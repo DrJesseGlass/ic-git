@@ -13,7 +13,7 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use ic_stable_structures::StableBTreeMap;
-use sha1::{Digest, Sha1};
+use sha1::Digest;
 use sha2::Sha256;
 use std::cell::RefCell;
 use std::io::{Read, Write};
@@ -105,13 +105,29 @@ fn canonical_header(object_type: ObjectType, len: usize) -> String {
     format!("{} {len}\0", object_type.as_str())
 }
 
-/// The oid of an object: SHA-1 of its canonical form.
+/// The oid of an object: SHA-1 of its canonical form, computed with
+/// collision detection (the SHAttered attack and its kin). A pushed object
+/// is hashed by `oid_of_metered`, which refuses one; an object this side
+/// builds itself is never one, and a detected collision there traps, so
+/// the message's writes are undone rather than an object kept under an id
+/// another can share.
 fn compute_oid(object_type: ObjectType, content: &[u8]) -> Oid {
-    let mut hasher = Sha1::new();
-    hasher.update(canonical_header(object_type, content.len()).as_bytes());
-    hasher.update(content);
-    let digest: [u8; 20] = hasher.finalize().into();
-    Oid::try_from(digest.as_slice()).unwrap()
+    let mut hasher = sha1_checked::Sha1::new();
+    sha1_checked::Digest::update(&mut hasher, canonical_header(object_type, content.len()).as_bytes());
+    sha1_checked::Digest::update(&mut hasher, content);
+    match checked_oid(hasher) {
+        Ok(oid) => oid,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// The hasher's oid, or why there is none: a detected collision attack.
+fn checked_oid(hasher: sha1_checked::Sha1) -> Result<Oid, String> {
+    let r = hasher.try_finalize();
+    if r.has_collision() {
+        return Err("SHA-1 collision attack detected in an object: refused".into());
+    }
+    Ok(Oid::try_from(r.hash().as_slice()).unwrap())
 }
 
 /// Store a git object. Returns the oid (SHA-1 of the canonical form).
@@ -150,14 +166,13 @@ pub type Work<'a> = dyn FnMut(usize) -> Result<(), String> + 'a;
 
 /// `oid_of`, metered.
 pub fn oid_of_metered(object_type: ObjectType, content: &[u8], work: &mut Work) -> Result<Oid, String> {
-    let mut hasher = Sha1::new();
-    hasher.update(canonical_header(object_type, content.len()).as_bytes());
+    let mut hasher = sha1_checked::Sha1::new();
+    sha1_checked::Digest::update(&mut hasher, canonical_header(object_type, content.len()).as_bytes());
     for chunk in content.chunks(WORK_CHUNK) {
         work(chunk.len())?;
-        hasher.update(chunk);
+        sha1_checked::Digest::update(&mut hasher, chunk);
     }
-    let digest: [u8; 20] = hasher.finalize().into();
-    Ok(Oid::try_from(digest.as_slice()).unwrap())
+    checked_oid(hasher)
 }
 
 /// `stored_value`, metered, with what it has deflated so far in `storing`
@@ -356,6 +371,20 @@ impl StoredObject {
         Some(parents)
     }
 
+    /// An annotated tag's target, read off its first line
+    /// (`object <hex>`, which git requires first) without inflating the
+    /// rest: a tag's message is the pusher's to make as long as a push
+    /// carries, and a walk that follows tags (graph.rs) is not charged for
+    /// it. `None` for a tag whose first line names no object.
+    pub fn tag_target(&self) -> Option<Oid> {
+        let mut line = [0u8; 48];
+        ZlibDecoder::new(self.zlib()).read_exact(&mut line).ok()?;
+        if !line.starts_with(b"object ") || line[47] != b'\n' {
+            return None;
+        }
+        parse_oid(std::str::from_utf8(&line[7..47]).ok()?).ok()
+    }
+
     /// The raw zlib(content) stream, pack-entry compatible.
     pub fn zlib(&self) -> &[u8] {
         &self.value[5..]
@@ -466,6 +495,40 @@ pub fn list_repos() -> Vec<String> {
     REPOS.with(|r| r.borrow().iter().map(|e| e.key().clone()).collect())
 }
 
+/// The longest ref name the store keeps, in bytes.
+pub const MAX_REF_NAME: usize = 1024;
+
+/// A ref name the store keeps: under refs/, and one git itself would
+/// take (`git check-ref-format`): no component empty, starting with a
+/// dot or ending in `.lock`; no `..`, no `@{`, not `@`; no control
+/// characters, space, `~ ^ : ? * [ \`; no trailing `/` or `.`. A name
+/// git refuses would be kept and listed here, and every clone would fail
+/// on it.
+pub fn check_ref_name(refname: &str) -> Result<(), String> {
+    let refuse = |why: &str| Err(format!("{refname:?} is not a ref name git takes: {why}"));
+    if !refname.starts_with("refs/") {
+        return refuse("a ref is kept under refs/ (refs/heads/..., refs/tags/...)");
+    }
+    if refname.len() > MAX_REF_NAME {
+        return refuse(&format!("it is over {MAX_REF_NAME} bytes"));
+    }
+    if refname.ends_with('/') || refname.ends_with('.') {
+        return refuse("it ends in / or .");
+    }
+    if refname.contains("..") || refname.contains("@{") || refname == "@" {
+        return refuse("it holds .. or @{");
+    }
+    if let Some(c) = refname.chars().find(|&c| c.is_ascii_control() || " ~^:?*[\\".contains(c)) {
+        return refuse(&format!("it holds {c:?}"));
+    }
+    for part in refname.split('/') {
+        if part.is_empty() || part.starts_with('.') || part.ends_with(".lock") {
+            return refuse("a component is empty, starts with a dot or ends in .lock");
+        }
+    }
+    Ok(())
+}
+
 fn ref_key(repo: &str, refname: &str) -> String {
     format!("{repo}\0{refname}")
 }
@@ -479,9 +542,7 @@ pub fn set_ref(repo: &str, refname: &str, oid: Oid) -> Result<(), String> {
     if !repo_exists(repo) {
         return Err(format!("no such repo: {repo}"));
     }
-    if !refname.starts_with("refs/") {
-        return Err("refname must start with refs/".into());
-    }
+    check_ref_name(refname)?;
     if !has_object(&oid) {
         return Err("target object not in store".into());
     }
@@ -1002,13 +1063,60 @@ mod tests {
         assert_eq!(label_holder("other-thing").as_deref(), Some("Other.Thing"));
     }
 
+    /// A tag's target is read off its first line, whatever follows it: a
+    /// message of megabytes is not inflated to find it. A tag whose first
+    /// line names no object has none.
+    #[test]
+    fn a_tags_target_is_read_off_its_first_line() {
+        let target = put_object(ObjectType::Blob, b"tagged");
+        let long = format!("object {}\ntype blob\ntag big\n\n{}", oid_hex(&target), "x".repeat(4 << 20));
+        let tag = put_object(ObjectType::Tag, long.as_bytes());
+        assert_eq!(get_object_stored(&tag).unwrap().tag_target(), Some(target));
+        let late = put_object(ObjectType::Tag, format!("type blob\nobject {}\n", oid_hex(&target)).as_bytes());
+        assert_eq!(get_object_stored(&late).unwrap().tag_target(), None);
+        let short = put_object(ObjectType::Tag, b"object 12\n");
+        assert_eq!(get_object_stored(&short).unwrap().tag_target(), None);
+    }
+
+    /// Ref names are held to git's own rules (check-ref-format), not only
+    /// to the refs/ prefix.
+    #[test]
+    fn ref_names_are_the_ones_git_takes() {
+        for ok in ["refs/heads/main", "refs/tags/v1.0", "refs/heads/feature/x-y_z", "refs/heads/a.b", "refs/heads/@x", "refs/heads/\u{e9}t\u{e9}"] {
+            assert!(check_ref_name(ok).is_ok(), "{ok}");
+        }
+        let long = format!("refs/heads/{}", "a".repeat(MAX_REF_NAME));
+        for bad in [
+            "HEAD", "main", "refs/heads/", "refs/heads/x/", "refs/heads/x.", "refs//x", "refs/heads/.hidden",
+            "refs/heads/x.lock", "refs/heads/a..b", "refs/heads/a@{1}", "refs/heads/a b", "refs/heads/a~1",
+            "refs/heads/a^", "refs/heads/a:b", "refs/heads/a?", "refs/heads/a*", "refs/heads/a[", "refs/heads/a\\b",
+            "refs/heads/a\nb", "refs/heads/a\x7fb", long.as_str(),
+        ] {
+            assert!(check_ref_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// An oid is refused when its hash shows a collision attack: the
+    /// SHA-mbles chosen-prefix collision (crates/types' test vector), hashed
+    /// as an oid's hasher hashes. Ordinary objects keep git's ids.
+    #[test]
+    fn an_oid_with_a_collision_attack_is_refused() {
+        let shambles = include_bytes!("../../types/testdata/sha-mbles-1.bin");
+        let mut h = sha1_checked::Sha1::new();
+        sha1_checked::Digest::update(&mut h, &shambles[..]);
+        assert!(checked_oid(h).unwrap_err().contains("collision"));
+        assert_eq!(oid_hex(&oid_of(ObjectType::Blob, b"")), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+        let metered = oid_of_metered(ObjectType::Tree, b"", &mut |_| Ok(())).unwrap();
+        assert_eq!(oid_hex(&metered), "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    }
+
     #[test]
     fn object_roundtrip_and_oid() {
         let oid = put_object(ObjectType::Blob, b"hello");
         let canonical = get_object(&oid).unwrap();
         assert_eq!(canonical, b"blob 5\0hello");
         // The oid is the SHA-1 of the canonical form we reconstruct.
-        let digest: [u8; 20] = Sha1::digest(&canonical).into();
+        let digest: [u8; 20] = sha1::Sha1::digest(&canonical).into();
         assert_eq!(digest.as_slice(), oid.as_slice());
 
         let (object_type, content) = get_object_parsed(&oid).unwrap();

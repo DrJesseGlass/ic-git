@@ -50,16 +50,14 @@ breaks that promise is in scope, in particular:
 Two whole-repository reviews (2026-11-23 on 3ca2980, 2026-12-05 on
 859dd7e) were worked through in #202-#264. What they found that is still
 true of main, checked against the code on 2026-12-18, is listed here by
-what it takes to use it. "Fix" means a change is planned; "accept" means
-it stays, for the reason given. Anything not listed was fixed.
+what it takes to use it. Each stays, for the reason given. The fifteen
+marked "fix" on that date were fixed in #282-#285 and left the table;
+anything else not listed was fixed before.
 
 ### With nobody misbehaving
 
 | Residual | Where | Plan |
 |---|---|---|
-| The git canister hashes objects with plain SHA-1, without collision detection (crates/types already uses `sha1-checked`) | crates/git, store.rs, pack.rs | fix: use `sha1-checked` |
-| Ref names are checked only for the `refs/` prefix | crates/git/src/receive.rs | fix: git's check-ref-format rules |
-| A tag's target is read whole by `has_commit`, unmetered | crates/git/src/graph.rs | fix: meter it |
 | Rebuilds after a ballot or a config change are built and sent uncharged, and one large job delays every repo's outbox items behind it | crates/git/src/jobs.rs, outbox.rs | accept for now: bounded by the job cap (#242); charge them with the next deploy change |
 | Each push walks every commit its refs reach; past the 30 billion instruction cap a very long history refuses every push | crates/git/src/pack.rs | accept: refused, not trapped; docs/LARGE_SITES.md gives the ceiling |
 | A push's certification is updated after its awaits, so the verifying gateway refuses the new pages until it catches up | canisters/git/src/lib.rs | accept: availability only, seconds |

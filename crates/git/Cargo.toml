@@ -29,6 +29,10 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # (store::sound_zlib). The crate flate2 builds, with the features it asks for.
 miniz_oxide = { version = "0.9", features = ["simd"] }
 sha1 = "0.10"
+# Object ids: SHA-1 with collision detection (store::compute_oid), as the
+# proofs in crates/types are checked. Plain sha1 stays for pack trailers,
+# a checksum of bytes this side reads or writes whole.
+sha1-checked = { version = "0.10", default-features = false }
 sha2 = "0.10"
 hex = { version = "0.4", features = ["serde"] }
 base64 = "0.22"
