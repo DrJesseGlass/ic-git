@@ -1731,7 +1731,10 @@ pub async fn apply_site_root(repo: &str, change: &PolicyChange) -> Result<(), St
         return Ok(());
     };
     let failed = match crate::to_git::set_site(repo, root.clone()).await {
-        Ok(Ok(())) => None,
+        Ok(Ok(())) => {
+            crate::provenance::site_root_taken(repo, root);
+            None
+        }
         Ok(Err(e)) => Some(e),
         Err(f) => Some(f.to_string()),
     };
@@ -2345,8 +2348,12 @@ pub fn charge_action(repo: &str, cycles: u64, what: &str) -> Result<Option<Princ
 pub async fn set_site(repo: &str, who: &Principal, operator: bool, root: String) -> Result<(), String> {
     let m = can_admin(repo, who, operator)?;
     locked(&m, "the site root", Some("SiteRoot"))?;
-    match crate::to_git::set_site(repo, root).await {
-        Ok(r) => r,
+    match crate::to_git::set_site(repo, root.clone()).await {
+        Ok(Ok(())) => {
+            crate::provenance::site_root_taken(repo, &root);
+            Ok(())
+        }
+        Ok(Err(e)) => Err(e),
         Err(f) => Err(format!("the site config could not be set ({f}); try again")),
     }
 }

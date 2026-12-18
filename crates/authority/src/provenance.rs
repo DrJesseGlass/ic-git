@@ -60,6 +60,44 @@ async fn resolve(repo: &str, kind: RecordKind) -> Result<Record, String> {
     checked(repo, &kind, attested)
 }
 
+const SITE_ROOT_PREFIX: &str = "site:root:";
+
+/// The site root this side last had the git side take for `repo`
+/// (`site_root_taken`), as the git side keeps it: no slash at either end.
+fn site_root(repo: &str) -> Option<String> {
+    crate::kv::get_json(&format!("{SITE_ROOT_PREFIX}{repo}"))
+}
+
+/// The git side took `root` as `repo`'s site root (`set_site`, or a
+/// governed repo's SiteRoot change applied): what a site record of it may
+/// attest from now on is the file at the root, or the root's index.html.
+pub fn site_root_taken(repo: &str, root: &str) {
+    crate::kv::set_json(&format!("{SITE_ROOT_PREFIX}{repo}"), &root.trim_matches('/').to_string());
+}
+
+/// The site's page the git side named is the one at the root this side
+/// set: the proof binds the bytes to the path, but the path is the git
+/// side's choice, and another file of an approved tree (a test fixture,
+/// an old page) would otherwise be attested as the site. A root set
+/// before this side kept them (2026-12) is taken from the first site
+/// record that publishes, and held to from then on.
+fn site_entry_checked(repo: &str, path: &str) -> Result<(), String> {
+    let Some(root) = site_root(repo) else { return Ok(()) };
+    let at_root = if root.is_empty() {
+        path == "index.html"
+    } else {
+        path == root || path == format!("{root}/index.html")
+    };
+    if at_root {
+        Ok(())
+    } else {
+        Err(format!(
+            "the git side named {path} as the site's page, which is not the page at the site root ({:?}) this side set: nothing was attested",
+            root
+        ))
+    }
+}
+
 /// The record for what the git side resolved, once this side has checked
 /// it: the proof shows the blob is what the commit holds at the path --
 /// for a release, the path of this side's own config, whatever path the
@@ -71,7 +109,10 @@ pub fn checked(repo: &str, kind: &RecordKind, a: Attested) -> Result<Record, Str
     let commit = parse_oid(&a.commit)?;
     let commit20 = commit20(&commit)?;
     let path = match kind {
-        RecordKind::Site => a.path,
+        RecordKind::Site => {
+            site_entry_checked(repo, &a.path)?;
+            a.path
+        }
         RecordKind::Release { path } => path.clone(),
     };
     let blob = a.artifact.verified(&commit20, &path)?;
@@ -80,6 +121,9 @@ pub fn checked(repo: &str, kind: &RecordKind, a: Attested) -> Result<Record, Str
             "commit {} is not approved by the repo's voters: nothing to attest (see get_votes)",
             a.commit
         ));
+    }
+    if matches!(kind, RecordKind::Site) && site_root(repo).is_none() {
+        site_root_taken(repo, &path);
     }
     match kind {
         RecordKind::Site => Ok(Record {
@@ -298,6 +342,9 @@ mod tests {
         let expected: [u8; 32] = sha2::Sha256::digest(body).into();
         assert_eq!(rec.bundle, expected);
         assert_eq!(rec.commit, commit20(&commit_oid).unwrap());
+        // A root set before this side kept them is taken from the first
+        // record, and held to from then on.
+        assert_eq!(site_root("siterepo").as_deref(), Some("index.html"));
     }
 
     /// What the git side hands over is checked, not believed: another
@@ -333,10 +380,16 @@ mod tests {
         assert!(checked("forged", &release, a).is_err());
 
         // The site's path is the git side's to name, but its proof must
-        // still hold for that path.
+        // still hold for that path...
         let mut a = honest();
         a.path = "other.hex".into();
         assert!(checked("forged", &RecordKind::Site, a).is_err());
+        // ...and it must be the page at the root this side set.
+        site_root_taken("forged", "/");
+        let e = checked("forged", &RecordKind::Site, other()).unwrap_err();
+        assert!(e.contains("site root"), "{e}");
+        site_root_taken("forged", "other.hex");
+        assert!(checked("forged", &RecordKind::Site, other()).is_ok());
         assert_eq!(store::oid_hex(&tip), honest().commit);
     }
 

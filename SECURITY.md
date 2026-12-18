@@ -57,7 +57,6 @@ it stays, for the reason given. Anything not listed was fixed.
 
 | Residual | Where | Plan |
 |---|---|---|
-| An approval withdrawn during a deploy's awaits does not stop the install: `approved()` is checked before them, not again in the install step | crates/authority/src/deploy.rs | fix: check again before installing |
 | The git canister hashes objects with plain SHA-1, without collision detection (crates/types already uses `sha1-checked`) | crates/git, store.rs, pack.rs | fix: use `sha1-checked` |
 | Ref names are checked only for the `refs/` prefix | crates/git/src/receive.rs | fix: git's check-ref-format rules |
 | A tag's target is read whole by `has_commit`, unmetered | crates/git/src/graph.rs | fix: meter it |
@@ -75,16 +74,11 @@ The authority is meant to hold even then (docs/CANISTER_SPLIT.md).
 
 | Residual | Where | Plan |
 |---|---|---|
-| `refuse_submitted` writes a status for any repo name, and post_upgrade scans them all: enough invented names could wedge authority upgrades | crates/authority/src/for_git.rs, deploy.rs | fix: only for repos that exist |
-| A staged reply's `more` is trusted: the authority asks for as many chunks as it says | crates/authority/src/peer.rs, `fetch` | fix: cap the chunks of a reply |
-| The `notify` branch name is unbounded and lands in stable feed entries | crates/authority/src/for_git.rs, feed.rs | fix: bound it |
-| The git side names the file a site record attests (the proof binds its bytes, not the choice) | crates/authority/src/provenance.rs | fix: the authority takes the path from the repo's site root |
 
 ### With a lying replica, boundary node or RPC provider
 
 | Residual | Where | Plan |
 |---|---|---|
-| The fee cap is `3 * base + tip` with no overflow check (a majority of RPC providers must lie, and a wrap needs an absurd base fee) | crates/evm-signer/src/signer.rs | fix: saturating arithmetic |
 | A custom domain's list of names is certified response-only | crates/git/src/certify.rs | accept (#264) |
 
 Documented elsewhere and accepted: deploy ordering and the ingress
