@@ -7,7 +7,7 @@ assignees: ''
 ---
 
 <!-- If this is a security problem, stop: report it privately at
-     https://github.com/DrJesseGlass/ic-git/security/advisories/new -->
+     https://github.com/attested-labs/ic-git/security/advisories/new -->
 
 ## Where
 

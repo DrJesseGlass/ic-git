@@ -7,7 +7,7 @@ the deploys and the registry's key (docs/CANISTER_SPLIT.md). A push to
 `main` can deploy.
 
 Design: [ARCHITECTURE.md](ARCHITECTURE.md). Built on
-[ic-dev-kit-rs](https://github.com/DrJesseGlass/ic-dev-kit-rs).
+[ic-dev-kit-rs](https://github.com/attested-labs/ic-dev-kit-rs).
 
 **Status: milestone 3.** `git clone`, `ls-remote`, `fetch`/`pull`, and
 `git push` (token-authenticated, with thin-pack delta resolution,
@@ -301,7 +301,7 @@ the demo.
 
 ## Reporting
 
-A bug: https://github.com/DrJesseGlass/ic-git/issues/new/choose. A security
+A bug: https://github.com/attested-labs/ic-git/issues/new/choose. A security
 problem: privately, through the form SECURITY.md names, never in a public
 issue.
 
